@@ -146,18 +146,27 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
         return _check_result("compile", "Java 编译（零警告）", issues, details)
 
     with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
-        command = [
-            javac,
-            "--release",
-            "8",
+        # JDK 9+ 有 --release 参数；JDK 8 需用 -source/-target
+        version_detect = subprocess.run(
+            [javac, "-version"], capture_output=True, text=True, check=False
+        )
+        javac_output = (version_detect.stderr or version_detect.stdout or "")
+        import re
+        match = re.search(r"(\d+)", javac_output)
+        javac_major = int(match.group(1)) if match else 8
+        common_args = [
             "-encoding",
             "UTF-8",
             "-Xlint:all",
             "-Werror",
             "-d",
             temp_dir,
-            *[str(path) for path in sources],
         ]
+        if javac_major >= 9:
+            compile_args = ["--release", "8"] + common_args
+        else:
+            compile_args = ["-source", "1.8", "-target", "1.8"] + common_args
+        command = [javac] + compile_args + [str(p) for p in sources]
         completed = subprocess.run(
             command,
             cwd=project_dir,

@@ -39,7 +39,14 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements-docker.txt
 
 # ------------------------------------------------------------
-# Stage 2: 运行时镜像
+# Stage 2: 提供 JDK 8（depends jar 是 class major 52 即 Java 8 编译的）
+# Debian bookworm 仓库已移除 openjdk-8，用 Adoptium Temurin 官方镜像
+# 作为中间 stage 拷贝 JDK 目录过来，避免自己管理版本号和下载地址
+# ------------------------------------------------------------
+FROM eclipse-temurin:8-jdk-jammy AS jdk
+
+# ------------------------------------------------------------
+# Stage 3: 运行时镜像
 # ------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
 
@@ -54,6 +61,14 @@ WORKDIR /app
 
 # 从 builder 整体复制 venv（含 pip 包、Python stdlib 扩展）
 COPY --from=builder /opt/venv /opt/venv
+
+# 从 JDK stage 复制 JDK 8 目录（约 110MB，比 apt-get openjdk-17 还瘦）
+COPY --from=jdk /opt/java/openjdk /usr/lib/jvm/java-8-openjdk-amd64
+
+ENV JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64 \
+    PATH=/usr/lib/jvm/java-8-openjdk-amd64/bin:$PATH
+
+RUN java -version && javac -version
 
 # 复制应用源码（.dockerignore 已排除 .venv、tests、GjjAdapter、node_modules 等）
 COPY core/           ./core/
