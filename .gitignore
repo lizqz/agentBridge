@@ -8,3 +8,12 @@ wheels/
 
 # Virtual environments
 .venv
+/frontend/node_modules/
+/frontend/dist/
+.venv/
+/temp-debug-run/
+/.env
+/depends.log
+/.trae/
+/generated/
+/.idea/

@@ -1,0 +1,61 @@
+# Python 虚拟环境 —— 绝对不能进构建上下文
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# 版本控制
+.git/
+.gitignore
+.gitattributes
+.gitmodules
+
+# 测试与开发资产
+tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 前端开发产物 —— dist 会单独复制
+frontend/node_modules/
+frontend/src/
+frontend/*.config.*
+frontend/package*.json
+frontend/tsconfig*.json
+frontend/index.html
+
+# 大的 Java 骨架与压缩包 —— 运行时不用
+GjjAdapter/
+*.zip
+*.jar
+!project_distiller/vendor/**           # depends-0.9.7.jar 运行时需要
+*.class
+
+# 生成物与缓存
+generated/
+node1-extraction.json
+.cache/
+*.log
+.DS_Store
+Thumbs.db
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 顶层文档（子目录 md 运行时可能被读取，例如 ir/example-interface-document.md）
+/*.md
+docs/
