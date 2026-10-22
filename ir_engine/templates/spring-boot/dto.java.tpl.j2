@@ -1,0 +1,29 @@
+package {{ package }};
+
+{% for item in imports_list %}
+import {{ item }};
+{% endfor %}
+
+/** 由 IR 字段表确定性生成（spring-boot profile, Jinja2 模板）。 */
+{% for ann in class_annotations_list %}
+{{ ann }}
+{% endfor %}
+public class {{ class_name }} extends {{ base_class }} {
+{% for row in field_rows %}
+{{ row.javadoc }}
+{% for ann in row.annotations %}
+    {{ ann }}
+{% endfor %}
+    private {{ row.type }} {{ row.name }};
+
+{% endfor %}
+{% for row in field_rows %}
+    public {{ row.type }} get{{ row.accessor }}() {
+        return {{ row.name }};
+    }
+
+    public void set{{ row.accessor }}({{ row.type }} {{ row.name }}) {
+        this.{{ row.name }} = {{ row.name }};
+    }
+{% endfor %}
+}

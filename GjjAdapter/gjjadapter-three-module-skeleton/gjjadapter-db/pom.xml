@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example</groupId>
+        <artifactId>gjjadapter-parent</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>gjjadapter-db</artifactId>
+    <packaging>jar</packaging>
+    <description>MyBatis Mapper、XML 和数据库实体</description>
+    <dependencies>
+        <!-- TODO(接入): MyBatis、DB2/MySQL 驱动及行内数据源依赖。 -->
+    </dependencies>
+</project>

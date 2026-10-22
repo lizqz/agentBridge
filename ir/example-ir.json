@@ -1,0 +1,451 @@
+{
+  "irVersion": "1.0.0",
+  "transactions": [
+    {
+      "transactionCode": "TX_A",
+      "transactionName": "示例信息查询",
+      "entryType": "HTTP"
+    }
+  ],
+  "fieldTables": [
+    {
+      "transactionCode": "TX_A",
+      "requestFields": [
+        {
+          "name": "requestSerialNo",
+          "description": "请求流水号",
+          "type": {
+            "documentType": "Char(32)",
+            "targetType": "STRING",
+            "length": 32
+          },
+          "required": true,
+          "note": "由调用方提供，用于请求响应关联"
+        },
+        {
+          "name": "requestDate",
+          "description": "请求日期",
+          "type": {
+            "documentType": "Char(8)",
+            "targetType": "STRING",
+            "length": 8
+          },
+          "required": true,
+          "formatHint": "yyyyMMdd"
+        },
+        {
+          "name": "referenceNo",
+          "description": "示例业务引用号",
+          "type": {
+            "documentType": "Char(32)",
+            "targetType": "STRING",
+            "length": 32
+          },
+          "required": true
+        },
+        {
+          "name": "categoryCode",
+          "description": "示例类别码",
+          "type": {
+            "documentType": "Char(2)",
+            "targetType": "STRING",
+            "length": 2
+          },
+          "required": true,
+          "codeDimension": "CATEGORY_TYPE"
+        }
+      ],
+      "responseFields": [
+        {
+          "name": "requestSerialNo",
+          "description": "请求流水号",
+          "type": {
+            "documentType": "Char(32)",
+            "targetType": "STRING",
+            "length": 32
+          },
+          "required": true
+        },
+        {
+          "name": "responseCode",
+          "description": "响应状态码",
+          "type": {
+            "documentType": "Char(16)",
+            "targetType": "STRING",
+            "length": 16
+          },
+          "required": true
+        },
+        {
+          "name": "responseMessage",
+          "description": "响应说明",
+          "type": {
+            "documentType": "Char(128)",
+            "targetType": "STRING",
+            "length": 128
+          },
+          "required": true
+        },
+        {
+          "name": "resultValue",
+          "description": "示例查询结果",
+          "type": {
+            "documentType": "Char(64)",
+            "targetType": "STRING",
+            "length": 64
+          },
+          "required": false,
+          "note": "下游返回后仅做字段映射，不在 IR 中定义业务计算"
+        }
+      ]
+    }
+  ],
+  "codeTables": [
+    {
+      "codeSetId": "CATEGORY_SOURCE",
+      "dimensionName": "CATEGORY_TYPE",
+      "dimensionDescription": "示例类别源码集",
+      "codeSetRole": "SOURCE",
+      "scope": "TRANSACTION",
+      "transactionCodes": [
+        "TX_A"
+      ],
+      "values": [
+        {
+          "code": "A",
+          "meaning": "示例类别甲"
+        },
+        {
+          "code": "B",
+          "meaning": "示例类别乙"
+        }
+      ]
+    },
+    {
+      "codeSetId": "CATEGORY_TARGET",
+      "dimensionName": "CATEGORY_TYPE",
+      "dimensionDescription": "示例类别目标码集",
+      "codeSetRole": "TARGET",
+      "scope": "TRANSACTION",
+      "transactionCodes": [
+        "TX_A"
+      ],
+      "values": [
+        {
+          "code": "01",
+          "meaning": "示例类别甲"
+        },
+        {
+          "code": "02",
+          "meaning": "示例类别乙"
+        }
+      ]
+    }
+  ],
+  "cryptography": {
+    "globalSwitchReference": {
+      "referenceType": "CONFIG_ITEM",
+      "referenceName": "adapter.crypto.global-enabled"
+    },
+    "policies": [
+      {
+        "transactionCode": "TX_A",
+        "schemeId": "ENVELOPE_SM2_SM4",
+        "enabledReference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.crypto-enabled"
+        },
+        "algorithms": {
+          "keyTransport": "SM2",
+          "payloadCipher": "SM4",
+          "mode": "ECB",
+          "signature": "NONE"
+        },
+        "ciphertextEncoding": "BASE64",
+        "keyReferences": [
+          {
+            "purpose": "PEER_PUBLIC_KEY",
+            "reference": {
+              "referenceType": "CONFIG_ITEM",
+              "referenceName": "adapter.region.crypto.peer-public-key"
+            }
+          },
+          {
+            "purpose": "SELF_PRIVATE_KEY",
+            "reference": {
+              "referenceType": "CONFIG_ITEM",
+              "referenceName": "adapter.region.crypto.self-private-key"
+            }
+          }
+        ],
+        "sessionKey": {
+          "perMessage": true,
+          "lengthBytes": 16
+        }
+      }
+    ]
+  },
+  "communications": [
+    {
+      "communicationId": "HTTP_EXAMPLE",
+      "transactionCodes": [
+        "TX_A"
+      ],
+      "entryType": "HTTP",
+      "messageFormat": "JSON",
+      "characterEncoding": "UTF-8",
+      "routingStrategy": "METHOD_LEVEL",
+      "http": {
+        "method": "POST",
+        "endpointPath": "/api/example-query",
+        "contentType": "application/json"
+      }
+    }
+  ],
+  "generationDecisions": {
+    "project": {
+      "basePackage": "com.example.gjjadapter",
+      "modulePrefix": "gjjadapter",
+      "javaVersion": "8",
+      "modules": {
+        "api": "gjjadapter-service-api",
+        "db": "gjjadapter-db",
+        "impl": "gjjadapter-service-impl"
+      }
+    },
+    "artifactNames": [
+      {
+        "transactionCode": "TX_A",
+        "apiContract": "INTERACT",
+        "classBaseName": "ExampleQuery",
+        "apiMethodName": "exampleQuery",
+        "requestClassName": "ExampleQueryRequest",
+        "responseClassName": "ExampleQueryResponse",
+        "interactClassName": "ExampleQueryInteractImpl",
+        "managerClassName": "ExampleQueryManager",
+        "contextClassName": "ExampleQueryContext"
+      }
+    ],
+    "adaptationSeams": [
+      {
+        "seamId": "TX_A_REFERENCE_FIELD",
+        "transactionCode": "TX_A",
+        "kind": "FIELD_MAPPING",
+        "direction": "REQUEST_TO_DOWNSTREAM",
+        "sourceField": "request.referenceNo",
+        "targetField": "downstreamRequest.reference_id"
+      },
+      {
+        "seamId": "TX_A_CATEGORY_CODE",
+        "transactionCode": "TX_A",
+        "kind": "CODE_MAPPING",
+        "direction": "REQUEST_TO_DOWNSTREAM",
+        "sourceField": "request.categoryCode",
+        "targetField": "downstreamRequest.category_code",
+        "dimensionName": "CATEGORY_TYPE",
+        "sourceCodeSetId": "CATEGORY_SOURCE",
+        "targetCodeSetId": "CATEGORY_TARGET",
+        "mappings": [
+          {
+            "sourceCode": "A",
+            "targetCode": "01"
+          },
+          {
+            "sourceCode": "B",
+            "targetCode": "02"
+          }
+        ]
+      },
+      {
+        "seamId": "TX_A_REQUEST_DATE",
+        "transactionCode": "TX_A",
+        "kind": "FORMAT_CONVERSION",
+        "direction": "REQUEST_TO_DOWNSTREAM",
+        "sourceField": "request.requestDate",
+        "targetField": "downstreamRequest.request_date",
+        "dataKind": "DATE",
+        "sourceFormat": "yyyyMMdd",
+        "targetFormat": "yyyy-MM-dd"
+      },
+      {
+        "seamId": "TX_A_RESULT_FIELD",
+        "transactionCode": "TX_A",
+        "kind": "FIELD_MAPPING",
+        "direction": "DOWNSTREAM_TO_RESPONSE",
+        "sourceField": "downstreamResponse.result_value",
+        "targetField": "response.resultValue"
+      }
+    ],
+    "businessStubs": [
+      {
+        "stubId": "TX_A_BUSINESS",
+        "transactionCode": "TX_A",
+        "className": "ExampleQueryManager",
+        "methodName": "bizProcessor",
+        "bodyPolicy": "EMPTY_TODO_ONLY",
+        "responsibility": "人工填写已确认的业务规则；Agent 不生成任何业务判断或计算"
+      }
+    ],
+    "regionProfileItems": [
+      {
+        "itemName": "cryptoGlobalEnabled",
+        "valueType": "BOOLEAN",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.crypto.global-enabled"
+        },
+        "appliesToTransactions": [],
+        "description": "全局加解密开关"
+      },
+      {
+        "itemName": "cryptoEnabled",
+        "valueType": "BOOLEAN",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.crypto-enabled"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区交易加解密开关"
+      },
+      {
+        "itemName": "cryptoScheme",
+        "valueType": "ENUM",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.crypto.scheme"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区交易使用的加解密方案标识"
+      },
+      {
+        "itemName": "peerPublicKeyRef",
+        "valueType": "STRING",
+        "required": true,
+        "sensitive": true,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.crypto.peer-public-key"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "对端公钥配置引用；IR 不保存公钥内容"
+      },
+      {
+        "itemName": "selfPrivateKeyRef",
+        "valueType": "STRING",
+        "required": true,
+        "sensitive": true,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.crypto.self-private-key"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "本方私钥配置引用；IR 不保存私钥内容"
+      },
+      {
+        "itemName": "messageFormat",
+        "valueType": "ENUM",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.message.format"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区报文格式"
+      },
+      {
+        "itemName": "characterEncoding",
+        "valueType": "ENUM",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.message.charset"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区报文字符编码"
+      },
+      {
+        "itemName": "fieldMappings",
+        "valueType": "MAP",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.mapping.fields"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区请求和响应字段映射表"
+      },
+      {
+        "itemName": "codeMappings",
+        "valueType": "MAP",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.mapping.codes"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区码值映射表"
+      },
+      {
+        "itemName": "formatRules",
+        "valueType": "MAP",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.mapping.formats"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "地区日期、金额和期限格式规则"
+      },
+      {
+        "itemName": "downstreamAddress",
+        "valueType": "URI",
+        "required": true,
+        "sensitive": false,
+        "reference": {
+          "referenceType": "CONFIG_ITEM",
+          "referenceName": "adapter.region.downstream.address"
+        },
+        "appliesToTransactions": [
+          "TX_A"
+        ],
+        "description": "下游地址配置项；IR 不保存真实地址"
+      }
+    ],
+    "persistencePlans": [
+      {
+        "transactionCode": "TX_A",
+        "mode": "NONE",
+        "reason": "示例查询交易不持久化，DB 模块只保留通用扩展位置"
+      }
+    ]
+  }
+}

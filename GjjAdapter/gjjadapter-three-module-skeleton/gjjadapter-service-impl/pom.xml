@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example</groupId>
+        <artifactId>gjjadapter-parent</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>gjjadapter-service-impl</artifactId>
+    <packaging>jar</packaging>
+    <description>入口、编排、业务管理、适配、加解密与下游实现</description>
+    <dependencies>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>gjjadapter-service-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>gjjadapter-db</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--
+          TODO(接入): Dubbo、行内父框架、配置中心、分布式任务、MyBatis、CXF、
+          限流、Redis 和国密库依赖。
+        -->
+    </dependencies>
+</project>

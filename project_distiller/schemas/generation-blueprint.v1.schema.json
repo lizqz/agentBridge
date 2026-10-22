@@ -1,0 +1,394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/project-distiller/generation-blueprint.v1.schema.json",
+  "title": "Resolved Generation Blueprint v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "blueprintVersion",
+    "blueprintId",
+    "generatedAt",
+    "confirmedIrRef",
+    "templateRef",
+    "placementSelections",
+    "artifacts",
+    "readiness"
+  ],
+  "properties": {
+    "blueprintVersion": {
+      "const": "1.0"
+    },
+    "blueprintId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "confirmedIrRef": {
+      "$ref": "#/$defs/confirmedIrRef"
+    },
+    "templateRef": {
+      "$ref": "#/$defs/templateRef"
+    },
+    "placementSelections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/placementSelection"
+      }
+    },
+    "layerPlacementChecks": {
+      "type": "array",
+      "minItems": 7,
+      "maxItems": 7,
+      "items": {
+        "$ref": "#/$defs/layerPlacementCheck"
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "readiness": {
+      "$ref": "#/$defs/readiness"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "javaPackage": {
+      "type": "string",
+      "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*$"
+    },
+    "javaType": {
+      "type": "string",
+      "pattern": "^[A-Za-z_$][A-Za-z0-9_$.]*(?:<[A-Za-z0-9_$., ?<>]+>)?$"
+    },
+    "layerName": {
+      "enum": [
+        "entry",
+        "orchestration",
+        "business",
+        "adaptation",
+        "downstream",
+        "config",
+        "db"
+      ]
+    },
+    "confidenceStatus": {
+      "enum": [
+        "DETERMINISTIC",
+        "HIGH_CONFIDENCE",
+        "NEEDS_CONFIRMATION",
+        "HUMAN_CONFIRMED",
+        "UNSUPPORTED"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "description"],
+      "properties": {
+        "kind": {
+          "enum": ["CONFIRMED_IR", "SKELETON_TEMPLATE", "RULE", "HUMAN"]
+        },
+        "sourcePath": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "fieldPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "evidenceList": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/evidence"
+      }
+    },
+    "humanConfirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "summary"],
+      "properties": {
+        "status": {
+          "enum": ["NOT_REQUIRED", "PENDING", "CONFIRMED", "REJECTED"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmedBy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "confirmedIrRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "irVersion", "confirmationStatus"],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "irVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmationStatus": {
+          "const": "CONFIRMED"
+        }
+      }
+    },
+    "templateRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "templateVersion",
+        "sourceArchiveSha256",
+        "confirmationStatus"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "templateVersion": {
+          "const": "1.0"
+        },
+        "sourceArchiveSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "confirmationStatus": {
+          "enum": ["PENDING", "CONFIRMED"]
+        }
+      }
+    },
+    "placementSelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactRole",
+        "layer",
+        "module",
+        "package",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "artifactRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "layerPlacementCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkId",
+        "layer",
+        "module",
+        "package",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "checkId": {
+          "type": "string",
+          "pattern": "^LAYER_ANCHOR_(ENTRY|ORCHESTRATION|BUSINESS|ADAPTATION|DOWNSTREAM|CONFIG|DB)$"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactId",
+        "artifactRole",
+        "layer",
+        "module",
+        "package",
+        "class",
+        "suffix",
+        "extends",
+        "implements",
+        "annotations",
+        "outputPath",
+        "conflictPolicy",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "transactionCode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "class": {
+          "type": "string",
+          "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
+        },
+        "suffix": {
+          "type": "string"
+        },
+        "extends": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/javaType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "implements": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/javaType"
+          }
+        },
+        "annotations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "outputPath": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/relativePath"
+            },
+            {
+              "pattern": "\\.java$"
+            }
+          ]
+        },
+        "conflictPolicy": {
+          "enum": ["FAIL", "SKIP", "REPLACE_GENERATED_ONLY"]
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "readiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reasons", "unresolvedCount"],
+      "properties": {
+        "status": {
+          "enum": ["READY", "NEEDS_CONFIRMATION", "BLOCKED"]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unresolvedCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

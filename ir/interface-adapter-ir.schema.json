@@ -1,0 +1,1522 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:example:gjj-adapter:ir-schema:1.0.0",
+  "title": "接口智能适配 Agent 中间表示（IR）",
+  "description": "节点①提取、节点②确认、节点③决策后的完整 IR。IR 只保存结构化事实与决策，不保存代码或任何密钥明文。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "irVersion",
+    "transactions",
+    "fieldTables",
+    "codeTables",
+    "cryptography",
+    "communications",
+    "generationDecisions"
+  ],
+  "properties": {
+    "irVersion": {
+      "const": "1.0.0",
+      "description": "IR 契约版本，与输入文档版本无关。"
+    },
+    "transactions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Transaction"
+      },
+      "description": "交易清单。transactionCode 在整个 IR 内必须唯一，由校验脚本做跨项检查。"
+    },
+    "fieldTables": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/TransactionFieldTable"
+      },
+      "description": "每笔交易的请求和响应字段表。字段名保留文档原始大小写。"
+    },
+    "codeTables": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CodeTable"
+      },
+      "description": "源码集和目标码集。没有码值的文档使用空数组，不得伪造码值。"
+    },
+    "cryptography": {
+      "$ref": "#/$defs/CryptographyGroup"
+    },
+    "communications": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/CommunicationBinding"
+      },
+      "description": "入口通讯约束。每笔交易至少且只能归属一个入口绑定，由校验脚本检查。"
+    },
+    "generationDecisions": {
+      "$ref": "#/$defs/GenerationDecisions"
+    },
+    "qualityMetadata": {
+      "$ref": "#/$defs/QualityMetadata",
+      "description": "v2.1 质量元数据：置信度分布、已解决冲突、反推候选。全部可选，向后兼容。"
+    }
+  },
+  "$defs": {
+    "NonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": ".*\\S.*"
+    },
+    "Identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+    },
+    "TransactionCode": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "JavaClassName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Z][A-Za-z0-9]*$"
+    },
+    "JavaMethodName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][A-Za-z0-9]*$"
+    },
+    "FieldReference": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 256,
+      "pattern": "^(request|response|downstreamRequest|downstreamResponse)\\.[A-Za-z_][A-Za-z0-9_.\\[\\]-]*$"
+    },
+    "Transaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transactionCode",
+        "transactionName",
+        "entryType"
+      ],
+      "properties": {
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "transactionName": {
+          "$ref": "#/$defs/NonBlankString"
+        },
+        "entryType": {
+          "enum": [
+            "HTTP",
+            "SOCKET"
+          ]
+        },
+        "confidence": {
+          "enum": ["HIGH", "MEDIUM", "LOW"],
+          "description": "v2.1 置信度标注，可选。HIGH=结构化表格/显式定义，MEDIUM=样例报文/交叉引用，LOW=散文/LLM 推断。"
+        },
+        "source": {
+          "enum": ["STRUCTURED_TABLE", "EXPLICIT_DEFINITION", "SAMPLE_MESSAGE", "CROSS_REFERENCE", "PROSE", "LLM_INFERENCE"],
+          "description": "v2.1 来源标注，可选。"
+        }
+      }
+    },
+    "FieldType": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "documentType",
+        "targetType"
+      ],
+      "properties": {
+        "documentType": {
+          "$ref": "#/$defs/NonBlankString",
+          "description": "接口文档中的原始类型文本，如 Char(32)。"
+        },
+        "targetType": {
+          "enum": [
+            "STRING",
+            "INTEGER",
+            "LONG",
+            "DECIMAL",
+            "BOOLEAN",
+            "DATE",
+            "DATETIME",
+            "OBJECT",
+            "ARRAY",
+            "BINARY"
+          ],
+          "description": "节点③按固定规则归一化的目标类型，不是代码片段。"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "precision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scale": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "itemType": {
+          "enum": [
+            "STRING",
+            "INTEGER",
+            "LONG",
+            "DECIMAL",
+            "BOOLEAN",
+            "OBJECT"
+          ]
+        }
+      }
+    },
+    "Field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "description",
+        "type",
+        "required"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^\\S+$",
+          "description": "保持接口文档中的原始大小写。"
+        },
+        "description": {
+          "$ref": "#/$defs/NonBlankString"
+        },
+        "type": {
+          "$ref": "#/$defs/FieldType"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "codeDimension": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "formatHint": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "confidence": {
+          "enum": ["HIGH", "MEDIUM", "LOW"],
+          "description": "v2.1 置信度标注，可选。"
+        },
+        "source": {
+          "enum": ["STRUCTURED_TABLE", "EXPLICIT_DEFINITION", "SAMPLE_MESSAGE", "CROSS_REFERENCE", "PROSE", "LLM_INFERENCE"],
+          "description": "v2.1 来源标注，可选。"
+        }
+      }
+    },
+    "TransactionFieldTable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transactionCode",
+        "requestFields",
+        "responseFields"
+      ],
+      "properties": {
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "requestFields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        },
+        "responseFields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        }
+      }
+    },
+    "CodeValue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "meaning"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "meaning": {
+          "$ref": "#/$defs/NonBlankString"
+        }
+      }
+    },
+    "CodeTable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "codeSetId",
+        "dimensionName",
+        "dimensionDescription",
+        "codeSetRole",
+        "scope",
+        "transactionCodes",
+        "values"
+      ],
+      "properties": {
+        "codeSetId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "dimensionName": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "dimensionDescription": {
+          "$ref": "#/$defs/NonBlankString"
+        },
+        "codeSetRole": {
+          "enum": [
+            "SOURCE",
+            "TARGET"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "GLOBAL",
+            "TRANSACTION"
+          ]
+        },
+        "transactionCodes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/TransactionCode"
+          }
+        },
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/CodeValue"
+          }
+        },
+        "confidence": {
+          "enum": ["HIGH", "MEDIUM", "LOW"],
+          "description": "v2.1 置信度标注，可选。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "TRANSACTION"
+              }
+            },
+            "required": [
+              "scope"
+            ]
+          },
+          "then": {
+            "properties": {
+              "transactionCodes": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ConfigReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "referenceType",
+        "referenceName"
+      ],
+      "properties": {
+        "referenceType": {
+          "enum": [
+            "CONFIG_ITEM",
+            "ENVIRONMENT_VARIABLE",
+            "SECRET_ALIAS",
+            "DEPLOYMENT_PLACEHOLDER"
+          ]
+        },
+        "referenceName": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "description": "只允许配置项名、环境变量名、密钥别名或 TBD_ 开头的待部署配置占位名，不允许密钥值。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "referenceType": {
+                "const": "CONFIG_ITEM"
+              }
+            },
+            "required": [
+              "referenceType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "referenceName": {
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{2,127}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "referenceType": {
+                "const": "ENVIRONMENT_VARIABLE"
+              }
+            },
+            "required": [
+              "referenceType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "referenceName": {
+                "pattern": "^[A-Z][A-Z0-9_]{2,127}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "referenceType": {
+                "const": "SECRET_ALIAS"
+              }
+            },
+            "required": [
+              "referenceType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "referenceName": {
+                "pattern": "^[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)+$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "referenceType": {
+                "const": "DEPLOYMENT_PLACEHOLDER"
+              }
+            },
+            "required": [
+              "referenceType"
+            ]
+          },
+          "then": {
+            "properties": {
+              "referenceName": {
+                "pattern": "^TBD_[A-Z0-9][A-Z0-9_]{2,123}$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "KeyReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purpose",
+        "reference"
+      ],
+      "properties": {
+        "purpose": {
+          "enum": [
+            "PEER_PUBLIC_KEY",
+            "SELF_PRIVATE_KEY",
+            "STATIC_SYMMETRIC_KEY"
+          ]
+        },
+        "reference": {
+          "$ref": "#/$defs/ConfigReference"
+        }
+      }
+    },
+    "DeploymentPlaceholderReference": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ConfigReference"
+        },
+        {
+          "type": "object",
+          "required": [
+            "referenceType"
+          ],
+          "properties": {
+            "referenceType": {
+              "const": "DEPLOYMENT_PLACEHOLDER"
+            }
+          }
+        }
+      ]
+    },
+    "CryptoAlgorithms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "keyTransport",
+        "payloadCipher",
+        "mode",
+        "signature"
+      ],
+      "properties": {
+        "keyTransport": {
+          "enum": [
+            "NONE",
+            "SM2"
+          ]
+        },
+        "payloadCipher": {
+          "enum": [
+            "NONE",
+            "SM4"
+          ]
+        },
+        "mode": {
+          "oneOf": [
+            {
+              "enum": [
+                "NONE",
+                "ECB",
+                "CBC",
+                "GCM"
+              ]
+            },
+            {
+              "$ref": "#/$defs/DeploymentPlaceholderReference"
+            }
+          ]
+        },
+        "signature": {
+          "enum": [
+            "NONE",
+            "SM2",
+            "SM3_WITH_SM2"
+          ]
+        }
+      }
+    },
+    "SessionKeyPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "perMessage",
+        "lengthBytes"
+      ],
+      "properties": {
+        "perMessage": {
+          "const": true
+        },
+        "lengthBytes": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 64
+            },
+            {
+              "$ref": "#/$defs/DeploymentPlaceholderReference"
+            }
+          ]
+        }
+      }
+    },
+    "CryptoPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transactionCode",
+        "schemeId",
+        "enabledReference",
+        "algorithms",
+        "ciphertextEncoding",
+        "keyReferences"
+      ],
+      "properties": {
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "schemeId": {
+          "enum": [
+            "NONE",
+            "ENVELOPE_SM2_SM4",
+            "STATIC_SM4_ECB"
+          ]
+        },
+        "enabledReference": {
+          "$ref": "#/$defs/ConfigReference"
+        },
+        "algorithms": {
+          "$ref": "#/$defs/CryptoAlgorithms"
+        },
+        "ciphertextEncoding": {
+          "oneOf": [
+            {
+              "enum": [
+                "NONE",
+                "BASE64",
+                "HEX"
+              ]
+            },
+            {
+              "$ref": "#/$defs/DeploymentPlaceholderReference"
+            }
+          ]
+        },
+        "keyReferences": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/KeyReference"
+          }
+        },
+        "sessionKey": {
+          "$ref": "#/$defs/SessionKeyPolicy"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "schemeId": {
+                "const": "NONE"
+              }
+            },
+            "required": [
+              "schemeId"
+            ]
+          },
+          "then": {
+            "properties": {
+              "algorithms": {
+                "properties": {
+                  "keyTransport": {
+                    "const": "NONE"
+                  },
+                  "payloadCipher": {
+                    "const": "NONE"
+                  },
+                  "mode": {
+                    "const": "NONE"
+                  },
+                  "signature": {
+                    "const": "NONE"
+                  }
+                }
+              },
+              "ciphertextEncoding": {
+                "const": "NONE"
+              },
+              "keyReferences": {
+                "maxItems": 0
+              }
+            },
+            "not": {
+              "required": [
+                "sessionKey"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "schemeId": {
+                "const": "ENVELOPE_SM2_SM4"
+              }
+            },
+            "required": [
+              "schemeId"
+            ]
+          },
+          "then": {
+            "required": [
+              "sessionKey"
+            ],
+            "properties": {
+              "algorithms": {
+                "properties": {
+                  "keyTransport": {
+                    "const": "SM2"
+                  },
+                  "payloadCipher": {
+                    "const": "SM4"
+                  },
+                  "signature": {
+                    "const": "NONE"
+                  }
+                }
+              },
+              "ciphertextEncoding": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "BASE64",
+                      "HEX"
+                    ]
+                  },
+                  {
+                    "$ref": "#/$defs/DeploymentPlaceholderReference"
+                  }
+                ]
+              },
+              "keyReferences": {
+                "minItems": 2,
+                "maxItems": 2,
+                "allOf": [
+                  {
+                    "contains": {
+                      "properties": {
+                        "purpose": {
+                          "const": "PEER_PUBLIC_KEY"
+                        }
+                      },
+                      "required": [
+                        "purpose"
+                      ]
+                    }
+                  },
+                  {
+                    "contains": {
+                      "properties": {
+                        "purpose": {
+                          "const": "SELF_PRIVATE_KEY"
+                        }
+                      },
+                      "required": [
+                        "purpose"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "schemeId": {
+                "const": "STATIC_SM4_ECB"
+              }
+            },
+            "required": [
+              "schemeId"
+            ]
+          },
+          "then": {
+            "properties": {
+              "algorithms": {
+                "properties": {
+                  "keyTransport": {
+                    "const": "NONE"
+                  },
+                  "payloadCipher": {
+                    "const": "SM4"
+                  },
+                  "mode": {
+                    "const": "ECB"
+                  },
+                  "signature": {
+                    "const": "NONE"
+                  }
+                }
+              },
+              "ciphertextEncoding": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "BASE64",
+                      "HEX"
+                    ]
+                  },
+                  {
+                    "$ref": "#/$defs/DeploymentPlaceholderReference"
+                  }
+                ]
+              },
+              "keyReferences": {
+                "minItems": 1,
+                "maxItems": 1,
+                "contains": {
+                  "properties": {
+                    "purpose": {
+                      "const": "STATIC_SYMMETRIC_KEY"
+                    }
+                  },
+                  "required": [
+                    "purpose"
+                  ]
+                }
+              }
+            },
+            "not": {
+              "required": [
+                "sessionKey"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "CryptographyGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "globalSwitchReference",
+        "policies"
+      ],
+      "properties": {
+        "globalSwitchReference": {
+          "$ref": "#/$defs/ConfigReference"
+        },
+        "policies": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/CryptoPolicy"
+          }
+        }
+      }
+    },
+    "HttpBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "endpointPath",
+        "contentType"
+      ],
+      "properties": {
+        "method": {
+          "enum": [
+            "POST"
+          ]
+        },
+        "endpointPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^/[A-Za-z0-9_./{}-]*$"
+        },
+        "contentType": {
+          "enum": [
+            "application/json",
+            "application/xml",
+            "text/xml",
+            "text/plain"
+          ]
+        }
+      }
+    },
+    "SocketBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "framing",
+        "transactionCodeField"
+      ],
+      "properties": {
+        "framing": {
+          "enum": [
+            "LENGTH_PREFIXED",
+            "DELIMITER_TERMINATED",
+            "FIXED_LENGTH"
+          ]
+        },
+        "lengthHeaderBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "delimiter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "fixedLengthBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "transactionCodeField": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "framing": {
+                "const": "LENGTH_PREFIXED"
+              }
+            },
+            "required": [
+              "framing"
+            ]
+          },
+          "then": {
+            "required": [
+              "lengthHeaderBytes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "framing": {
+                "const": "DELIMITER_TERMINATED"
+              }
+            },
+            "required": [
+              "framing"
+            ]
+          },
+          "then": {
+            "required": [
+              "delimiter"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "framing": {
+                "const": "FIXED_LENGTH"
+              }
+            },
+            "required": [
+              "framing"
+            ]
+          },
+          "then": {
+            "required": [
+              "fixedLengthBytes"
+            ]
+          }
+        }
+      ]
+    },
+    "CommunicationBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "communicationId",
+        "transactionCodes",
+        "entryType",
+        "messageFormat",
+        "characterEncoding",
+        "routingStrategy"
+      ],
+      "properties": {
+        "communicationId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "transactionCodes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/TransactionCode"
+          }
+        },
+        "entryType": {
+          "enum": [
+            "HTTP",
+            "SOCKET"
+          ]
+        },
+        "messageFormat": {
+          "enum": [
+            "JSON",
+            "XML"
+          ]
+        },
+        "characterEncoding": {
+          "enum": [
+            "UTF-8",
+            "GBK"
+          ]
+        },
+        "routingStrategy": {
+          "enum": [
+            "METHOD_LEVEL",
+            "TRANSACTION_CODE",
+            "DIRECT_MANAGER"
+          ]
+        },
+        "http": {
+          "$ref": "#/$defs/HttpBinding"
+        },
+        "socket": {
+          "$ref": "#/$defs/SocketBinding"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "entryType": {
+                "const": "HTTP"
+              }
+            },
+            "required": [
+              "entryType"
+            ]
+          },
+          "then": {
+            "required": [
+              "http"
+            ],
+            "properties": {
+              "routingStrategy": {
+                "enum": [
+                  "METHOD_LEVEL",
+                  "DIRECT_MANAGER"
+                ]
+              }
+            },
+            "not": {
+              "required": [
+                "socket"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "entryType": {
+                "const": "SOCKET"
+              }
+            },
+            "required": [
+              "entryType"
+            ]
+          },
+          "then": {
+            "required": [
+              "socket"
+            ],
+            "properties": {
+              "routingStrategy": {
+                "const": "TRANSACTION_CODE"
+              }
+            },
+            "not": {
+              "required": [
+                "http"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ProjectDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "basePackage",
+        "modulePrefix",
+        "javaVersion",
+        "modules"
+      ],
+      "properties": {
+        "basePackage": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+$"
+        },
+        "modulePrefix": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "javaVersion": {
+          "const": "8"
+        },
+        "modules": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "api",
+            "db",
+            "impl"
+          ],
+          "properties": {
+            "api": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*-service-api$"
+            },
+            "db": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*-db$"
+            },
+            "impl": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*-service-impl$"
+            }
+          }
+        }
+      }
+    },
+    "ArtifactNames": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transactionCode",
+        "apiContract",
+        "classBaseName",
+        "apiMethodName",
+        "requestClassName",
+        "responseClassName",
+        "interactClassName",
+        "managerClassName",
+        "contextClassName"
+      ],
+      "properties": {
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "apiContract": {
+          "enum": [
+            "INTERACT",
+            "PUSH_DATA",
+            "OPERATE"
+          ]
+        },
+        "classBaseName": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "apiMethodName": {
+          "$ref": "#/$defs/JavaMethodName"
+        },
+        "requestClassName": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "responseClassName": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "interactClassName": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "managerClassName": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "contextClassName": {
+          "$ref": "#/$defs/JavaClassName"
+        }
+      }
+    },
+    "FieldMappingSeam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seamId",
+        "transactionCode",
+        "kind",
+        "direction",
+        "sourceField",
+        "targetField"
+      ],
+      "properties": {
+        "seamId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "kind": {
+          "const": "FIELD_MAPPING"
+        },
+        "direction": {
+          "enum": [
+            "REQUEST_TO_DOWNSTREAM",
+            "DOWNSTREAM_TO_RESPONSE"
+          ]
+        },
+        "sourceField": {
+          "$ref": "#/$defs/FieldReference"
+        },
+        "targetField": {
+          "$ref": "#/$defs/FieldReference"
+        }
+      }
+    },
+    "CodeMappingEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceCode",
+        "targetCode"
+      ],
+      "properties": {
+        "sourceCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "targetCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "CodeMappingSeam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seamId",
+        "transactionCode",
+        "kind",
+        "direction",
+        "sourceField",
+        "targetField",
+        "dimensionName",
+        "sourceCodeSetId",
+        "targetCodeSetId",
+        "mappings"
+      ],
+      "properties": {
+        "seamId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "kind": {
+          "const": "CODE_MAPPING"
+        },
+        "direction": {
+          "enum": [
+            "REQUEST_TO_DOWNSTREAM",
+            "DOWNSTREAM_TO_RESPONSE"
+          ]
+        },
+        "sourceField": {
+          "$ref": "#/$defs/FieldReference"
+        },
+        "targetField": {
+          "$ref": "#/$defs/FieldReference"
+        },
+        "dimensionName": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "sourceCodeSetId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "targetCodeSetId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "mappings": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/CodeMappingEntry"
+          }
+        }
+      }
+    },
+    "FormatConversionSeam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seamId",
+        "transactionCode",
+        "kind",
+        "direction",
+        "sourceField",
+        "targetField",
+        "dataKind",
+        "sourceFormat",
+        "targetFormat"
+      ],
+      "properties": {
+        "seamId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "kind": {
+          "const": "FORMAT_CONVERSION"
+        },
+        "direction": {
+          "enum": [
+            "REQUEST_TO_DOWNSTREAM",
+            "DOWNSTREAM_TO_RESPONSE"
+          ]
+        },
+        "sourceField": {
+          "$ref": "#/$defs/FieldReference"
+        },
+        "targetField": {
+          "$ref": "#/$defs/FieldReference"
+        },
+        "dataKind": {
+          "enum": [
+            "DATE",
+            "DATETIME",
+            "AMOUNT",
+            "TERM",
+            "TEXT"
+          ]
+        },
+        "sourceFormat": {
+          "$ref": "#/$defs/NonBlankString"
+        },
+        "targetFormat": {
+          "$ref": "#/$defs/NonBlankString"
+        }
+      }
+    },
+    "AdaptationSeam": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/FieldMappingSeam"
+        },
+        {
+          "$ref": "#/$defs/CodeMappingSeam"
+        },
+        {
+          "$ref": "#/$defs/FormatConversionSeam"
+        }
+      ]
+    },
+    "BusinessStub": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stubId",
+        "transactionCode",
+        "className",
+        "methodName",
+        "bodyPolicy",
+        "responsibility"
+      ],
+      "properties": {
+        "stubId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "className": {
+          "$ref": "#/$defs/JavaClassName"
+        },
+        "methodName": {
+          "$ref": "#/$defs/JavaMethodName"
+        },
+        "bodyPolicy": {
+          "const": "EMPTY_TODO_ONLY"
+        },
+        "responsibility": {
+          "$ref": "#/$defs/NonBlankString"
+        }
+      }
+    },
+    "RegionProfileItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "itemName",
+        "valueType",
+        "required",
+        "sensitive",
+        "reference",
+        "appliesToTransactions",
+        "description"
+      ],
+      "properties": {
+        "itemName": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "valueType": {
+          "enum": [
+            "BOOLEAN",
+            "STRING",
+            "INTEGER",
+            "ENUM",
+            "URI",
+            "MAP"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "sensitive": {
+          "type": "boolean"
+        },
+        "reference": {
+          "$ref": "#/$defs/ConfigReference"
+        },
+        "appliesToTransactions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/TransactionCode"
+          }
+        },
+        "description": {
+          "$ref": "#/$defs/NonBlankString"
+        }
+      }
+    },
+    "PersistencePlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transactionCode",
+        "mode",
+        "reason"
+      ],
+      "properties": {
+        "transactionCode": {
+          "$ref": "#/$defs/TransactionCode"
+        },
+        "mode": {
+          "enum": [
+            "NONE",
+            "PLACEHOLDER"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/NonBlankString"
+        }
+      }
+    },
+    "GenerationDecisions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "artifactNames",
+        "adaptationSeams",
+        "businessStubs",
+        "regionProfileItems",
+        "persistencePlans"
+      ],
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectDecision"
+        },
+        "artifactNames": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactNames"
+          }
+        },
+        "adaptationSeams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AdaptationSeam"
+          }
+        },
+        "businessStubs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/BusinessStub"
+          }
+        },
+        "regionProfileItems": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/RegionProfileItem"
+          }
+        },
+        "persistencePlans": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PersistencePlan"
+          }
+        },
+        "emitterProfile": {
+          "enum": [
+            "plain-java",
+            "spring-boot"
+          ],
+          "description": "Java 工程发射 profile；缺省为 plain-java（纯 JDK8 骨架）。"
+        }
+      }
+    },
+    "QualityMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "confidenceDistribution": {
+          "type": "object",
+          "properties": {
+            "HIGH": { "type": "integer", "minimum": 0 },
+            "MEDIUM": { "type": "integer", "minimum": 0 },
+            "LOW": { "type": "integer", "minimum": 0 }
+          },
+          "description": "各置信度层级的事实数量统计。"
+        },
+        "conflictsResolved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "item": { "type": "string" },
+              "arbitration": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          },
+          "description": "已由阶段⓪.5 自动仲裁解决的冲突清单。"
+        },
+        "inferenceCandidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "item": { "type": "string" },
+              "source": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          },
+          "description": "非文档源反推候选清单，默认不进入 IR。"
+        }
+      }
+    }
+  }
+}

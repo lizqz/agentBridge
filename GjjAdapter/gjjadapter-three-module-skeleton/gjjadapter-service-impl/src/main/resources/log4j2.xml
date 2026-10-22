@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+    <!-- TODO(接入): 按行内日志规范配置 Appender、脱敏和归档策略。 -->
+    <Appenders/>
+    <Loggers/>
+</Configuration>

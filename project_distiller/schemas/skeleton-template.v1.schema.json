@@ -1,0 +1,903 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/project-distiller/skeleton-template.v1.schema.json",
+  "title": "Reference Project Skeleton Template v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "templateVersion",
+    "templateId",
+    "templateName",
+    "generatedAt",
+    "source",
+    "build",
+    "basePackage",
+    "modulePrefix",
+    "modules",
+    "layers",
+    "namingConventions",
+    "typeContracts",
+    "commonAnnotations",
+    "resourcePlacements",
+    "extensionPoints",
+    "reusableComponents",
+    "protectedPaths",
+    "readiness",
+    "unresolved"
+  ],
+  "properties": {
+    "templateVersion": {
+      "const": "1.0"
+    },
+    "templateId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "templateName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "build": {
+      "$ref": "#/$defs/buildDecision"
+    },
+    "basePackage": {
+      "$ref": "#/$defs/basePackageDecision"
+    },
+    "modulePrefix": {
+      "$ref": "#/$defs/modulePrefixDecision"
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/moduleDecision"
+      }
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 7,
+      "maxItems": 7,
+      "items": {
+        "$ref": "#/$defs/layerDecision"
+      }
+    },
+    "namingConventions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/namingDecision"
+      }
+    },
+    "typeContracts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/typeContractDecision"
+      }
+    },
+    "commonAnnotations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/annotationDecision"
+      }
+    },
+    "resourcePlacements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resourcePlacementDecision"
+      }
+    },
+    "extensionPoints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/extensionPointDecision"
+      }
+    },
+    "reusableComponents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/reusableComponentDecision"
+      }
+    },
+    "protectedPaths": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/protectedPathDecision"
+      }
+    },
+    "readiness": {
+      "$ref": "#/$defs/readiness"
+    },
+    "unresolved": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unresolvedDecision"
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "javaPackage": {
+      "type": "string",
+      "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*$"
+    },
+    "layerName": {
+      "enum": [
+        "entry",
+        "orchestration",
+        "business",
+        "adaptation",
+        "downstream",
+        "config",
+        "db"
+      ]
+    },
+    "confidenceStatus": {
+      "enum": [
+        "DETERMINISTIC",
+        "HIGH_CONFIDENCE",
+        "NEEDS_CONFIRMATION",
+        "HUMAN_CONFIRMED",
+        "UNSUPPORTED"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "description"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "POM",
+            "JAVA_SOURCE",
+            "RESOURCE",
+            "DEPENDS_FILE_GRAPH",
+            "DEPENDS_STRUCTURE_GRAPH",
+            "RULE",
+            "AI",
+            "HUMAN"
+          ]
+        },
+        "sourceFile": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "evidenceList": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/evidence"
+      }
+    },
+    "humanConfirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "summary"],
+      "properties": {
+        "status": {
+          "enum": ["NOT_REQUIRED", "PENDING", "CONFIRMED", "REJECTED"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmedBy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirmedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "projectName",
+        "archiveSha256",
+        "distillationReportSha256",
+        "depends"
+      ],
+      "properties": {
+        "projectName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archiveName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archiveSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "distillationReportSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "productionJavaSourceFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "depends": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "engine",
+            "sourceCoverage",
+            "productionTypeCoverage"
+          ],
+          "properties": {
+            "engine": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sourceCoverage": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "productionTypeCoverage": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
+    "buildDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "system",
+        "rootDescriptor",
+        "packaging",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "system": {
+          "enum": ["MAVEN", "GRADLE", "OTHER"]
+        },
+        "rootDescriptor": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "packaging": {
+          "type": "string",
+          "minLength": 1
+        },
+        "groupId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceEncoding": {
+          "type": "string",
+          "minLength": 1
+        },
+        "javaVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "basePackageDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "evidence", "confidenceStatus", "humanConfirmation"],
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "modulePrefixDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "evidence", "confidenceStatus", "humanConfirmation"],
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "moduleDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "artifactId",
+        "path",
+        "role",
+        "packaging",
+        "dependencies",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "role": {
+          "enum": ["api", "impl", "db", "shared", "other"]
+        },
+        "packaging": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/moduleDependency"
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "layerDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "layer",
+        "moduleKeys",
+        "packageRoots",
+        "preferredGenerationPackage",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "moduleKeys": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*$"
+          }
+        },
+        "packageRoots": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/packageRootBinding"
+          }
+        },
+        "preferredGenerationPackage": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/javaPackage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "namingDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactRole",
+        "prefix",
+        "suffix",
+        "pattern",
+        "examples",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "artifactRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "suffix": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "examples": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "typeContractDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactRole",
+        "sourceType",
+        "moduleKey",
+        "typeKind",
+        "extends",
+        "implements",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "artifactRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "moduleKey": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "typeKind": {
+          "enum": ["CLASS", "INTERFACE", "ENUM", "ANNOTATION", "RECORD"]
+        },
+        "extends": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "implements": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "annotationDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactRole",
+        "annotations",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "artifactRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "annotations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "resourcePlacementDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceRole",
+        "moduleKey",
+        "pathPattern",
+        "format",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "resourceRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "moduleKey": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "pathPattern": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "format": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "extensionPointDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "layer",
+        "moduleKey",
+        "package",
+        "contractType",
+        "contract",
+        "description",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "moduleKey": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "contractType": {
+          "enum": ["EXTEND", "IMPLEMENT", "CALL", "CONFIGURE"]
+        },
+        "contract": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "reusableComponentDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "className",
+        "moduleKey",
+        "package",
+        "layer",
+        "reuseMode",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "className": {
+          "type": "string",
+          "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
+        },
+        "moduleKey": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerName"
+        },
+        "reuseMode": {
+          "enum": ["REFERENCE_ONLY", "EXTEND", "IMPLEMENT", "COPY_TEMPLATE"]
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "protectedPathDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pathPattern",
+        "policy",
+        "reason",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "pathPattern": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "policy": {
+          "enum": [
+            "IGNORE",
+            "NO_OVERWRITE",
+            "MERGE_ONLY",
+            "AST_MERGE_REQUIRED"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "unresolvedDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "fieldPath",
+        "description",
+        "candidates",
+        "evidence",
+        "confidenceStatus",
+        "humanConfirmation"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fieldPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidenceList"
+        },
+        "confidenceStatus": {
+          "$ref": "#/$defs/confidenceStatus"
+        },
+        "humanConfirmation": {
+          "$ref": "#/$defs/humanConfirmation"
+        }
+      }
+    },
+    "moduleDependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["groupId", "artifactId", "scope"],
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifactId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": ["compile", "provided", "runtime", "test", "system", "import"]
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "optional": {
+          "type": "boolean"
+        }
+      }
+    },
+    "packageRootBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["moduleKey", "package", "exemplars"],
+      "properties": {
+        "moduleKey": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "package": {
+          "$ref": "#/$defs/javaPackage"
+        },
+        "exemplars": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "readiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reasons", "requiredConfirmations"],
+      "properties": {
+        "status": {
+          "enum": ["READY", "NEEDS_CONFIRMATION", "UNSUPPORTED"]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "requiredConfirmations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

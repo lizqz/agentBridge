@@ -1,0 +1,120 @@
+"""Spring-flavoured emitter profile (Java 8 compatible stack).
+
+Demonstrates the EmitterProfile SPI: Jackson annotations on DTOs and Spring
+Web annotations on HTTP entry classes, with matching Maven dependencies.
+Versions stay on the Java 8 compatible train (Spring Framework 5.3.x).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
+
+JACKSON_VERSION = "2.17.2"
+SPRING_WEB_VERSION = "5.3.39"
+
+
+class SpringBootProfile(EmitterProfile):
+    def __init__(self) -> None:
+        # dataclass 字段必须通过 __init__ 赋值；子类类属性会被实例字段默认值遮蔽。
+        super().__init__(
+            name="spring-boot",
+            template_subdir="spring-boot",
+            template_overrides={"dto": "dto.java.tpl.j2"},
+        )
+
+    # -- Maven -------------------------------------------------------------
+
+    def dependency_management_xml(self, project: dict[str, Any]) -> str:
+        return f"""    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>{JACKSON_VERSION}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.springframework</groupId>
+                <artifactId>spring-framework-bom</artifactId>
+                <version>{SPRING_WEB_VERSION}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>"""
+
+    def module_dependency_xml(
+        self, module_key: str, project: dict[str, Any]
+    ) -> str:
+        if module_key == "api":
+            return (
+                "        <dependency>\n"
+                "            <groupId>com.fasterxml.jackson.core</groupId>\n"
+                "            <artifactId>jackson-annotations</artifactId>\n"
+                "        </dependency>"
+            )
+        if module_key == "impl":
+            return (
+                "        <dependency>\n"
+                "            <groupId>org.springframework</groupId>\n"
+                "            <artifactId>spring-web</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>com.fasterxml.jackson.core</groupId>\n"
+                "            <artifactId>jackson-databind</artifactId>\n"
+                "        </dependency>"
+            )
+        return ""
+
+    # -- Java annotations --------------------------------------------------
+
+    def dto_class_annotations(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return (
+            ("@JsonIgnoreProperties(ignoreUnknown = true)",),
+            ("com.fasterxml.jackson.annotation.JsonIgnoreProperties",),
+        )
+
+    def dto_field_annotations(
+        self, field_def: dict[str, Any]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        name = field_def["name"]
+        required = "true" if field_def.get("required") else "false"
+        return (
+            (f'@JsonProperty(value = "{name}", required = {required})',),
+            ("com.fasterxml.jackson.annotation.JsonProperty",),
+        )
+
+    def entry_annotations(
+        self,
+        entry_type: str,
+        communication: dict[str, Any],
+        transaction: dict[str, Any],
+    ) -> EntryAnnotationHooks:
+        if entry_type != "HTTP":
+            return EntryAnnotationHooks()
+        http = communication.get("http", {})
+        class_annotations = ["@RestController"]
+        imports = [
+            "org.springframework.web.bind.annotation.RestController",
+            "org.springframework.web.bind.annotation.PostMapping",
+            "org.springframework.web.bind.annotation.RequestBody",
+        ]
+        method_annotations: list[str] = []
+        endpoint = http.get("endpointPath")
+        if endpoint:
+            consumes = http.get("contentType")
+            if consumes:
+                method_annotations.append(
+                    f'@PostMapping(value = "{endpoint}", consumes = "{consumes}")'
+                )
+            else:
+                method_annotations.append(f'@PostMapping("{endpoint}")')
+        return EntryAnnotationHooks(
+            class_annotations=tuple(class_annotations),
+            method_annotations=tuple(method_annotations),
+            extra_imports=tuple(imports),
+            parameter_annotations=("@RequestBody",),
+        )

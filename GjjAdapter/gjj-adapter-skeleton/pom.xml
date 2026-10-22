@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  行内通用前置工程骨架 · 最小构建文件(中性、脱敏)。
+  真实工程用 Dubbo + 行内父框架 + Apollo + MyBatis + hutool 国密等;
+  此处仅列生成/编译骨架所需的中性依赖,接入时按目标工程替换。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.example</groupId>
+    <artifactId>gjj-adapter-skeleton</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <properties>
+        <maven.compiler.source>8</maven.compiler.source>
+        <maven.compiler.target>8</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <!-- 国密原语(SM2/SM3/SM4)实现:接入时按目标中心的库版本替换,注意小版本兼容 -->
+        <!--
+        <dependency>
+            <groupId>cn.hutool</groupId>
+            <artifactId>hutool-crypto</artifactId>
+            <version>REPLACE_ME</version>
+        </dependency>
+        -->
+    </dependencies>
+</project>

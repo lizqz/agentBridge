@@ -1,0 +1,1693 @@
+"""Node 1: retrying, narrow-task LLM extraction into the first five IR groups."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from core.llm import LLMResponse, call_chat_completion, parse_llm_content
+from ir.validate_ir import check_crypto_literals
+from ir_engine.common import DEFAULT_SCHEMA, write_text
+from ir_pipeline import __version__
+from ir_pipeline.document import (
+    DocumentEvidence,
+    contains_secret_literal,
+    load_document_evidence,
+)
+from ir_pipeline.validation import (
+    detect_natural_language_conflicts,
+    normalize_for_evidence,
+    validate_group,
+    validate_predecision_ir,
+    validate_protocol_evidence,
+)
+
+LLMCallable = Callable[[list[dict[str, str]]], Any]
+
+_LABELED_TRANSACTION_RE = re.compile(
+    r"(?:交易|接口|服务)\s*(?:代码|编码|编号|码)\s*[:：]?\s*"
+    r"[`'“”\"]?([A-Za-z][A-Za-z0-9_.-]{2,31}|\d{4,8})",
+    re.IGNORECASE,
+)
+_FIELD_HEADING_TRANSACTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]{2,31}|\d{4,8})"
+    r"(?![A-Za-z0-9_.-])\s*(?:请求|响应|应答|入参|出参|request|response)",
+    re.IGNORECASE,
+)
+_SERVICE_TRANSACTION_RE = re.compile(
+    r"(?:<\s*(?:service|serviceCode|jydm|jkdm|txCode)\s*>|"
+    r"[\"'](?:service|serviceCode|jydm|jkdm|txCode)[\"']\s*[:=]\s*[\"'])"
+    r"\s*([A-Za-z][A-Za-z0-9_.-]{2,31})",
+    re.IGNORECASE,
+)
+_GENERIC_TRANSACTION_TOKENS = {
+    "xml",
+    "json",
+    "char",
+    "string",
+    "request",
+    "response",
+    "head",
+    "body",
+    "https",
+    "http",
+    "socket",
+    "service",
+    "servicecode",
+    "jydm",
+    "jkdm",
+    "txcode",
+}
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+
+TASK_INSTRUCTIONS = {
+    "transactions": """只抽取交易清单。输出 JSON 对象且顶层只能有 transactions。
+transactions 每项严格包含 transactionCode、transactionName、entryType。
+entryType 只能是 HTTP 或 SOCKET，必须有文档证据；不明确时不要猜测。""",
+    "fieldTables": """只抽取指定交易的一张字段表。输出 JSON 对象且顶层只能有 fieldTable。
+fieldTable 包含 transactionCode、requestFields、responseFields。每个字段严格包含
+name、description、type、required，以及有证据时的 note、codeDimension、formatHint。
+type 目前只输出 {\"documentType\": \"文档原始类型\"}；targetType 由本地确定性规则归一化，不能留空。
+类型映射规则（只用于理解原文，不要把 Java 类型写进 documentType）：
+- 字符串、字符型、字符、C、AN、ANS、VARCHAR、CHAR -> STRING（Java String）
+- 整数、整型、N、INT -> INTEGER（Java Integer）
+- 长整数、LONG -> LONG（Java Long）
+- 数值（有小数）、金额、DECIMAL、NUMERIC、AMOUNT -> DECIMAL（Java BigDecimal）
+- 日期时间、时间戳、DATETIME、TIMESTAMP -> DATETIME（Java LocalDateTime）
+- 日期、日期型、DATE -> DATE（Java LocalDate）
+- 布尔、Boolean、是否、Y/N -> BOOLEAN（Java Boolean）
+- 字节数组、二进制、BYTES、BINARY -> BINARY（Java byte[]）
+- 数组、列表、ARRAY、LIST -> ARRAY；对象、JSON、OBJECT、MAP -> OBJECT
+- 无法确定时使用 STRING（Java String），不要返回 null 或省略 targetType。
+字段名保持文档原始大小写。required 必须是 JSON 布尔值。""",
+    "codeTables": """只抽取码值表。输出 JSON 对象且顶层只能有 codeTables。
+每张表严格包含 codeSetId、dimensionName、dimensionDescription、codeSetRole、scope、
+transactionCodes、values；values 每项只能有 code 和 meaning。标识、角色和作用域必须
+在文档中明确，不明确时不要自行命名或猜测。""",
+    "cryptography": """只抽取加解密线索。输出 JSON 对象且顶层只能有 cryptography，
+其结构必须符合给定契约。只记录方案、算法、编码和密钥的配置引用名。
+绝对禁止输出密钥、公钥、私钥、临时密钥或令牌的实际值；即使证据里有也不得复述。
+方案不明确时不要在固定方案中猜测。""",
+    "communications": """只抽取通讯和入口。输出 JSON 对象且顶层只能有 communications。
+每项严格包含 communicationId、transactionCodes、entryType、messageFormat、
+characterEncoding、routingStrategy，并按 HTTP 或 SOCKET 仅包含对应细节对象。
+所有值必须有文档证据，不明确时不要猜测。""",
+}
+
+OUTPUT_CONTRACTS: dict[str, Any] = {
+    "transactions": {
+        "transactions": [
+            {
+                "transactionCode": "string",
+                "transactionName": "string",
+                "entryType": "HTTP|SOCKET",
+            }
+        ]
+    },
+    "fieldTables": {
+        "fieldTable": {
+            "transactionCode": "string",
+            "requestFields": [
+                {
+                    "name": "string",
+                    "description": "string",
+                    "type": {"documentType": "string"},
+                    "required": "boolean",
+                    "note": "optional string",
+                    "codeDimension": "optional identifier",
+                    "formatHint": "optional string",
+                }
+            ],
+            "responseFields": "same item structure as requestFields",
+        }
+    },
+    "codeTables": {
+        "codeTables": [
+            {
+                "codeSetId": "identifier",
+                "dimensionName": "identifier",
+                "dimensionDescription": "string",
+                "codeSetRole": "SOURCE|TARGET",
+                "scope": "GLOBAL|TRANSACTION",
+                "transactionCodes": ["string"],
+                "values": [{"code": "string", "meaning": "string"}],
+            }
+        ]
+    },
+    "cryptography": {
+        "cryptography": {
+            "globalSwitchReference": {
+                "referenceType": "CONFIG_ITEM|ENV_VAR|KEY_ALIAS",
+                "referenceName": "reference only, never a value",
+            },
+            "policies": [
+                {
+                    "transactionCode": "string",
+                    "schemeId": "NONE|ENVELOPE_SM2_SM4|STATIC_SM4_ECB",
+                    "enabledReference": {
+                        "referenceType": "CONFIG_ITEM|ENV_VAR|KEY_ALIAS",
+                        "referenceName": "reference only",
+                    },
+                    "algorithms": {
+                        "keyTransport": "NONE|SM2",
+                        "payloadCipher": "NONE|SM4",
+                        "mode": "NONE|ECB|CBC|GCM",
+                        "signature": "NONE|SM2|SM3_WITH_SM2",
+                    },
+                    "ciphertextEncoding": "NONE|BASE64|HEX",
+                    "keyReferences": [
+                        {
+                            "purpose": "PEER_PUBLIC_KEY|SELF_PRIVATE_KEY|STATIC_SYMMETRIC_KEY",
+                            "reference": {
+                                "referenceType": "CONFIG_ITEM|ENV_VAR|KEY_ALIAS",
+                                "referenceName": "reference only",
+                            },
+                        }
+                    ],
+                    "sessionKey": {
+                        "perMessage": "boolean",
+                        "lengthBytes": "integer",
+                    },
+                }
+            ],
+        }
+    },
+    "communications": {
+        "communications": [
+            {
+                "communicationId": "identifier",
+                "transactionCodes": ["string"],
+                "entryType": "HTTP|SOCKET",
+                "messageFormat": "JSON|XML",
+                "characterEncoding": "UTF-8|GBK",
+                "routingStrategy": "METHOD_LEVEL|TRANSACTION_CODE|DIRECT_MANAGER",
+                "http_or_socket": "exactly one matching detail object",
+            }
+        ]
+    },
+}
+
+
+@dataclass
+class TaskTrace:
+    task_id: str
+    attempt: int
+    passed: bool
+    errors: list[str]
+    response_sha256: str | None = None
+    reused: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "taskId": self.task_id,
+            "attempt": self.attempt,
+            "passed": self.passed,
+            "errors": self.errors,
+            "responseSha256": self.response_sha256,
+            "reused": self.reused,
+        }
+
+
+@dataclass
+class PendingConfirmation:
+    path: str
+    task_id: str
+    reason: str
+    attempts: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "taskId": self.task_id,
+            "status": "待人工确认",
+            "reason": self.reason,
+            "attempts": self.attempts,
+        }
+
+
+@dataclass
+class ExtractionContext:
+    traces: list[TaskTrace] = field(default_factory=list)
+    pending: list[PendingConfirmation] = field(default_factory=list)
+
+
+def _has_interface_evidence(evidence: DocumentEvidence) -> bool:
+    """Return whether the document contains anchors worth sending to the LLM.
+
+    A DOCX can be a project/network plan that merely mentions "interface" many
+    times while containing no interface contract. Sending such a document
+    through all five narrow tasks only adds retries and eventually produces an
+    opaque empty-result error. This preflight deliberately accepts only strong
+    contract anchors and leaves ambiguous interface prose to the model.
+    """
+    if evidence.field_tables or evidence.samples or evidence.code_tables:
+        return True
+    if _discovered_transaction_codes(evidence):
+        return True
+    text = evidence.text
+    strong_patterns = (
+        r"<\s*(?:service|serviceCode|jydm|jkdm|txCode)\b",
+        r"(?:交易|接口|服务)\s*(?:代码|编码|编号|码)\s*[:：]",
+        r"(?:请求|响应|应答)\s*(?:参数|报文|内容|字段)",
+        r"(?:字段名|字段名称|参数名|参数名称|节点属性)\b",
+        r"(?:endpoint|content[- ]?type|message[- ]?format|routing[- ]?strategy)",
+        r"https?://[^\s]+(?:/api|/open|/service|interface)",
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in strong_patterns)
+
+
+def _as_llm_response(value: Any) -> LLMResponse:
+    if isinstance(value, LLMResponse):
+        return value
+    if isinstance(value, str):
+        return parse_llm_content(value)
+    if isinstance(value, (dict, list)):
+        rendered = json.dumps(value, ensure_ascii=False)
+        return LLMResponse(raw_content=rendered, content=rendered, data=value)
+    raise TypeError("LLM 调用必须返回 LLMResponse、JSON 文本、dict 或 list")
+
+
+def _append_note(item: dict[str, Any], text: str) -> None:
+    existing = str(item.get("note", "")).strip()
+    item["note"] = f"{existing}；{text}" if existing else text
+
+
+def _normalize_model_payload(task_id: str, payload: Any) -> Any:
+    """Normalize documented provider aliases without inventing missing facts."""
+    if not isinstance(payload, dict):
+        return payload
+    normalized = copy.deepcopy(payload)
+    base_task = task_id.split(":", 1)[0]
+
+    if base_task == "fieldTables":
+        table = normalized.get("fieldTable")
+        if isinstance(table, dict):
+            for direction in ("requestFields", "responseFields"):
+                fields = table.get(direction)
+                if not isinstance(fields, list):
+                    continue
+                for field in fields:
+                    if not isinstance(field, dict):
+                        continue
+                    dimension = field.get("codeDimension")
+                    if dimension and not _IDENTIFIER_RE.fullmatch(str(dimension)):
+                        _append_note(field, f"原文码值说明：{dimension}")
+                        field.pop("codeDimension", None)
+
+    elif base_task == "cryptography":
+        crypto = normalized.get("cryptography")
+        if isinstance(crypto, dict):
+            def normalize_reference(value: Any) -> None:
+                if not isinstance(value, dict):
+                    return
+                aliases = {
+                    "ENV_VAR": "ENVIRONMENT_VARIABLE",
+                    "KEY_ALIAS": "SECRET_ALIAS",
+                }
+                reference_type = value.get("referenceType")
+                if reference_type in aliases:
+                    value["referenceType"] = aliases[reference_type]
+
+            normalize_reference(crypto.get("globalSwitchReference"))
+            for policy in crypto.get("policies", []):
+                if not isinstance(policy, dict):
+                    continue
+                normalize_reference(policy.get("enabledReference"))
+                for key_reference in policy.get("keyReferences", []):
+                    if isinstance(key_reference, dict):
+                        normalize_reference(key_reference.get("reference"))
+
+    elif base_task == "communications":
+        communications = normalized.get("communications")
+        if isinstance(communications, list):
+            for item in communications:
+                if not isinstance(item, dict):
+                    continue
+                aliases = {
+                    "HTTP_JSON": "JSON",
+                    "APPLICATION_JSON": "JSON",
+                    "APPLICATION_XML": "XML",
+                    "UTF8": "UTF-8",
+                    "GBK2312": "GBK",
+                }
+                for key in ("entryType", "messageFormat", "characterEncoding"):
+                    if item.get(key) in aliases:
+                        item[key] = aliases[item[key]]
+                http = item.get("http")
+                if not isinstance(http, dict):
+                    continue
+                if not http.get("endpointPath") and http.get("url"):
+                    parsed = urlparse(str(http["url"]))
+                    if parsed.path:
+                        http["endpointPath"] = parsed.path
+                if not http.get("contentType"):
+                    format_value = item.get("messageFormat")
+                    if format_value == "JSON":
+                        http["contentType"] = "application/json"
+                    elif format_value == "XML":
+                        http["contentType"] = "application/xml"
+                http.pop("url", None)
+                http.pop("queryParameters", None)
+    return normalized
+
+
+def infer_target_type(source_type: str) -> str:
+    """Map a document type description to a schema targetType enum.
+
+    The mapping is deliberately deterministic and conservative. Unknown or
+    missing descriptions use STRING so heterogeneous documents do not lose the
+    required targetType property; the original text remains in documentType.
+    """
+    source = str(source_type or "").strip()
+    if not source or source.casefold() in {"null", "none", "unknown", "未明确", "文档未明确"}:
+        return "STRING"
+    normalized = re.sub(r"\s+", "", source).replace("（", "(").replace("）", ")")
+    upper = normalized.upper()
+    tokens = set(re.findall(r"[A-Z]+", upper))
+
+    if (
+        any(marker in normalized for marker in ("日期时间", "时间戳", "日期时刻"))
+        or "DATETIME" in upper
+        or "TIMESTAMP" in upper
+    ):
+        return "DATETIME"
+    if any(marker in normalized for marker in ("字节数组", "二进制")) or any(
+        marker in upper for marker in ("BYTES", "BINARY", "BYTE[]")
+    ):
+        return "BINARY"
+    if any(marker in normalized for marker in ("金额", "小数", "数值")) or any(
+        marker in upper for marker in ("DECIMAL", "NUMERIC", "NUMBER", "AMOUNT", "BIGDECIMAL")
+    ):
+        return "DECIMAL"
+    if any(marker in normalized for marker in ("长整数", "长整型")) or "LONG" in tokens:
+        return "LONG"
+    if (
+        any(marker in normalized for marker in ("布尔", "是否"))
+        or upper in {"BOOL", "BOOLEAN", "Y/N", "YES/NO", "TRUE/FALSE"}
+    ):
+        return "BOOLEAN"
+    if any(marker in normalized for marker in ("整数", "整型")) or any(
+        marker in tokens for marker in ("INT", "INTEGER", "N")
+    ):
+        return "INTEGER"
+    if any(marker in normalized for marker in ("日期", "日期型")) or "DATE" in tokens:
+        return "DATE"
+    if any(marker in normalized for marker in ("数组", "列表")) or any(
+        marker in tokens for marker in ("ARRAY", "LIST")
+    ):
+        return "ARRAY"
+    if any(marker in normalized for marker in ("对象",)) or any(
+        marker in tokens for marker in ("OBJECT", "JSON", "MAP")
+    ):
+        return "OBJECT"
+    if (
+        any(marker in normalized for marker in ("字符串", "字符型", "字符"))
+        or upper in {"C", "AN", "ANS"}
+        or "CHAR" in upper
+        or "VARCHAR" in upper
+        or "STRING" in upper
+        or "TEXT" in upper
+    ):
+        return "STRING"
+    return "STRING"
+
+
+def _document_type(document_type: str) -> dict[str, Any]:
+    original = str(document_type or "").strip() or "文档未明确"
+    compact = re.sub(r"\s+", "", original).replace("（", "(").replace("）", ")")
+    lowered = compact.casefold()
+    result: dict[str, Any] = {"documentType": original}
+    target_type = infer_target_type(original)
+    char_match = re.fullmatch(
+        r"(?:char|varchar|string|text|c|an|ans)(?:\((\d+)\))?", lowered
+    )
+    decimal_match = re.match(
+        r"(?:number|numeric|decimal|amount)(?:\((\d+)(?:,(\d+))?\))?", lowered
+    )
+    if char_match:
+        result["targetType"] = target_type
+        if char_match.group(1):
+            result["length"] = int(char_match.group(1))
+    elif decimal_match:
+        result["targetType"] = target_type
+        if decimal_match.group(1):
+            result["precision"] = int(decimal_match.group(1))
+        if decimal_match.group(2):
+            result["scale"] = int(decimal_match.group(2))
+    else:
+        result["targetType"] = target_type
+    if target_type == "ARRAY":
+        result["itemType"] = "OBJECT"
+    return result
+
+
+def _normalize_field_table(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError("fieldTable 必须是对象")
+    if set(value) != {"transactionCode", "requestFields", "responseFields"}:
+        raise ValueError("fieldTable 键必须严格为 transactionCode/requestFields/responseFields")
+    result = {"transactionCode": value["transactionCode"]}
+    required_keys = {"name", "description", "type", "required"}
+    optional_keys = {"note", "codeDimension", "formatHint"}
+    for direction in ("requestFields", "responseFields"):
+        fields = value.get(direction)
+        if not isinstance(fields, list):
+            raise TypeError(f"{direction} 必须是数组")
+        normalized_fields = []
+        for index, item in enumerate(fields):
+            if not isinstance(item, dict):
+                raise TypeError(f"{direction}[{index}] 必须是对象")
+            if not required_keys.issubset(item) or set(item) - required_keys - optional_keys:
+                raise ValueError(f"{direction}[{index}] 字段键不符合窄任务契约")
+            if not isinstance(item["required"], bool):
+                raise TypeError(f"{direction}[{index}].required 必须是布尔值")
+            raw_type = item["type"]
+            if not isinstance(raw_type, dict) or set(raw_type) != {"documentType"}:
+                raise ValueError(f"{direction}[{index}].type 只能包含 documentType")
+            normalized = {
+                "name": item["name"],
+                "description": item["description"],
+                "type": _document_type(raw_type["documentType"]),
+                "required": item["required"],
+            }
+            for key in optional_keys:
+                if key in item and item[key] not in (None, ""):
+                    normalized[key] = item[key]
+            normalized_fields.append(normalized)
+        result[direction] = normalized_fields
+    return result
+
+
+def _structured_entry_type(evidence: DocumentEvidence) -> str | None:
+    text = evidence.text.casefold()
+    has_http = bool(re.search(r"\bhttps?\b|rest(?:ful)?", text))
+    has_socket = bool(re.search(r"\bsocket\b|\btcp\b|长连接|短连接", text))
+    if has_http != has_socket:
+        return "HTTP" if has_http else "SOCKET"
+    return None
+
+
+def _strip_headline_prefix(value: str) -> str:
+    """Drop a leading section number such as '2.1' together with its separator."""
+    return re.sub(
+        r"^\s*\d+(?:[.．]\d+)*\s*[.．、,，:：]?\s*", "", value
+    ).strip()
+
+
+def _transaction_name(evidence: DocumentEvidence, transaction_code: str) -> str:
+    escaped = re.escape(transaction_code)
+    candidates: list[str] = []
+    for index, paragraph in enumerate(evidence.paragraphs):
+        match = re.search(rf"(.+?)[（(]\s*{escaped}\s*[）)]", paragraph, re.IGNORECASE)
+        if match:
+            name = _strip_headline_prefix(match.group(1))
+            if name and not any(
+                marker in paragraph
+                for marker in ("HYPERLINK", "删除", "修改", "新增", "调整")
+            ):
+                candidates.append(name)
+        if not re.search(escaped, paragraph, re.IGNORECASE):
+            continue
+        for nearby in evidence.paragraphs[index : index + 4]:
+            labeled_name = re.search(
+                r"(?:交易|接口|服务)名称\s*[:：]\s*[`'“”\"]?([^`'“”\"]+)",
+                nearby,
+                re.IGNORECASE,
+            )
+            if labeled_name:
+                return labeled_name.group(1).strip()
+        if re.search(escaped, paragraph, re.IGNORECASE):
+            for nearby in reversed(evidence.paragraphs[max(0, index - 8) : index]):
+                normalized = nearby.casefold()
+                if (
+                    "接口" in nearby
+                    and nearby.strip() not in {"接口", "接口代码", "接口名称"}
+                    and not any(
+                        marker in normalized
+                        for marker in (
+                            "接口地址",
+                            "接口说明",
+                            "接口定义",
+                            "请求方式",
+                            "请求参数",
+                            "调用",
+                            "提供",
+                            "报文",
+                            "说明：",
+                            "说明:",
+                        )
+                    )
+                ):
+                    name = _strip_headline_prefix(nearby)
+                    if name:
+                        candidates.append(name)
+    return candidates[-1] if candidates else transaction_code
+
+
+def _discovered_transaction_codes(evidence: DocumentEvidence) -> list[str]:
+    codes: list[str] = []
+    document_text = "\n".join(evidence.paragraphs)
+
+    def add(raw_code: Any) -> None:
+        code = str(raw_code or "").strip()
+        if code and code.casefold() not in {item.casefold() for item in codes}:
+            codes.append(code)
+
+    for table in evidence.field_tables:
+        add(table.get("transactionCode"))
+    for sample in evidence.samples:
+        add(sample.get("interfaceCode"))
+    for paragraph in evidence.paragraphs:
+        for match in _LABELED_TRANSACTION_RE.finditer(paragraph):
+            candidate = match.group(1)
+            if candidate.casefold() not in _GENERIC_TRANSACTION_TOKENS:
+                add(candidate)
+        for match in _FIELD_HEADING_TRANSACTION_RE.finditer(paragraph):
+            candidate = match.group(1)
+            if candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
+                continue
+            if any(character.isdigit() for character in candidate) or (
+                candidate.upper() == candidate and len(candidate) >= 4
+            ):
+                add(candidate)
+        # Text-only DOCX exports commonly retain XML service tags but lose
+        # the surrounding table. Treat a service value as a transaction only
+        # when it is also present in a URL/path, avoiding arbitrary XML tags.
+        service_matches = [
+            match.group(1)
+            for match in _SERVICE_TRANSACTION_RE.finditer(paragraph)
+        ]
+        for candidate in service_matches:
+            if candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
+                continue
+            if re.search(
+                rf"[/?&]{re.escape(candidate)}(?:[/?&\s]|$)",
+                document_text,
+                re.IGNORECASE,
+            ):
+                add(candidate)
+    return codes
+
+
+def _structured_transactions(evidence: DocumentEvidence) -> list[dict[str, Any]]:
+    transaction_codes = _discovered_transaction_codes(evidence)
+    if not evidence.field_tables:
+        # A single service endpoint in a text-only DOCX is a sufficiently
+        # strong transaction anchor. For larger unstructured documents, leave
+        # extraction to the LLM so revision-history codes are not promoted to
+        # real transactions accidentally.
+        if len(transaction_codes) != 1:
+            return []
+        candidate = transaction_codes[0]
+        has_service_anchor = any(
+            _SERVICE_TRANSACTION_RE.search(paragraph)
+            and candidate.casefold() in paragraph.casefold()
+            for paragraph in evidence.paragraphs
+        )
+        if not has_service_anchor:
+            return []
+    entry_type = _structured_entry_type(evidence)
+    transactions: list[dict[str, Any]] = []
+    for code in transaction_codes:
+        transaction = {
+            "transactionCode": code,
+            "transactionName": _transaction_name(evidence, code),
+        }
+        if entry_type:
+            transaction["entryType"] = entry_type
+        transactions.append(transaction)
+    return transactions
+
+
+def _table_section(title: str, fallback: Any) -> str:
+    match = re.search(r"(?<!\d)(\d+)\.(\d+)(?!\d)", title)
+    if match:
+        return f"{match.group(1)}_{match.group(2)}"
+    return f"TABLE_{fallback}"
+
+
+def _structured_code_tables(
+    evidence: DocumentEvidence,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    code_tables: list[dict[str, Any]] = []
+    dimensions_by_section: dict[str, str] = {}
+    for table in evidence.code_tables:
+        title = str(table.get("title", "")).strip() or "文档码值表"
+        section = _table_section(title, table.get("tableIndex", len(code_tables)))
+        dimension_name = f"DIMENSION_{section}"
+        dimensions_by_section[section.replace("_", ".")] = dimension_name
+        headers = [str(item).strip() for item in table.get("headers", [])]
+        code_header = next(
+            (
+                header
+                for header in headers
+                if header != "序号"
+                and (
+                    header == "码"
+                    or any(marker in header for marker in ("代码", "编码", "编号", "码值"))
+                )
+            ),
+            None,
+        )
+        meaning_header = next(
+            (header for header in headers if "名称" in header or "描述" in header),
+            None,
+        )
+        if not code_header or not meaning_header:
+            continue
+        values = []
+        for row in table.get("rows", []):
+            code = str(row.get(code_header, "")).strip()
+            meaning = str(row.get(meaning_header, "")).strip()
+            if code and meaning:
+                values.append({"code": code, "meaning": meaning})
+        if not values:
+            continue
+        code_tables.append(
+            {
+                "codeSetId": f"SOURCE_{section}",
+                "dimensionName": dimension_name,
+                "dimensionDescription": title,
+                "codeSetRole": "SOURCE",
+                "scope": "GLOBAL",
+                "transactionCodes": [],
+                "values": values,
+            }
+        )
+    return code_tables, dimensions_by_section
+
+
+def _structured_field(
+    row: dict[str, Any],
+    dimensions_by_section: dict[str, str],
+    evidence: DocumentEvidence,
+    transaction_code: str,
+    direction: str,
+) -> dict[str, Any] | None:
+    raw_name = str(row.get("字段名称", "")).strip()
+    name = re.sub(r"^[.…·]+", "", raw_name).strip()
+    if not name:
+        return None
+    note = str(row.get("备注", "")).strip()
+    document_type = str(row.get("数据类型", "")).strip()
+    if not document_type:
+        document_type = _document_type_from_row(row) or ""
+    if not document_type:
+        document_type = _sample_document_type(
+            evidence, transaction_code, direction, name
+        ) or "文档未明确"
+    description = str(row.get("中文描述", "")).strip() or note or name
+    required_text = str(row.get("是否必须", "")).strip().casefold()
+    try:
+        normalized_type = _document_type(document_type)
+    except ValueError:
+        normalized_type = {"documentType": document_type}
+    field: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "type": normalized_type,
+        "required": required_text
+        in {"m", "true", "yes", "y", "是", "必填", "required"},
+    }
+    if note:
+        field["note"] = note
+        format_match = re.search(r"格式\s*[:：]\s*([A-Za-z0-9_.-]+)", note)
+        if format_match:
+            field["formatHint"] = format_match.group(1)
+        reference_match = re.search(r"参(?:照|见)表\s*(\d+\.\d+)", note)
+        if reference_match:
+            dimension = dimensions_by_section.get(reference_match.group(1))
+            if dimension:
+                field["codeDimension"] = dimension
+    return field
+
+
+_DOCUMENT_TYPE_WORDS = frozenset(
+    {
+        "char",
+        "varchar",
+        "string",
+        "text",
+        "c",
+        "an",
+        "ans",
+        "int",
+        "integer",
+        "long",
+        "short",
+        "number",
+        "numeric",
+        "decimal",
+        "bigdecimal",
+        "amount",
+        "double",
+        "float",
+        "boolean",
+        "bool",
+        "date",
+        "datetime",
+        "time",
+        "timestamp",
+        "jsonobject",
+        "object",
+        "array",
+        "list",
+        "map",
+    }
+)
+_DOCUMENT_TYPE_TOKEN_RE = re.compile(r"([a-z]+)(\(\d+(?:,\d+)?\))?")
+
+
+def _looks_like_document_type(value: str) -> bool:
+    """Report whether a cell value reads as a data type rather than prose."""
+    compact = re.sub(r"\s+", "", value).casefold()
+    if compact.endswith("型"):
+        compact = compact[:-1]
+    match = _DOCUMENT_TYPE_TOKEN_RE.fullmatch(compact)
+    return bool(match) and match.group(1) in _DOCUMENT_TYPE_WORDS
+
+
+def _document_type_from_row(row: dict[str, Any]) -> str | None:
+    """Recover the data type from extra columns of tables that mislabel it."""
+    for key, raw in row.items():
+        if key in {"字段名称", "中文描述", "是否必须"}:
+            continue
+        value = str(raw).strip()
+        if value and _looks_like_document_type(value):
+            return value
+    return None
+
+
+def _sample_document_type(
+    evidence: DocumentEvidence,
+    transaction_code: str,
+    direction: str,
+    field_name: str,
+) -> str | None:
+    """Infer a missing table type only from the matching outer JSON sample."""
+    for sample in evidence.samples:
+        if (
+            sample.get("interfaceCode") != transaction_code
+            or sample.get("direction") != direction
+            or sample.get("label") != "JSON 样例"
+        ):
+            continue
+        data = sample.get("data")
+        if not isinstance(data, dict):
+            continue
+        matched = next(
+            (
+                value
+                for key, value in data.items()
+                if str(key).casefold() == field_name.casefold()
+            ),
+            None,
+        )
+        if isinstance(matched, bool):
+            return "Boolean"
+        if isinstance(matched, str):
+            return "String"
+        if isinstance(matched, int):
+            return "Integer"
+        if isinstance(matched, float):
+            return "Decimal"
+        if isinstance(matched, dict):
+            return "Object"
+        if isinstance(matched, list):
+            return "Array"
+    escaped_name = re.escape(field_name)
+    xml_patterns = (
+        rf"<\s*{escaped_name}\s*>\s*([^<]*)<\s*/\s*{escaped_name}\s*>",
+        rf"<field\s+name=[\"']{escaped_name}[\"']\s*>\s*([^<]*)<\s*/\s*field\s*>",
+    )
+    for pattern in xml_patterns:
+        match = re.search(pattern, evidence.text, re.IGNORECASE)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if re.fullmatch(r"[-+]?\d+", value):
+            return "Integer"
+        if re.fullmatch(r"[-+]?(?:\d+\.\d+|\d+\.\d*)", value):
+            return "Decimal"
+        return "String"
+    return None
+
+
+def _structured_field_tables(
+    evidence: DocumentEvidence,
+    transaction_codes: list[str],
+    dimensions_by_section: dict[str, str],
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for transaction_code in transaction_codes:
+        field_table = {
+            "transactionCode": transaction_code,
+            "requestFields": [],
+            "responseFields": [],
+        }
+        for table in evidence.field_tables:
+            if table.get("transactionCode") != transaction_code:
+                continue
+            direction = str(table.get("direction", "")) + "Fields"
+            if direction not in {"requestFields", "responseFields"}:
+                continue
+            for row in table.get("rows", []):
+                field = _structured_field(
+                    row,
+                    dimensions_by_section,
+                    evidence,
+                    transaction_code,
+                    str(table.get("direction", "")),
+                )
+                if field:
+                    field_table[direction].append(field)
+        if field_table["requestFields"] or field_table["responseFields"]:
+            result.append(field_table)
+    return result
+
+
+def _structured_cryptography(
+    evidence: DocumentEvidence, transaction_codes: list[str]
+) -> dict[str, Any]:
+    text = evidence.text.casefold()
+    if "sm2" not in text or "sm4" not in text:
+        return {}
+    mode = "ECB" if "ecb" in text else None
+    per_message = bool(re.search(r"每次请求生成|每报文|permessage", text))
+    policies: list[dict[str, Any]] = []
+    for transaction_code in transaction_codes:
+        algorithms: dict[str, Any] = {
+            "keyTransport": "SM2",
+            "payloadCipher": "SM4",
+        }
+        if mode:
+            algorithms["mode"] = mode
+        policy: dict[str, Any] = {
+            "transactionCode": transaction_code,
+            "schemeId": "ENVELOPE_SM2_SM4",
+            "algorithms": algorithms,
+            "keyReferences": [
+                {"purpose": "PEER_PUBLIC_KEY"},
+                {"purpose": "SELF_PRIVATE_KEY"},
+            ],
+        }
+        if per_message:
+            policy["sessionKey"] = {"perMessage": True}
+        policies.append(policy)
+    return {"policies": policies}
+
+
+def _structured_communications(
+    evidence: DocumentEvidence, transaction_codes: list[str]
+) -> list[dict[str, Any]]:
+    text = evidence.text.casefold()
+    entry_type = _structured_entry_type(evidence)
+    message_format = "JSON" if "json" in text else "XML" if "xml" in text else None
+    if "utf-8" in text or "utf8" in text:
+        character_encoding = "UTF-8"
+    elif "gbk" in text:
+        character_encoding = "GBK"
+    else:
+        character_encoding = None
+    communications: list[dict[str, Any]] = []
+    for transaction_code in transaction_codes:
+        communication: dict[str, Any] = {
+            "communicationId": f"{transaction_code}_COMMUNICATION",
+            "transactionCodes": [transaction_code],
+        }
+        if entry_type:
+            communication["entryType"] = entry_type
+        if message_format:
+            communication["messageFormat"] = message_format
+        if character_encoding:
+            communication["characterEncoding"] = character_encoding
+        communications.append(communication)
+    return communications
+
+
+def _evidence_contains(evidence: DocumentEvidence, value: Any) -> bool:
+    needle = normalize_for_evidence(value)
+    return bool(needle) and needle in normalize_for_evidence(evidence.text)
+
+
+def _ground_transactions(value: list[dict[str, Any]], evidence: DocumentEvidence) -> list[str]:
+    errors: list[str] = []
+    for index, item in enumerate(value):
+        for key in ("transactionCode", "transactionName", "entryType"):
+            if not _evidence_contains(evidence, item[key]):
+                errors.append(f"transactions[{index}].{key} 在文档中找不到证据")
+    return errors
+
+
+def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> list[str]:
+    errors: list[str] = []
+    if not _evidence_contains(evidence, value["transactionCode"]):
+        errors.append("fieldTable.transactionCode 在文档中找不到证据")
+    for direction in ("requestFields", "responseFields"):
+        for index, item in enumerate(value[direction]):
+            evidence_values = [
+                item["name"],
+                item["description"],
+                item["type"]["documentType"],
+                item.get("note"),
+                item.get("codeDimension"),
+                item.get("formatHint"),
+            ]
+            for field_value in evidence_values:
+                if field_value in {"文档未明确", "未明确"}:
+                    continue
+                if field_value and not _evidence_contains(evidence, field_value):
+                    errors.append(
+                        f"{direction}[{index}] 的值 {field_value!r} 在文档中找不到证据"
+                    )
+            source_rows: list[str] = []
+            source_required: bool | None = None
+            for source_table in evidence.field_tables:
+                if source_table.get("transactionCode") != value["transactionCode"]:
+                    continue
+                if source_table.get("direction") + "Fields" != direction:
+                    continue
+                for row in source_table.get("rows", []):
+                    source_name = row.get("字段名称", "")
+                    if normalize_for_evidence(source_name).endswith(
+                        normalize_for_evidence(item["name"])
+                    ):
+                        source_rows.append(" | ".join(str(part) for part in row.values()))
+                        required_text = str(row.get("是否必须", "")).strip().casefold()
+                        source_required = required_text in {
+                            "m",
+                            "true",
+                            "yes",
+                            "y",
+                            "是",
+                            "必填",
+                            "required",
+                        }
+            if not source_rows:
+                source_rows = [
+                    paragraph
+                    for paragraph in evidence.paragraphs
+                    if normalize_for_evidence(item["name"])
+                    in normalize_for_evidence(paragraph)
+                ]
+                if source_rows:
+                    normalized_rows = [normalize_for_evidence(row) for row in source_rows]
+                    has_true = any("true" in row or "必填" in row for row in normalized_rows)
+                    has_false = any("false" in row or "非必填" in row for row in normalized_rows)
+                    if has_true != has_false:
+                        source_required = has_true
+            if not source_rows:
+                for source_table in evidence.tables:
+                    for raw_row in source_table.get("rows", []):
+                        row = (
+                            " | ".join(str(part) for part in raw_row.values())
+                            if isinstance(raw_row, dict)
+                            else " | ".join(str(part) for part in raw_row)
+                        )
+                        if normalize_for_evidence(item["name"]) not in normalize_for_evidence(row):
+                            continue
+                        source_rows.append(row)
+                        normalized_row = normalize_for_evidence(row)
+                        has_true = any(
+                            marker in normalized_row
+                            for marker in ("true", "必填", "必须", "required")
+                        )
+                        has_false = any(
+                            marker in normalized_row
+                            for marker in ("false", "非必填", "可选", "optional")
+                        )
+                        if has_true != has_false:
+                            source_required = has_true
+            row_text = normalize_for_evidence(" ".join(source_rows))
+            for associated in (
+                item["name"],
+                item["description"],
+                item["type"]["documentType"],
+            ):
+                if row_text and normalize_for_evidence(associated) not in row_text:
+                    errors.append(
+                        f"{direction}[{index}] 的字段事实未出现在同一文档行: {associated!r}"
+                    )
+            if not row_text:
+                errors.append(f"{direction}[{index}] 无法关联到文档字段行")
+            elif source_required is None:
+                errors.append(f"{direction}[{index}].required 缺少可关联的文档证据")
+            elif source_required != item["required"]:
+                errors.append(
+                    f"{direction}[{index}].required 与文档字段行不一致"
+                )
+    return errors
+
+
+def _ground_code_tables(value: list[dict[str, Any]], evidence: DocumentEvidence) -> list[str]:
+    errors: list[str] = []
+    normalized_text = normalize_for_evidence(evidence.text)
+    ignored = {"SOURCE", "TARGET", "GLOBAL", "TRANSACTION"}
+    for table_index, table in enumerate(value):
+        candidates = [
+            table["codeSetId"],
+            table["dimensionName"],
+            table["dimensionDescription"],
+            *table["transactionCodes"],
+        ]
+        for item in table["values"]:
+            candidates.extend((item["code"], item["meaning"]))
+        for item in candidates:
+            if item in ignored:
+                continue
+            needle = normalize_for_evidence(item)
+            if needle and needle not in normalized_text:
+                errors.append(
+                    f"codeTables[{table_index}] 的值 {item!r} 在文档中找不到证据"
+                )
+    return errors
+
+
+def _ground_recursive(
+    value: Any,
+    evidence: DocumentEvidence,
+    path: str,
+    ignored: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            errors.extend(_ground_recursive(item, evidence, f"{path}.{key}", ignored))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            errors.extend(_ground_recursive(item, evidence, f"{path}[{index}]", ignored))
+    elif isinstance(value, str) and value not in ignored and not _evidence_contains(evidence, value):
+        errors.append(f"{path} 的值 {value!r} 在文档中找不到证据")
+    return errors
+
+
+def _ground_crypto(value: dict[str, Any], evidence: DocumentEvidence) -> list[str]:
+    ignored = {
+        "CONFIG_ITEM",
+        "ENV_VAR",
+        "KEY_ALIAS",
+        "ENVIRONMENT_VARIABLE",
+        "SECRET_ALIAS",
+        "PEER_PUBLIC_KEY",
+        "SELF_PRIVATE_KEY",
+        "STATIC_SYMMETRIC_KEY",
+        "NONE",
+        "BASE64",
+        "HEX",
+    }
+    return _ground_recursive(value, evidence, "cryptography", ignored)
+
+
+def _ground_communications(value: list[dict[str, Any]], evidence: DocumentEvidence) -> list[str]:
+    ignored = {
+        "HTTP",
+        "SOCKET",
+        "JSON",
+        "XML",
+        "UTF-8",
+        "GBK",
+        "METHOD_LEVEL",
+        "TRANSACTION_CODE",
+        "DIRECT_MANAGER",
+        "POST",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "text/plain",
+        "LENGTH_PREFIXED",
+        "DELIMITER_TERMINATED",
+        "FIXED_LENGTH",
+    }
+    return _ground_recursive(value, evidence, "communications", ignored)
+
+
+class NarrowTaskRunner:
+    def __init__(
+        self,
+        evidence: DocumentEvidence,
+        llm_callable: LLMCallable,
+        *,
+        max_attempts: int = 3,
+        schema_path: Path = DEFAULT_SCHEMA,
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError("max_attempts 必须大于等于 1")
+        self.evidence = evidence
+        self.llm_callable = llm_callable
+        self.max_attempts = max_attempts
+        self.schema_path = schema_path
+        self.traces: list[TaskTrace] = []
+
+    def _messages(
+        self,
+        task_id: str,
+        evidence_payload: dict[str, Any],
+        previous_errors: list[str],
+    ) -> list[dict[str, str]]:
+        base_task_id = task_id.split(":", 1)[0]
+        system = f"""[IR_NARROW_TASK:{task_id}]
+你是接口文档证据抽取器，不是设计者。只能复制或结构化文档中明确出现的事实。
+找不到证据时不得补常识、不得编造标识、路径、配置项或默认值。
+只输出 JSON，不要 Markdown、解释或 <think>。
+{TASK_INSTRUCTIONS[base_task_id]}
+输出契约：{json.dumps(OUTPUT_CONTRACTS[base_task_id], ensure_ascii=False)}"""
+        user: dict[str, Any] = {"evidence": evidence_payload}
+        if previous_errors:
+            user["previousValidationErrors"] = previous_errors
+            user["retryInstruction"] = "只修正这些校验错误；没有证据的值不要编造。"
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+        ]
+
+    def run(
+        self,
+        task_id: str,
+        expected_key: str,
+        evidence_payload: dict[str, Any],
+        transform: Callable[[Any], Any],
+        schema_group: str,
+        ground: Callable[[Any, DocumentEvidence], list[str]],
+        ground_evidence: DocumentEvidence | None = None,
+    ) -> tuple[Any | None, list[str]]:
+        previous_errors: list[str] = []
+        for attempt in range(1, self.max_attempts + 1):
+            errors: list[str] = []
+            response_sha256 = None
+            try:
+                response = _as_llm_response(
+                    self.llm_callable(
+                        self._messages(task_id, evidence_payload, previous_errors)
+                    )
+                )
+                response_sha256 = hashlib.sha256(
+                    response.raw_content.encode("utf-8")
+                ).hexdigest()
+                if contains_secret_literal(response.raw_content):
+                    errors.append("模型输出疑似包含密钥或令牌字面量")
+                if response.parse_error:
+                    errors.append(response.parse_error)
+                payload = _normalize_model_payload(task_id, response.data)
+                if not errors:
+                    if not isinstance(payload, dict) or set(payload) != {expected_key}:
+                        errors.append(f"顶层必须且只能包含 {expected_key}")
+                    else:
+                        secret_errors: list[str] = []
+                        check_crypto_literals(payload, "$", secret_errors)
+                        errors.extend(secret_errors)
+                transformed = None
+                if not errors:
+                    transformed = transform(payload[expected_key])
+                    schema_value = (
+                        [transformed]
+                        if schema_group == "fieldTables"
+                        else transformed
+                    )
+                    errors.extend(
+                        validate_group(schema_group, schema_value, self.schema_path)
+                    )
+                    errors.extend(ground(transformed, ground_evidence or self.evidence))
+            except Exception as error:  # noqa: BLE001 - retries normalize provider/schema failures
+                errors.append(str(error))
+                transformed = None
+
+            self.traces.append(
+                TaskTrace(
+                    task_id=task_id,
+                    attempt=attempt,
+                    passed=not errors,
+                    errors=errors,
+                    response_sha256=response_sha256,
+                )
+            )
+            if not errors:
+                return transformed, []
+            previous_errors = errors
+        return None, previous_errors
+
+
+def extract_document_to_ir(
+    document_path: Path,
+    *,
+    llm_callable: LLMCallable = call_chat_completion,
+    max_attempts: int = 3,
+    schema_path: Path = DEFAULT_SCHEMA,
+    resume_artifact: dict[str, Any] | None = None,
+    scan_semantic_consistency: bool = False,
+) -> dict[str, Any]:
+    evidence = load_document_evidence(document_path)
+    source_sha256 = hashlib.sha256(Path(document_path).resolve().read_bytes()).hexdigest()
+    if not _has_interface_evidence(evidence):
+        reason = (
+            "文档中未发现可用于接口规范提取的交易码、字段表、请求/响应报文或服务端点；"
+            "请上传接口协议原文（不要上传网络切换方案、会议材料或仅含截图的文档）。"
+        )
+        pending_item = PendingConfirmation(
+            "$.transactions",
+            "transactions",
+            reason,
+            0,
+        )
+        partial_ir = {
+            "irVersion": "1.0.0",
+            "transactions": [],
+            "fieldTables": [],
+            "codeTables": [],
+            "cryptography": {},
+            "communications": [],
+        }
+        return {
+            "artifactVersion": __version__,
+            "stage": "NODE_1_EXTRACTION",
+            "sourceDocument": evidence.source_name,
+            "sourceSha256": source_sha256,
+            "inputRedactionCount": evidence.redaction_count,
+            "complete": False,
+            "partialIr": partial_ir,
+            "pendingConfirmations": [pending_item.as_dict()],
+            "consistencyFindings": [],
+            "semanticConsistencyAudit": {
+                "status": "skipped",
+                "attempts": 0,
+                "truncated": False,
+                "reasonCode": "NO_INTERFACE_EVIDENCE",
+            },
+            "taskTraces": [
+                TaskTrace(
+                    "preflight",
+                    0,
+                    False,
+                    [reason],
+                ).as_dict()
+            ],
+        }
+    runner = NarrowTaskRunner(
+        evidence,
+        llm_callable,
+        max_attempts=max_attempts,
+        schema_path=schema_path,
+    )
+    pending: list[PendingConfirmation] = []
+    seed: dict[str, Any] = {}
+    prior_traces: list[dict[str, Any]] = []
+    if resume_artifact:
+        if resume_artifact.get("sourceSha256") != source_sha256:
+            raise ValueError("续跑产物与当前接口文档摘要不一致")
+        candidate = resume_artifact.get("partialIr")
+        if isinstance(candidate, dict):
+            seed = candidate
+        if isinstance(resume_artifact.get("taskTraces"), list):
+            prior_traces = [
+                item for item in resume_artifact["taskTraces"] if isinstance(item, dict)
+            ]
+
+    structured_code_tables, dimensions_by_section = _structured_code_tables(evidence)
+    structured_transactions = _structured_transactions(evidence)
+    structured_mode: dict[str, bool | dict[str, bool]] = {
+        "transactions": bool(structured_transactions),
+        "fieldTables": {},
+        "codeTables": bool(structured_code_tables),
+        "cryptography": False,
+        "communications": False,
+    }
+
+    def record_structured(
+        task_id: str,
+        group_name: str,
+        value: Any,
+        *,
+        wrap_field_table: bool = False,
+    ) -> list[str]:
+        schema_value = [value] if wrap_field_table else value
+        failures = validate_group(group_name, schema_value, schema_path)
+        runner.traces.append(
+            TaskTrace(task_id, 0, not failures, failures, reused=False)
+        )
+        return failures
+
+    def reusable(
+        task_id: str,
+        group_name: str,
+        value: Any,
+        ground: Callable[[Any, DocumentEvidence], list[str]],
+        *,
+        wrap_field_table: bool = False,
+    ) -> bool:
+        if value is None:
+            return False
+        schema_value = [value] if wrap_field_table else value
+        errors = validate_group(group_name, schema_value, schema_path)
+        errors.extend(ground(value, evidence))
+        if errors:
+            return False
+        runner.traces.append(TaskTrace(task_id, 0, True, [], reused=True))
+        return True
+
+    transactions = seed.get("transactions")
+    if reusable("transactions", "transactions", transactions, _ground_transactions):
+        errors = []
+    elif structured_mode["transactions"]:
+        transactions = structured_transactions
+        errors = record_structured("transactions", "transactions", transactions)
+        if errors:
+            pending.append(
+                PendingConfirmation(
+                    "$.transactions",
+                    "transactions",
+                    "已从字段表识别交易代码和名称，但文档未明确 HTTP 或 SOCKET 入口类型；"
+                    "请为每笔交易补充 entryType",
+                    0,
+                )
+            )
+    else:
+        transactions, errors = runner.run(
+            "transactions",
+            "transactions",
+            evidence.topic_payload("transactions"),
+            lambda value: value,
+            "transactions",
+            _ground_transactions,
+        )
+    if transactions is None:
+        transactions = []
+        pending.append(
+            PendingConfirmation("$.transactions", "transactions", "; ".join(errors), max_attempts)
+        )
+
+    transaction_codes = [
+        item["transactionCode"]
+        for item in transactions
+        if isinstance(item, dict) and item.get("transactionCode")
+    ]
+    structured_fields_by_transaction = {
+        item["transactionCode"]: item
+        for item in _structured_field_tables(
+            evidence, transaction_codes, dimensions_by_section
+        )
+    }
+    field_modes = {
+        transaction_code: transaction_code in structured_fields_by_transaction
+        for transaction_code in transaction_codes
+    }
+    structured_mode["fieldTables"] = field_modes
+    structured_cryptography = _structured_cryptography(evidence, transaction_codes)
+    structured_communications = _structured_communications(
+        evidence, transaction_codes
+    )
+    structured_mode["cryptography"] = bool(evidence.field_tables) and bool(
+        structured_cryptography.get("policies")
+    )
+    structured_mode["communications"] = bool(evidence.field_tables) and any(
+        any(
+            key in communication
+            for key in ("entryType", "messageFormat", "characterEncoding")
+        )
+        for communication in structured_communications
+    )
+
+    seed_field_tables = {
+        item.get("transactionCode"): item
+        for item in seed.get("fieldTables", [])
+        if isinstance(item, dict)
+    }
+    field_tables: list[dict[str, Any]] = []
+    for transaction in transactions:
+        transaction_code = transaction["transactionCode"]
+        field_table = seed_field_tables.get(transaction_code)
+        if reusable(
+            f"fieldTables:{transaction_code}",
+            "fieldTables",
+            field_table,
+            _ground_field_table,
+            wrap_field_table=True,
+        ):
+            errors = []
+        elif field_modes.get(transaction_code, False):
+            field_table = structured_fields_by_transaction[transaction_code]
+            errors = record_structured(
+                f"fieldTables:{transaction_code}",
+                "fieldTables",
+                field_table,
+                wrap_field_table=True,
+            )
+        else:
+            scoped_evidence = evidence.transaction_evidence(
+                transaction_code, transaction_codes
+            )
+
+            def normalize_expected_field_table(
+                value: Any, expected_code: str = transaction_code
+            ) -> dict[str, Any]:
+                normalized = _normalize_field_table(value)
+                if normalized["transactionCode"] != expected_code:
+                    raise ValueError(
+                        f"模型返回了其他交易的字段表: "
+                        f"{normalized['transactionCode']}"
+                    )
+                return normalized
+
+            field_table, errors = runner.run(
+                f"fieldTables:{transaction_code}",
+                "fieldTable",
+                evidence.field_payload(transaction_code, transaction_codes),
+                normalize_expected_field_table,
+                "fieldTables",
+                _ground_field_table,
+                scoped_evidence,
+            )
+        if field_table is None:
+            pending.append(
+                PendingConfirmation(
+                    f"$.fieldTables[{transaction_code}]",
+                    f"fieldTables:{transaction_code}",
+                    "; ".join(errors),
+                    max_attempts,
+                )
+            )
+        elif field_table["transactionCode"] != transaction_code:
+            pending.append(
+                PendingConfirmation(
+                    f"$.fieldTables[{transaction_code}].transactionCode",
+                    f"fieldTables:{transaction_code}",
+                    "模型返回了其他交易的字段表",
+                    max_attempts,
+                )
+            )
+        else:
+            field_tables.append(field_table)
+            if errors:
+                pending.append(
+                    PendingConfirmation(
+                        f"$.fieldTables[{transaction_code}]",
+                        f"fieldTables:{transaction_code}",
+                        "; ".join(errors),
+                        0,
+                    )
+                )
+
+    code_tables = seed.get("codeTables")
+    if reusable("codeTables", "codeTables", code_tables, _ground_code_tables):
+        errors = []
+    elif structured_mode["codeTables"]:
+        code_tables = structured_code_tables
+        errors = record_structured("codeTables", "codeTables", code_tables)
+        if errors:
+            pending.append(
+                PendingConfirmation(
+                    "$.codeTables",
+                    "codeTables",
+                    "; ".join(errors),
+                    0,
+                )
+            )
+    else:
+        code_tables, errors = runner.run(
+            "codeTables",
+            "codeTables",
+            evidence.code_payload(),
+            lambda value: value,
+            "codeTables",
+            _ground_code_tables,
+        )
+    if code_tables is None:
+        code_tables = []
+        pending.append(
+            PendingConfirmation("$.codeTables", "codeTables", "; ".join(errors), max_attempts)
+        )
+
+    cryptography = seed.get("cryptography")
+    if reusable("cryptography", "cryptography", cryptography, _ground_crypto):
+        errors = []
+    elif structured_mode["cryptography"]:
+        cryptography = structured_cryptography
+        errors = record_structured(
+            "cryptography", "cryptography", cryptography
+        )
+        if errors:
+            pending.append(
+                PendingConfirmation(
+                    "$.cryptography",
+                    "cryptography",
+                    "已识别 SM2、SM4、ECB 和每请求临时密钥等加密线索，"
+                    "但文档未提供开关配置引用、密钥引用名或完整密文编码；请核对并补全",
+                    0,
+                )
+            )
+    else:
+        cryptography, errors = runner.run(
+            "cryptography",
+            "cryptography",
+            evidence.topic_payload("cryptography"),
+            lambda value: value,
+            "cryptography",
+            _ground_crypto,
+        )
+    if cryptography is None:
+        cryptography = {}
+        pending.append(
+            PendingConfirmation("$.cryptography", "cryptography", "; ".join(errors), max_attempts)
+        )
+
+    communications = seed.get("communications")
+    if reusable(
+        "communications", "communications", communications, _ground_communications
+    ):
+        errors = []
+    elif structured_mode["communications"]:
+        communications = structured_communications
+        errors = record_structured(
+            "communications", "communications", communications
+        )
+        if errors:
+            pending.append(
+                PendingConfirmation(
+                    "$.communications",
+                    "communications",
+                    "已识别交易与 JSON 报文格式，但文档未完整说明 HTTP/Socket、"
+                    "字符集、路由策略以及端点或帧格式；请核对并补全",
+                    0,
+                )
+            )
+    else:
+        communications, errors = runner.run(
+            "communications",
+            "communications",
+            evidence.topic_payload("communications"),
+            lambda value: value,
+            "communications",
+            _ground_communications,
+        )
+    if communications is None:
+        communications = []
+        pending.append(
+            PendingConfirmation("$.communications", "communications", "; ".join(errors), max_attempts)
+        )
+
+    partial_ir = {
+        "irVersion": "1.0.0",
+        "transactions": transactions,
+        "fieldTables": field_tables,
+        "codeTables": code_tables,
+        "cryptography": cryptography,
+        "communications": communications,
+    }
+    cross_errors = validate_predecision_ir(partial_ir)
+    if cross_errors:
+        structured_values = [
+            value
+            for group, value in structured_mode.items()
+            if group != "fieldTables"
+        ]
+        has_structured_evidence = any(bool(value) for value in structured_values) or any(
+            field_modes.values()
+        )
+        prefix = "部分结构化证据已保留；" if has_structured_evidence else ""
+        reason = f"{prefix}{'; '.join(cross_errors)}"
+        pending.append(
+            PendingConfirmation("$", "crossGroupValidation", reason, 0)
+        )
+
+    consistency_findings = validate_protocol_evidence(partial_ir, evidence)
+    semantic_audit: dict[str, Any] = {
+        "status": "skipped",
+        "attempts": 0,
+        "truncated": False,
+        "reasonCode": "SEMANTIC_SCAN_DISABLED",
+    }
+    if scan_semantic_consistency:
+        semantic_findings, semantic_audit = detect_natural_language_conflicts(
+            partial_ir,
+            evidence,
+            llm_callable,
+        )
+        consistency_findings.extend(semantic_findings)
+
+    return {
+        "artifactVersion": __version__,
+        "stage": "NODE_1_EXTRACTION",
+        "sourceDocument": evidence.source_name,
+        "sourceSha256": source_sha256,
+        "inputRedactionCount": evidence.redaction_count,
+        "complete": not pending,
+        "partialIr": partial_ir,
+        "pendingConfirmations": [item.as_dict() for item in pending],
+        "consistencyFindings": consistency_findings,
+        "semanticConsistencyAudit": semantic_audit,
+        "taskTraces": [*prior_traces, *(trace.as_dict() for trace in runner.traces)],
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="节点①：接口文档五个窄任务 LLM 提取")
+    parser.add_argument("--document", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
+    parser.add_argument("--max-attempts", type=int, default=3)
+    parser.add_argument("--resume", type=Path, help="复用同一文档上次已通过的窄任务")
+    parser.add_argument(
+        "--scan-semantic-consistency",
+        action="store_true",
+        help="调用模型检测必须附两段原文引用的自然语言候选矛盾",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        resume_artifact = None
+        if args.resume:
+            resume_artifact = json.loads(args.resume.read_text(encoding="utf-8"))
+        artifact = extract_document_to_ir(
+            args.document,
+            max_attempts=args.max_attempts,
+            schema_path=args.schema,
+            resume_artifact=resume_artifact,
+            scan_semantic_consistency=args.scan_semantic_consistency,
+        )
+    except (OSError, ValueError) as error:
+        print(f"节点①启动失败: {error}", file=sys.stderr)
+        return 2
+    write_text(
+        args.output.resolve(),
+        json.dumps(artifact, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    print(
+        f"节点①{'完成' if artifact['complete'] else '待确认'}: "
+        f"{len(artifact['taskTraces'])} 条任务审计记录, "
+        f"{len(artifact['pendingConfirmations'])} 个待确认项 | {args.output.resolve()}"
+    )
+    return 0 if artifact["complete"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

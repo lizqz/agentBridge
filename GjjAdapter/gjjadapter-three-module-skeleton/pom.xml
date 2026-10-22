@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- TODO(接入): 替换为行内父框架 parent，不在通用模板中写真实坐标。 -->
+    <groupId>com.example</groupId>
+    <artifactId>gjjadapter-parent</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>gjjadapter-service-api</module>
+        <module>gjjadapter-db</module>
+        <module>gjjadapter-service-impl</module>
+    </modules>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.source>1.8</maven.compiler.source>
+        <maven.compiler.target>1.8</maven.compiler.target>
+    </properties>
+
+    <!--
+      技术栈依赖占位，接入时使用行内制品库批准的坐标和版本：
+      Dubbo / 行内父框架 / Apollo 或其他配置中心 / 分布式任务框架 / MyBatis /
+      DB2 或 MySQL 驱动 / CXF / Sentinel 或其他限流组件 / Redis /
+      Hutool Crypto 或 Bouncy Castle 国密实现。
+      本模板源码只依赖 JDK 8，保持脱离行内仓库也可 javac 编译。
+    -->
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- TODO(接入): 在这里统一管理上述技术栈版本。 -->
+        </dependencies>
+    </dependencyManagement>
+</project>

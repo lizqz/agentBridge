@@ -1,0 +1,1147 @@
+"""Structured validator for deterministic IR-generated Java projects."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from ir_engine import __version__
+from ir_engine.common import (
+    CONTRACT_CLASSES,
+    DEFAULT_SCHEMA,
+    IRValidationError,
+    canonical_ir_hash,
+    canonical_json,
+    java_class_from_id,
+    java_comment,
+    package_path,
+    referenced_code_tables,
+    sha256_file,
+    transaction_contract_class,
+    validate_and_load_ir,
+    write_text,
+)
+from ir_engine.managed import IgnoreRules, strip_anchor_lines
+
+REPORT_VERSION = "1.0.0"
+MANIFEST_NAME = "generation-manifest.json"
+OUTPUT_MARKER = ".ir-engine-output"
+DEFAULT_REPORT_NAME = "validation-report.json"
+BUILD_OUTPUT_DIRS = {"target"}
+
+'''
+每一行定义的是一个扫描规则：
+
+PEM_RE：识别 -----BEGIN PRIVATE KEY----- 这类证书头
+TOKEN_RE：识别 sk- 开头的 API key、Bearer token 等
+HEX_RE：识别长度32位以上的十六进制字符串
+BASE64_RE：识别40字符以上的 Base64 字符串
+INSTANCE_FIELD_RE / CONSTANT_RE：识别 Java 里的实例字段和常量定义，用来配合上面几条定位密钥在代码里的具体位置
+'''
+
+JAVA_STRING_PATTERN = r'"(?:\\.|[^"\\])*"'
+INSTANCE_FIELD_RE = re.compile(
+    r"^\s*private\s+(?!static\b)([A-Za-z0-9_$<>, ?.\[\]]+)\s+"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*;\s*$",
+    re.MULTILINE,
+)
+CONSTANT_RE = re.compile(
+    rf"public\s+static\s+final\s+String\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*"
+    rf"({JAVA_STRING_PATTERN})\s*;"
+)
+
+PEM_RE = re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE|PUBLIC|SECRET) KEY-----")
+TOKEN_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._~+/-]{16,})"
+)
+HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
+BASE64_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+INTERACT_CLASS_RE = re.compile(
+    r"public\s+final\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+"
+    r"implements\s+([A-Za-z_$][A-Za-z0-9_$.]*)"
+)
+OVERRIDE_METHOD_RE = re.compile(
+    r"@Override\s+public\s+([A-Za-z_$][A-Za-z0-9_$<>?, .\[\]]*)\s+"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*"
+    r"([A-Za-z_$][A-Za-z0-9_$<>?, .\[\]]*)\s+"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\)"
+)
+
+JAVA_TYPES = {
+    "STRING": "String",
+    "INTEGER": "Integer",
+    "LONG": "Long",
+    "DECIMAL": "BigDecimal",
+    "BOOLEAN": "Boolean",
+    "DATE": "LocalDate",
+    "DATETIME": "LocalDateTime",
+    "OBJECT": "Map<String, Object>",
+    "BINARY": "byte[]",
+}
+
+ARRAY_ITEM_TYPES = {
+    "STRING": "String",
+    "INTEGER": "Integer",
+    "LONG": "Long",
+    "DECIMAL": "BigDecimal",
+    "BOOLEAN": "Boolean",
+    "OBJECT": "Map<String, Object>",
+}
+
+
+def _issue(code: str, message: str, **details: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {"code": code, "message": message}
+    result.update({key: value for key, value in details.items() if value is not None})
+    return result
+
+
+def _is_build_output(path: Path, project_dir: Path) -> bool:
+    return any(part in BUILD_OUTPUT_DIRS for part in path.relative_to(project_dir).parts)
+
+
+def _check_result(
+    check_id: str,
+    name: str,
+    issues: list[dict[str, Any]],
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "id": check_id,
+        "name": name,
+        "passed": not issues,
+        "issues": issues,
+        "details": details,
+    }
+
+
+def _java_sources(project_dir: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in project_dir.rglob("*.java")
+        if "src/main/java" in path.as_posix()
+    )
+
+
+def check_compile(project_dir: Path) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    sources = _java_sources(project_dir)
+    javac = shutil.which("javac")
+    details: dict[str, Any] = {
+        "sourceCount": len(sources),
+        "compiler": javac,
+        "options": ["--release", "8", "-encoding", "UTF-8", "-Xlint:all", "-Werror"],
+    }
+    if not sources:
+        issues.append(_issue("NO_JAVA_SOURCES", "工程中没有可编译的 Java 源码"))
+        return _check_result("compile", "Java 编译（零警告）", issues, details)
+    if javac is None:
+        issues.append(_issue("JAVAC_NOT_FOUND", "PATH 中未找到 javac"))
+        return _check_result("compile", "Java 编译（零警告）", issues, details)
+
+    with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
+        command = [
+            javac,
+            "--release",
+            "8",
+            "-encoding",
+            "UTF-8",
+            "-Xlint:all",
+            "-Werror",
+            "-d",
+            temp_dir,
+            *[str(path) for path in sources],
+        ]
+        completed = subprocess.run(
+            command,
+            cwd=project_dir,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+    diagnostics = [
+        line for line in (completed.stdout + completed.stderr).splitlines() if line.strip()
+    ]
+    details["exitCode"] = completed.returncode
+    details["diagnostics"] = diagnostics
+    if completed.returncode != 0:
+        issues.append(
+            _issue(
+                "JAVAC_FAILED",
+                "javac 编译或零警告门禁失败",
+                diagnostics=diagnostics,
+            )
+        )
+    return _check_result("compile", "Java 编译（零警告）", issues, details)
+
+
+def _skip_java_construct(source: str, index: int) -> int:
+    if source.startswith("//", index):
+        end = source.find("\n", index + 2)
+        return len(source) if end < 0 else end + 1
+    if source.startswith("/*", index):
+        end = source.find("*/", index + 2)
+        return len(source) if end < 0 else end + 2
+    quote = source[index]
+    if quote in {'"', "'"}:
+        index += 1
+        while index < len(source):
+            if source[index] == "\\":
+                index += 2
+            elif source[index] == quote:
+                return index + 1
+            else:
+                index += 1
+    return index
+
+
+def _method_bodies(source: str, method_name: str) -> list[str]:
+    pattern = re.compile(
+        rf"\b{re.escape(method_name)}\s*\([^;{{}}]*\)\s*\{{", re.MULTILINE
+    )
+    bodies: list[str] = []
+    for match in pattern.finditer(source):
+        open_brace = source.find("{", match.start())
+        depth = 1
+        index = open_brace + 1
+        while index < len(source) and depth:
+            next_index = _skip_java_construct(source, index)
+            if next_index != index:
+                index = next_index
+                continue
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    bodies.append(source[open_brace + 1:index])
+                    break
+            index += 1
+    return bodies
+
+
+def check_business_stubs(
+    project_dir: Path, ir: dict[str, Any]
+) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    stubs = ir["generationDecisions"]["businessStubs"]
+    base_package = ir["generationDecisions"]["project"]["basePackage"]
+    module = ir["generationDecisions"]["project"]["modules"]["impl"]
+    java_root = project_dir / module / "src/main/java" / package_path(base_package)
+    expected_todo_count = 0
+    for stub in stubs:
+        path = java_root / "manager" / f"{stub['className']}.java"
+        relative = str(path.relative_to(project_dir))
+        if not path.is_file():
+            issues.append(
+                _issue(
+                    "STUB_SOURCE_MISSING",
+                    f"业务桩源码不存在: {stub['stubId']}",
+                    path=relative,
+                )
+            )
+            continue
+        source = path.read_text(encoding="utf-8")
+        bodies = _method_bodies(source, stub["methodName"])
+        if len(bodies) != 1:
+            issues.append(
+                _issue(
+                    "STUB_METHOD_COUNT",
+                    f"业务方法 {stub['methodName']} 应且仅应出现一次",
+                    path=relative,
+                    expected=1,
+                    actual=len(bodies),
+                )
+            )
+            continue
+        expected_todo_count += 1
+        managed_body = strip_anchor_lines(bodies[0])
+        if not re.fullmatch(r"\s*//\s*TODO\(人工业务\)\s*", managed_body):
+            issues.append(
+                _issue(
+                    "STUB_NOT_EMPTY",
+                    f"业务方法 {stub['methodName']} 含有 TODO 之外的内容",
+                    path=relative,
+                    policy=stub["bodyPolicy"],
+                    actualBody=bodies[0].strip(),
+                )
+            )
+
+    all_sources = "\n".join(path.read_text(encoding="utf-8") for path in _java_sources(project_dir))
+    actual_todo_count = len(re.findall(r"//\s*TODO\(人工业务\)", all_sources))
+    if actual_todo_count != expected_todo_count:
+        issues.append(
+            _issue(
+                "UNEXPECTED_BUSINESS_TODO_COUNT",
+                "业务 TODO 数量与 IR 业务桩数量不一致",
+                expected=expected_todo_count,
+                actual=actual_todo_count,
+            )
+        )
+    return _check_result(
+        "business_stubs",
+        "业务留桩",
+        issues,
+        {"expectedStubCount": len(stubs), "verifiedStubCount": expected_todo_count},
+    )
+
+
+def _decode_java_string(literal: str) -> str:
+    return json.loads(literal)
+
+
+def _line_number(source: str, index: int) -> int:
+    return source.count("\n", 0, index) + 1
+
+
+def _is_base64_candidate(value: str) -> bool:
+    if not BASE64_RE.fullmatch(value) or len(value) % 4 != 0:
+        return False
+    categories = sum(
+        bool(re.search(pattern, value))
+        for pattern in (r"[a-z]", r"[A-Z]", r"[0-9]", r"[+/]")
+    )
+    return categories >= 2
+
+
+def check_key_literals(project_dir: Path) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    scanned: list[Path] = []
+    allowed_suffixes = {".java", ".properties", ".xml", ".json", ".yaml", ".yml"}
+    for path in sorted(project_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in allowed_suffixes:
+            continue
+        if "/src/" not in path.as_posix():
+            continue
+        scanned.append(path)
+        source = path.read_text(encoding="utf-8", errors="replace")
+        relative = str(path.relative_to(project_dir))
+        seen: set[tuple[str, int]] = set()
+        for code, pattern, message in (
+            ("PEM_KEY_LITERAL", PEM_RE, "发现 PEM 形态的疑似密钥字面量"),
+            ("TOKEN_LITERAL", TOKEN_RE, "发现令牌形态的疑似密钥字面量"),
+            ("HEX_KEY_LITERAL", HEX_RE, "发现长十六进制形态的疑似密钥字面量"),
+        ):
+            for match in pattern.finditer(source):
+                line = _line_number(source, match.start())
+                if (code, line) not in seen:
+                    seen.add((code, line))
+                    issues.append(_issue(code, message, path=relative, line=line))
+        for match in re.finditer(JAVA_STRING_PATTERN, source):
+            try:
+                value = _decode_java_string(match.group(0))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if _is_base64_candidate(value):
+                line = _line_number(source, match.start())
+                if ("BASE64_KEY_LITERAL", line) not in seen:
+                    seen.add(("BASE64_KEY_LITERAL", line))
+                    issues.append(
+                        _issue(
+                            "BASE64_KEY_LITERAL",
+                            "发现长 Base64 形态的疑似密钥字面量",
+                            path=relative,
+                            line=line,
+                        )
+                    )
+        if path.suffix.lower() != ".java":
+            for match in BASE64_RE.finditer(source):
+                value = match.group(0)
+                if not _is_base64_candidate(value):
+                    continue
+                line = _line_number(source, match.start())
+                if ("BASE64_KEY_LITERAL", line) not in seen:
+                    seen.add(("BASE64_KEY_LITERAL", line))
+                    issues.append(
+                        _issue(
+                            "BASE64_KEY_LITERAL",
+                            "发现长 Base64 形态的疑似密钥字面量",
+                            path=relative,
+                            line=line,
+                        )
+                    )
+    return _check_result(
+        "key_literals",
+        "密钥字面量扫描",
+        issues,
+        {"scannedFileCount": len(scanned)},
+    )
+
+
+def _compare(
+    issues: list[dict[str, Any]],
+    code: str,
+    message: str,
+    expected: Any,
+    actual: Any,
+    *,
+    path: str | None = None,
+) -> None:
+    if expected != actual:
+        issues.append(
+            _issue(code, message, path=path, expected=expected, actual=actual)
+        )
+
+
+def _expected_field_type(field: dict[str, Any]) -> str:
+    target_type = field["type"]["targetType"]
+    if target_type != "ARRAY":
+        return JAVA_TYPES[target_type]
+    item_type = field["type"].get("itemType", "OBJECT")
+    return f"List<{ARRAY_ITEM_TYPES[item_type]}>"
+
+
+def _parse_instance_fields(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    return [
+        {"type": " ".join(match.group(1).split()), "name": match.group(2)}
+        for match in INSTANCE_FIELD_RE.finditer(path.read_text(encoding="utf-8"))
+    ]
+
+
+def _expected_field_doc_tokens(field: dict[str, Any]) -> list[str]:
+    type_info = field["type"]
+    tokens = [
+        java_comment(field["description"]),
+        f"文档类型: {java_comment(type_info['documentType'])}",
+        f"是否必填: {'是' if field['required'] else '否'}",
+    ]
+    optional_labels = (
+        ("length", "长度"),
+        ("precision", "精度"),
+        ("scale", "小数位"),
+    )
+    tokens.extend(
+        f"{label}: {type_info[key]}"
+        for key, label in optional_labels
+        if key in type_info
+    )
+    if "formatHint" in field:
+        tokens.append(f"格式: {java_comment(field['formatHint'])}")
+    if "codeDimension" in field:
+        tokens.append(f"码值维度: {java_comment(field['codeDimension'])}")
+    if field.get("note"):
+        tokens.append(f"备注: {java_comment(field['note'])}")
+    return tokens
+
+
+def _check_field_documentation(
+    issues: list[dict[str, Any]],
+    project_dir: Path,
+    path: Path,
+    transaction_code: str,
+    fields: list[dict[str, Any]],
+) -> None:
+    if not path.is_file():
+        return
+    source = path.read_text(encoding="utf-8")
+    for field in fields:
+        declaration = re.search(
+            rf"private\s+[^;]+\s+{re.escape(field['name'])}\s*;", source
+        )
+        comment = None
+        if declaration:
+            comment_start = source.rfind("/**", 0, declaration.start())
+            comment_end = source.find("*/", comment_start, declaration.start())
+            if comment_start >= 0 and comment_end >= 0:
+                comment = source[comment_start:comment_end + 2]
+        missing_tokens = [
+            token for token in _expected_field_doc_tokens(field) if not comment or token not in comment
+        ]
+        if missing_tokens:
+            issues.append(
+                _issue(
+                    "FIELD_METADATA_MISMATCH",
+                    f"交易 {transaction_code} 字段 {field['name']} 的说明/类型/必填元数据未完整落地",
+                    path=str(path.relative_to(project_dir)),
+                    missing=missing_tokens,
+                )
+            )
+
+
+def _parse_json_constants(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    result: list[dict[str, Any]] = []
+    source = path.read_text(encoding="utf-8")
+    for match in CONSTANT_RE.finditer(source):
+        try:
+            result.append(json.loads(_decode_java_string(match.group(1))))
+        except (json.JSONDecodeError, TypeError):
+            result.append({"__invalidConstant": match.group(1)})
+    return result
+
+
+def _parse_string_constants(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    return [
+        _decode_java_string(match.group(1))
+        for match in CONSTANT_RE.finditer(path.read_text(encoding="utf-8"))
+    ]
+
+
+def _parse_code_values(
+    path: Path,
+) -> tuple[str | None, dict[str, Any] | None, list[dict[str, str]]]:
+    if not path.is_file():
+        return None, None, []
+    source = path.read_text(encoding="utf-8")
+    marker = re.search(r"IR-CODE-SET:\s*([^\s*]+)", source)
+    metadata_match = re.search(
+        rf"IR_METADATA\s*=\s*({JAVA_STRING_PATTERN})\s*;", source
+    )
+    metadata = None
+    if metadata_match:
+        try:
+            metadata = json.loads(_decode_java_string(metadata_match.group(1)))
+        except json.JSONDecodeError:
+            metadata = None
+    entry_re = re.compile(
+        rf"VALUE_\d+\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+        rf"({JAVA_STRING_PATTERN})\s*\)\s*[,;]"
+    )
+    values = [
+        {
+            "code": _decode_java_string(match.group(1)),
+            "meaning": _decode_java_string(match.group(2)),
+        }
+        for match in entry_re.finditer(source)
+    ]
+    return marker.group(1) if marker else None, metadata, values
+
+
+def _manifest_check(
+    project_dir: Path, ir: dict[str, Any], issues: list[dict[str, Any]]
+) -> dict[str, Any]:
+    path = project_dir / MANIFEST_NAME
+    if not path.is_file():
+        issues.append(_issue("MANIFEST_MISSING", "缺少生成清单", path=MANIFEST_NAME))
+        return {}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        issues.append(
+            _issue("MANIFEST_INVALID", "生成清单不是合法 JSON", path=MANIFEST_NAME, error=str(error))
+        )
+        return {}
+    _compare(
+        issues,
+        "MANIFEST_IR_HASH",
+        "生成清单的 IR 摘要不匹配",
+        canonical_ir_hash(ir),
+        manifest.get("irSha256"),
+        path=MANIFEST_NAME,
+    )
+    _compare(
+        issues,
+        "MANIFEST_MODULES",
+        "生成清单的模块定义不匹配",
+        ir["generationDecisions"]["project"]["modules"],
+        manifest.get("modules"),
+        path=MANIFEST_NAME,
+    )
+    tracked = manifest.get("files")
+    if not isinstance(tracked, dict):
+        issues.append(_issue("MANIFEST_FILES_INVALID", "生成清单 files 必须是对象"))
+        return manifest
+    excluded = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}
+    rules = IgnoreRules.load(project_dir)
+    actual_files = {
+        item.relative_to(project_dir).as_posix()
+        for item in project_dir.rglob("*")
+        if item.is_file()
+        and not _is_build_output(item, project_dir)
+        and item.relative_to(project_dir).as_posix() not in excluded
+        and not rules.matches(item.relative_to(project_dir).as_posix())
+    }
+    _compare(
+        issues,
+        "MANIFEST_FILE_SET",
+        "工程文件集合与生成清单不一致",
+        sorted(tracked),
+        sorted(actual_files),
+        path=MANIFEST_NAME,
+    )
+    for relative, expected_hash in sorted(tracked.items()):
+        source = project_dir / relative
+        if source.is_file() and sha256_file(source) != expected_hash:
+            issues.append(
+                _issue(
+                    "MANIFEST_FILE_HASH",
+                    "生成文件内容与清单摘要不一致",
+                    path=relative,
+                    expected=expected_hash,
+                    actual=sha256_file(source),
+                )
+            )
+    return manifest
+
+
+def _expected_communication(ir: dict[str, Any], tx: str) -> dict[str, Any]:
+    for communication in ir["communications"]:
+        if tx not in communication["transactionCodes"]:
+            continue
+        common = {
+            "transactionCode": tx,
+            "entryType": communication["entryType"],
+            "communicationId": communication["communicationId"],
+            "messageFormat": communication["messageFormat"],
+            "characterEncoding": communication["characterEncoding"],
+            "routingStrategy": communication["routingStrategy"],
+        }
+        common.update(communication[communication["entryType"].lower()])
+        return common
+    raise KeyError(tx)
+
+
+def check_ir_landing(
+    project_dir: Path, ir: dict[str, Any]
+) -> dict[str, Any]:
+    issues: list[dict[str, Any]] = []
+    manifest = _manifest_check(project_dir, ir, issues)
+    decisions = ir["generationDecisions"]
+    project = decisions["project"]
+    modules = project["modules"]
+    base_package = project["basePackage"]
+    package = package_path(base_package)
+    api_root = project_dir / modules["api"] / "src/main/java" / package
+    impl_root = project_dir / modules["impl"] / "src/main/java" / package
+    db_root = project_dir / modules["db"] / "src/main/java" / package
+    field_tables = {item["transactionCode"]: item for item in ir["fieldTables"]}
+    transactions = {item["transactionCode"]: item for item in ir["transactions"]}
+
+    expected_dynamic = {
+        "request": set(),
+        "response": set(),
+        "manager": set(),
+        "context": set(),
+        "interact": set(),
+        "entry": set(),
+    }
+    manifest_transactions = manifest.get("transactions", []) if isinstance(manifest, dict) else []
+    _compare(
+        issues,
+        "MANIFEST_TRANSACTIONS",
+        "生成清单交易产物与 IR 不一致",
+        sorted(decisions["artifactNames"], key=lambda item: item["transactionCode"]),
+        sorted(
+            [
+                {key: item.get(key) for key in decisions["artifactNames"][0]}
+                for item in manifest_transactions
+            ],
+            key=lambda item: item.get("transactionCode", ""),
+        ) if decisions["artifactNames"] else [],
+        path=MANIFEST_NAME,
+    )
+
+    for artifact in decisions["artifactNames"]:
+        tx = artifact["transactionCode"]
+        table = field_tables[tx]
+        request_path = api_root / "in" / f"{artifact['requestClassName']}.java"
+        response_path = api_root / "out" / f"{artifact['responseClassName']}.java"
+        manager_path = impl_root / "manager" / f"{artifact['managerClassName']}.java"
+        context_path = impl_root / "manager" / f"{artifact['contextClassName']}.java"
+        interact_path = impl_root / "impl" / f"{artifact['interactClassName']}.java"
+        entry_name = artifact["classBaseName"] + (
+            "Controller" if transactions[tx]["entryType"] == "HTTP" else "SocketHandler"
+        )
+        entry_package = "controller" if transactions[tx]["entryType"] == "HTTP" else "socket"
+        entry_path = impl_root / entry_package / f"{entry_name}.java"
+        for label, path in (
+            ("request DTO", request_path),
+            ("response DTO", response_path),
+            ("manager", manager_path),
+            ("context", context_path),
+            ("interact", interact_path),
+            ("entry", entry_path),
+        ):
+            if not path.is_file():
+                issues.append(
+                    _issue(
+                        "TRANSACTION_ARTIFACT_MISSING",
+                        f"交易 {tx} 缺少 {label} 产物",
+                        path=str(path.relative_to(project_dir)),
+                    )
+                )
+        expected_dynamic["request"].add(request_path)
+        expected_dynamic["response"].add(response_path)
+        expected_dynamic["manager"].add(manager_path)
+        expected_dynamic["context"].add(context_path)
+        expected_dynamic["interact"].add(interact_path)
+        expected_dynamic["entry"].add(entry_path)
+
+        expected_request = [
+            {"type": _expected_field_type(field), "name": field["name"]}
+            for field in table["requestFields"]
+        ]
+        expected_response = [
+            {"type": _expected_field_type(field), "name": field["name"]}
+            for field in table["responseFields"]
+        ]
+        _compare(
+            issues,
+            "REQUEST_FIELDS_MISMATCH",
+            f"交易 {tx} 请求 DTO 字段与 IR 不一致",
+            expected_request,
+            _parse_instance_fields(request_path),
+            path=str(request_path.relative_to(project_dir)),
+        )
+        _compare(
+            issues,
+            "RESPONSE_FIELDS_MISMATCH",
+            f"交易 {tx} 响应 DTO 字段与 IR 不一致",
+            expected_response,
+            _parse_instance_fields(response_path),
+            path=str(response_path.relative_to(project_dir)),
+        )
+        _check_field_documentation(
+            issues,
+            project_dir,
+            request_path,
+            tx,
+            table["requestFields"],
+        )
+        _check_field_documentation(
+            issues,
+            project_dir,
+            response_path,
+            tx,
+            table["responseFields"],
+        )
+        if interact_path.is_file():
+            interact_source = interact_path.read_text(encoding="utf-8")
+            class_match = INTERACT_CLASS_RE.search(interact_source)
+            actual_declaration = (
+                {
+                    "className": class_match.group(1),
+                    "contract": class_match.group(2),
+                }
+                if class_match
+                else None
+            )
+            expected_declaration = {
+                "className": artifact["interactClassName"],
+                "contract": (
+                    f"{CONTRACT_CLASSES[artifact['apiContract']]}."
+                    f"{transaction_contract_class(artifact['classBaseName'])}"
+                ),
+            }
+            _compare(
+                issues,
+                "INTERACT_CONTRACT_MISMATCH",
+                f"交易 {tx} 编排实现绑定的 API 契约与 IR 不一致",
+                expected_declaration,
+                actual_declaration,
+                path=str(interact_path.relative_to(project_dir)),
+            )
+            actual_overrides = [
+                {
+                    "returnType": match.group(1).strip(),
+                    "methodName": match.group(2),
+                    "parameterType": match.group(3).strip(),
+                    "parameterName": match.group(4),
+                }
+                for match in OVERRIDE_METHOD_RE.finditer(interact_source)
+            ]
+            expected_overrides = [
+                {
+                    "returnType": artifact["responseClassName"],
+                    "methodName": artifact["apiMethodName"],
+                    "parameterType": artifact["requestClassName"],
+                    "parameterName": "request",
+                }
+            ]
+            _compare(
+                issues,
+                "INTERACT_METHOD_MISMATCH",
+                f"交易 {tx} 编排实现必须且只能覆盖本交易的 API 方法",
+                expected_overrides,
+                actual_overrides,
+                path=str(interact_path.relative_to(project_dir)),
+            )
+        if entry_path.is_file():
+            communication_constants = _parse_string_constants(entry_path)
+            actual_communication = None
+            source = entry_path.read_text(encoding="utf-8")
+            match = re.search(
+                rf"COMMUNICATION\s*=\s*({JAVA_STRING_PATTERN})\s*;", source
+            )
+            if match:
+                try:
+                    actual_communication = json.loads(_decode_java_string(match.group(1)))
+                except json.JSONDecodeError:
+                    actual_communication = None
+            _compare(
+                issues,
+                "COMMUNICATION_MISMATCH",
+                f"交易 {tx} 入口通讯元数据与 IR 不一致",
+                _expected_communication(ir, tx),
+                actual_communication,
+                path=str(entry_path.relative_to(project_dir)),
+            )
+            if tx not in communication_constants:
+                issues.append(
+                    _issue(
+                        "ENTRY_TRANSACTION_CODE_MISSING",
+                        f"交易 {tx} 的入口未落地交易码",
+                        path=str(entry_path.relative_to(project_dir)),
+                    )
+                )
+
+    actual_dynamic = {
+        "request": set((api_root / "in").glob("*.java")),
+        "response": set((api_root / "out").glob("*.java")),
+        "manager": set((impl_root / "manager").glob("*Manager.java")),
+        "context": set((impl_root / "manager").glob("*Context.java")),
+        "interact": set((impl_root / "impl").glob("*.java")),
+        "entry": set((impl_root / "controller").glob("*.java"))
+        | set((impl_root / "socket").glob("*.java")),
+    }
+    for label, expected_paths in expected_dynamic.items():
+        _compare(
+            issues,
+            "EXTRA_OR_MISSING_ARTIFACT",
+            f"{label} 动态产物集合与 IR 不一致",
+            sorted(str(path.relative_to(project_dir)) for path in expected_paths),
+            sorted(str(path.relative_to(project_dir)) for path in actual_dynamic[label]),
+        )
+
+    for base_name in ("in/base/BaseRequest.java", "out/base/BaseResponse.java"):
+        base_path = api_root / base_name
+        _compare(
+            issues,
+            "BASE_CLASS_FIELDS",
+            "公共基类不得引入 IR 之外的报文字段",
+            [],
+            _parse_instance_fields(base_path),
+            path=str(base_path.relative_to(project_dir)),
+        )
+
+    transaction_path = impl_root / "constent" / "TransactionCodes.java"
+    _compare(
+        issues,
+        "TRANSACTION_CODES_MISMATCH",
+        "生成的交易码集合与 IR 不一致",
+        sorted(transactions),
+        sorted(_parse_string_constants(transaction_path)),
+        path=str(transaction_path.relative_to(project_dir)),
+    )
+
+    code_tables = referenced_code_tables(ir)
+    code_dir = impl_root / "utils" / "codes"
+    actual_code_files = set(code_dir.glob("*.java"))
+    expected_code_files: set[Path] = set()
+    for table in code_tables:
+        path = code_dir / f"{java_class_from_id(table['codeSetId'], 'Code')}.java"
+        expected_code_files.add(path)
+        actual_id, actual_metadata, actual_values = _parse_code_values(path)
+        _compare(
+            issues,
+            "CODE_SET_ID_MISMATCH",
+            "生成码表的 codeSetId 与 IR 不一致",
+            table["codeSetId"],
+            actual_id,
+            path=str(path.relative_to(project_dir)),
+        )
+        _compare(
+            issues,
+            "CODE_TABLE_METADATA_MISMATCH",
+            f"码表 {table['codeSetId']} 的维度/角色/作用域元数据与 IR 不一致",
+            table,
+            actual_metadata,
+            path=str(path.relative_to(project_dir)),
+        )
+        _compare(
+            issues,
+            "CODE_VALUES_MISMATCH",
+            f"码表 {table['codeSetId']} 的码值与 IR 不一致",
+            table["values"],
+            actual_values,
+            path=str(path.relative_to(project_dir)),
+        )
+    _compare(
+        issues,
+        "CODE_TABLE_ARTIFACTS_MISMATCH",
+        "码表产物集合与 IR 不一致",
+        sorted(str(path.relative_to(project_dir)) for path in expected_code_files),
+        sorted(str(path.relative_to(project_dir)) for path in actual_code_files),
+    )
+
+    expected_files = {
+        project_dir / "README.md",
+        project_dir / "pom.xml",
+        project_dir / "scaffold-manifest.json",
+        project_dir / ".ir-engine-ignore",
+        project_dir / modules["api"] / "pom.xml",
+        project_dir / modules["db"] / "pom.xml",
+        project_dir / modules["impl"] / "pom.xml",
+        api_root / "in/base/BaseRequest.java",
+        api_root / "out/base/BaseResponse.java",
+        api_root / "api/InteractApi.java",
+        api_root / "api/PushDataApi.java",
+        api_root / "api/OperateApi.java",
+        impl_root / "utils/GeneratedAdaptationSeams.java",
+        impl_root / "config/GeneratedRegionProfileItems.java",
+        impl_root / "constent/TransactionCodes.java",
+        impl_root / "constent/GeneratedTransactions.java",
+        impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
+        impl_root / "esb/DownstreamClient.java",
+        db_root / "db/PersistencePlans.java",
+        # Skeleton infrastructure Java files (impl module) — generated
+        # by ``_write_skeleton_infrastructure``. They are parameterised only
+        # by base_package, so they always land at fixed package-relative paths.
+        impl_root / "boot/Application.java",
+        impl_root / "config/ApplicationConstruct.java",
+        impl_root / "config/BusinessConstruct.java",
+        impl_root / "config/DownstreamConstruct.java",
+        impl_root / "config/FilterConfig.java",
+        impl_root / "config/InMemoryRegionProfileRegistry.java",
+        impl_root / "config/RegionProfile.java",
+        impl_root / "config/RegionProfileRegistry.java",
+        impl_root / "config/SocketConstruct.java",
+        impl_root / "constent/Const.java",
+        impl_root / "controller/MethodLevelRouter.java",
+        impl_root / "controller/TransportRequest.java",
+        impl_root / "controller/TransportResponse.java",
+        impl_root / "esb/EsbClient.java",
+        impl_root / "esb/MockBackend.java",
+        impl_root / "excep/BusinessException.java",
+        impl_root / "excep/ErrorCode.java",
+        impl_root / "filter/RequestFilter.java",
+        impl_root / "filter/TraceRequestFilter.java",
+        impl_root / "impl/AbstractInteractTemplate.java",
+        impl_root / "job/ExampleJob.java",
+        impl_root / "manager/AbstractBizManager.java",
+        impl_root / "manager/BizProcessor.java",
+        impl_root / "manager/DownstreamClient.java",
+        impl_root / "manager/LocalSerialNoGenerator.java",
+        impl_root / "manager/RedisSerialNoGenerator.java",
+        impl_root / "manager/SerialNoGenerator.java",
+        impl_root / "socket/SocketClient.java",
+        impl_root / "socket/SocketFrameCodec.java",
+        impl_root / "socket/SocketGatewayServer.java",
+        impl_root / "socket/TransactionCodeRouter.java",
+        impl_root / "socket/TransactionHandler.java",
+        impl_root / "utils/CodeMappingAdapter.java",
+        impl_root / "utils/CommonUtil.java",
+        impl_root / "utils/ConfiguredCodeMappingAdapter.java",
+        impl_root / "utils/ConfiguredFieldMappingAdapter.java",
+        impl_root / "utils/DefaultFormatAdapter.java",
+        impl_root / "utils/FieldMappingAdapter.java",
+        impl_root / "utils/FormatAdapter.java",
+        impl_root / "utils/JsonMessageCodec.java",
+        impl_root / "utils/MessageCodec.java",
+        impl_root / "utils/MessageCodecRegistry.java",
+        impl_root / "utils/XmlMessageCodec.java",
+        impl_root / "utils/XmlUtil.java",
+        impl_root / "utils/crypto/CipherResult.java",
+        impl_root / "utils/crypto/CryptoConfig.java",
+        impl_root / "utils/crypto/CryptoPrimitives.java",
+        impl_root / "utils/crypto/CryptoProvider.java",
+        impl_root / "utils/crypto/EnvelopeCryptoProvider.java",
+        impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
+        impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
+        impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
+        # Skeleton resource files (impl module) — parameterization-free.
+        project_dir / modules["impl"] / "src/main/resources/application.properties",
+        project_dir / modules["impl"] / "src/main/resources/log4j2.xml",
+        project_dir / modules["impl"] / "src/main/resources/mybatis-config.xml",
+        project_dir / modules["impl"] / "src/main/resources/job.xml",
+        project_dir / modules["impl"] / "src/main/resources/appCtxProvider-dubbo.xml",
+        # Skeleton DB module Java files and resources.
+        db_root / "db2/mapper/AdapterRecordMapper.java",
+        db_root / "db2/model/AdapterRecord.java",
+        project_dir / modules["db"] / "src/main/resources/generatorConfig.xml",
+        project_dir
+        / modules["db"]
+        / "src/main/resources"
+        / package
+        / "db2"
+        / "mapper"
+        / "AdapterRecordMapper.xml",
+        *expected_code_files,
+    }
+    for paths in expected_dynamic.values():
+        expected_files.update(paths)
+    excluded_files = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}
+    landing_rules = IgnoreRules.load(project_dir)
+    actual_files = {
+        path
+        for path in project_dir.rglob("*")
+        if path.is_file()
+        and not _is_build_output(path, project_dir)
+        and path.relative_to(project_dir).as_posix() not in excluded_files
+        and not landing_rules.matches(path.relative_to(project_dir).as_posix())
+    }
+    expected_files = {
+        path
+        for path in expected_files
+        if not landing_rules.matches(path.relative_to(project_dir).as_posix())
+    }
+    _compare(
+        issues,
+        "PROJECT_FILE_SET_MISMATCH",
+        "工程文件集合包含缺失或 IR/模板之外的产物",
+        sorted(str(path.relative_to(project_dir)) for path in expected_files),
+        sorted(str(path.relative_to(project_dir)) for path in actual_files),
+    )
+
+    metadata_checks = [
+        (
+            impl_root / "constent" / "GeneratedTransactions.java",
+            ir["transactions"],
+            "TRANSACTION_METADATA_MISMATCH",
+            "交易名称/入口类型元数据与 IR 不一致",
+        ),
+        (
+            impl_root / "utils" / "GeneratedAdaptationSeams.java",
+            decisions["adaptationSeams"],
+            "ADAPTATION_SEAMS_MISMATCH",
+            "适配 seam 与 IR 不一致",
+        ),
+        (
+            impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
+            [
+                ir["cryptography"]["globalSwitchReference"],
+                *ir["cryptography"]["policies"],
+            ],
+            "CRYPTO_POLICIES_MISMATCH",
+            "加解密策略与 IR 不一致",
+        ),
+        (
+            impl_root / "config" / "GeneratedRegionProfileItems.java",
+            decisions["regionProfileItems"],
+            "REGION_PROFILE_ITEMS_MISMATCH",
+            "地区档案项与 IR 不一致",
+        ),
+        (
+            db_root / "db" / "PersistencePlans.java",
+            decisions["persistencePlans"],
+            "PERSISTENCE_PLANS_MISMATCH",
+            "持久化决策与 IR 不一致",
+        ),
+    ]
+    for path, expected, code, message in metadata_checks:
+        _compare(
+            issues,
+            code,
+            message,
+            sorted(expected, key=canonical_json),
+            sorted(_parse_json_constants(path), key=canonical_json),
+            path=str(path.relative_to(project_dir)),
+        )
+
+    return _check_result(
+        "ir_landing",
+        "IR 落地完整性",
+        issues,
+        {
+            "transactionCount": len(ir["transactions"]),
+            "requestFieldCount": sum(len(item["requestFields"]) for item in ir["fieldTables"]),
+            "responseFieldCount": sum(len(item["responseFields"]) for item in ir["fieldTables"]),
+            "codeSetCount": len(code_tables),
+            "codeValueCount": sum(len(item["values"]) for item in code_tables),
+            "adaptationSeamCount": len(decisions["adaptationSeams"]),
+        },
+    )
+
+
+def validate_project(
+    ir_path: Path,
+    project_dir: Path,
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    signing_key: bytes | None = None,
+    golden_dir: Path | None = None,
+) -> dict[str, Any]:
+    ir_path = ir_path.resolve()
+    project_dir = project_dir.resolve()
+    ir = validate_and_load_ir(ir_path, schema_path.resolve())
+    checks = [
+        check_compile(project_dir),
+        check_business_stubs(project_dir, ir),
+        check_key_literals(project_dir),
+        check_ir_landing(project_dir, ir),
+    ]
+    # v2.1: golden-file 确定性检查
+    if golden_dir is not None:
+        from ir_engine.golden import check_golden_files
+        golden_result = check_golden_files(project_dir, golden_dir)
+        checks.append({
+            "id": "golden",
+            "name": "golden-file 确定性",
+            "passed": golden_result["passed"],
+            "issues": golden_result.get("mismatched", []) + golden_result.get("missing", []),
+            "details": golden_result,
+        })
+    passed_count = sum(check["passed"] for check in checks)
+    report = {
+        "reportVersion": REPORT_VERSION,
+        "validatorVersion": __version__,
+        "ir": str(ir_path),
+        "project": str(project_dir),
+        "passed": passed_count == len(checks),
+        "status": "passed" if passed_count == len(checks) else "failed",
+        "summary": {
+            "total": len(checks),
+            "passed": passed_count,
+            "failed": len(checks) - passed_count,
+            "issueCount": sum(len(check["issues"]) for check in checks),
+        },
+        "checks": checks,
+    }
+    # v2.1: Ed25519 签名
+    if signing_key is not None:
+        from ir_engine.signing import sign_report
+        report = sign_report(report, signing_key)
+    return report
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="验证 IR 确定性生成的 Java 工程")
+    parser.add_argument("--ir", type=Path, required=True, help="生成所用 IR JSON")
+    parser.add_argument("--project", type=Path, required=True, help="待验证工程目录")
+    parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help=f"报告路径；默认写入工程根目录 {DEFAULT_REPORT_NAME}",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    report_path = args.report or (args.project / DEFAULT_REPORT_NAME)
+    try:
+        report = validate_project(args.ir, args.project, args.schema)
+    except (OSError, ValueError, json.JSONDecodeError, IRValidationError) as error:
+        print(f"校验器启动失败: {error}", file=sys.stderr)
+        return 2
+    write_text(
+        report_path.resolve(),
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    summary = report["summary"]
+    print(
+        f"校验{'通过' if report['passed'] else '不通过'}: "
+        f"{summary['passed']}/{summary['total']} 项通过, "
+        f"{summary['issueCount']} 个问题 | 报告: {report_path.resolve()}"
+    )
+    for check in report["checks"]:
+        print(f"- {check['name']}: {'PASS' if check['passed'] else 'FAIL'}")
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

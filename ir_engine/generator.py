@@ -1,0 +1,1558 @@
+"""Deterministic Java project generation from a validated complete IR.
+
+Generation is split into two phases (Spring Initializr / OpenAPI Generator
+style):
+
+- ``scaffold`` writes the one-time project shell: Maven poms, README, the
+  ``.ir-engine-ignore`` protection file and a scaffold manifest. It is
+  idempotent and never overwrites an existing scaffold.
+- ``emit`` writes IR-driven transaction artifacts (DTOs, managers, entries,
+  metadata constants). Emission is repeatable: previously emitted files are
+  refreshed while files protected by ``.ir-engine-ignore`` and user bodies
+  inside managed anchors are preserved.
+
+The exact technology style is selected by an
+:class:`~ir_engine.emitters.base.EmitterProfile`. No LLM or network call
+participates in generation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+from ir_engine import __version__
+from ir_engine.common import (
+    CONTRACT_CLASSES,
+    DEFAULT_SCHEMA,
+    IRValidationError,
+    canonical_ir_hash,
+    canonical_json,
+    java_class_from_id,
+    java_comment,
+    java_constant,
+    java_string,
+    package_path,
+    referenced_code_tables,
+    require_java_field_names,
+    sha256_file,
+    transaction_contract_class,
+    upper_first,
+    validate_and_load_ir,
+    write_text,
+)
+from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
+from ir_engine.managed import (
+    IGNORE_FILE,
+    IgnoreRules,
+    ProjectWriter,
+    ensure_ignore_file,
+)
+from ir_engine.templating import TemplateEngine
+
+HERE = Path(__file__).resolve().parent
+TEMPLATE_DIR = HERE / "templates"
+OUTPUT_MARKER = ".ir-engine-output"
+MANIFEST_NAME = "generation-manifest.json"
+SCAFFOLD_MANIFEST = "scaffold-manifest.json"
+
+#: Version of the built-in template pack; bumped when base templates change.
+TEMPLATE_PACK_VERSION = "1"
+
+TARGET_TYPES: dict[str, tuple[str, str | None]] = {
+    "STRING": ("String", None),
+    "INTEGER": ("Integer", None),
+    "LONG": ("Long", None),
+    "DECIMAL": ("BigDecimal", "java.math.BigDecimal"),
+    "BOOLEAN": ("Boolean", None),
+    "DATE": ("LocalDate", "java.time.LocalDate"),
+    "DATETIME": ("LocalDateTime", "java.time.LocalDateTime"),
+    "OBJECT": ("Map<String, Object>", "java.util.Map"),
+    "BINARY": ("byte[]", None),
+}
+
+ARRAY_ITEM_TYPES = {
+    "STRING": "String",
+    "INTEGER": "Integer",
+    "LONG": "Long",
+    "DECIMAL": "BigDecimal",
+    "BOOLEAN": "Boolean",
+    "OBJECT": "Map<String, Object>",
+}
+
+
+@dataclass
+class GenerationContext:
+    output_dir: Path
+    ir: dict[str, Any]
+    manifest: dict[str, Any]
+    profile: EmitterProfile
+    engine: TemplateEngine
+    writer: ProjectWriter
+
+    @property
+    def project(self) -> dict[str, Any]:
+        return self.ir["generationDecisions"]["project"]
+
+
+def _prepare_scaffold_dir(output_dir: Path, clean: bool) -> None:
+    """Create the output directory; allow regeneration only of marked dirs."""
+    output_dir = output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        if (output_dir / SCAFFOLD_MANIFEST).is_file():
+            return
+        marker = output_dir / OUTPUT_MARKER
+        if not clean:
+            raise FileExistsError(
+                f"output directory is not empty: {output_dir}; use --clean only for a generated directory"
+            )
+        if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != __version__:
+            raise ValueError(f"refusing to clean an unmarked directory: {output_dir}")
+        for child in output_dir.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write_text(output_dir / OUTPUT_MARKER, __version__)
+
+
+def _scaffold_files(output_dir: Path) -> set[str]:
+    path = output_dir / SCAFFOLD_MANIFEST
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {str(item).replace("\\", "/") for item in data.get("files", [])}
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    for directory in sorted(
+        (path for path in root.rglob("*") if path.is_dir()),
+        key=lambda item: len(item.parts),
+        reverse=True,
+    ):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _assert_scaffolded(output_dir: Path) -> None:
+    if not (
+        (output_dir / OUTPUT_MARKER).is_file()
+        or (output_dir / SCAFFOLD_MANIFEST).is_file()
+    ):
+        raise FileExistsError(
+            f"project is not scaffolded: {output_dir}; run scaffold first"
+        )
+
+
+def _previous_generation_manifest(output_dir: Path) -> dict[str, Any]:
+    manifest_path = output_dir / MANIFEST_NAME
+    if not manifest_path.is_file():
+        return {}
+    try:
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def _remove_orphan_files(
+    output_dir: Path,
+    previous_emitted: set[str],
+    current_emitted: set[str],
+    rules: IgnoreRules,
+) -> None:
+    """Delete previously emitted files the new emit no longer owns."""
+    for relative in sorted(previous_emitted):
+        if relative in current_emitted or rules.matches(relative):
+            continue
+        target = output_dir / relative
+        if target.is_file():
+            target.unlink()
+    _prune_empty_dirs(output_dir)
+
+
+def _validate_generation_contract(ir: dict[str, Any]) -> None:
+    """Reject name collisions before creating any output files."""
+    failures: list[str] = []
+    decisions = ir["generationDecisions"]
+    artifact_groups = {
+        "classBaseName": [],
+        "requestClassName": [],
+        "responseClassName": [],
+        "interactClassName": [],
+        "managerClassName": [],
+        "contextClassName": [],
+    }
+    for artifact in decisions["artifactNames"]:
+        for key, names in artifact_groups.items():
+            names.append(artifact[key])
+    for key, names in artifact_groups.items():
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            failures.append(f"artifactNames.{key} 生成路径冲突: {', '.join(duplicates)}")
+
+    transaction_constants = [
+        java_constant(item["transactionCode"]) for item in ir["transactions"]
+    ]
+    duplicate_constants = sorted(
+        {name for name in transaction_constants if transaction_constants.count(name) > 1}
+    )
+    if duplicate_constants:
+        failures.append("交易码生成常量名冲突: " + ", ".join(duplicate_constants))
+
+    code_classes = [
+        java_class_from_id(item["codeSetId"], "Code")
+        for item in referenced_code_tables(ir)
+    ]
+    duplicate_code_classes = sorted(
+        {name for name in code_classes if code_classes.count(name) > 1}
+    )
+    if duplicate_code_classes:
+        failures.append("码表生成类名冲突: " + ", ".join(duplicate_code_classes))
+
+    transaction_by_code = {
+        item["transactionCode"]: item for item in ir["transactions"]
+    }
+    entry_paths = [
+        (
+            "controller" if transaction_by_code[item["transactionCode"]]["entryType"] == "HTTP" else "socket",
+            item["classBaseName"]
+            + (
+                "Controller"
+                if transaction_by_code[item["transactionCode"]]["entryType"] == "HTTP"
+                else "SocketHandler"
+            ),
+        )
+        for item in decisions["artifactNames"]
+    ]
+    duplicate_entry_paths = sorted(
+        {name for name in entry_paths if entry_paths.count(name) > 1}
+    )
+    if duplicate_entry_paths:
+        failures.append(
+            "入口生成路径冲突: "
+            + ", ".join(f"{package}/{name}" for package, name in duplicate_entry_paths)
+        )
+
+    for table in ir["fieldTables"]:
+        for direction in ("requestFields", "responseFields"):
+            accessors = [upper_first(field["name"]) for field in table[direction]]
+            duplicates = sorted(
+                {name for name in accessors if accessors.count(name) > 1}
+            )
+            if duplicates:
+                failures.append(
+                    f"{table['transactionCode']}.{direction} getter/setter 名冲突: "
+                    + ", ".join(duplicates)
+                )
+    if failures:
+        raise IRValidationError(failures)
+
+
+def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
+    target_type = field["type"]["targetType"]
+    if target_type != "ARRAY":
+        java_type, imported = TARGET_TYPES[target_type]
+        return java_type, {imported} if imported else set()
+    item_type = field["type"].get("itemType", "OBJECT")
+    imports = {"java.util.List"}
+    if item_type == "DECIMAL":
+        imports.add("java.math.BigDecimal")
+    elif item_type == "OBJECT":
+        imports.add("java.util.Map")
+    return f"List<{ARRAY_ITEM_TYPES[item_type]}>", imports
+
+
+def _field_javadoc(field: dict[str, Any]) -> str:
+    type_info = field["type"]
+    details = [
+        java_comment(field["description"]),
+        f"文档类型: {java_comment(type_info['documentType'])}",
+        f"是否必填: {'是' if field['required'] else '否'}",
+    ]
+    if "length" in type_info:
+        details.append(f"长度: {type_info['length']}")
+    if "precision" in type_info:
+        details.append(f"精度: {type_info['precision']}")
+    if "scale" in type_info:
+        details.append(f"小数位: {type_info['scale']}")
+    if "formatHint" in field:
+        details.append(f"格式: {java_comment(field['formatHint'])}")
+    if "codeDimension" in field:
+        details.append(f"码值维度: {java_comment(field['codeDimension'])}")
+    if field.get("note"):
+        details.append(f"备注: {java_comment(field['note'])}")
+    lines = ["    /**"] + [f"     * {item}" for item in details] + ["     */"]
+    return "\n".join(lines)
+
+
+def _render_dto(
+    engine: TemplateEngine,
+    profile: EmitterProfile,
+    base_package: str,
+    package_suffix: str,
+    class_name: str,
+    base_class_name: str,
+    fields: list[dict[str, Any]],
+) -> str:
+    declarations: list[str] = []
+    methods: list[str] = []
+    imports: set[str] = {
+        f"{base_package}.{package_suffix}.base.{base_class_name}"
+    }
+    class_annotations, class_imports = profile.dto_class_annotations()
+    imports.update(class_imports)
+    field_rows: list[dict[str, Any]] = []
+    for field in fields:
+        java_type, type_imports = _field_java_type(field)
+        imports.update(type_imports)
+        annotations, annotation_imports = profile.dto_field_annotations(field)
+        imports.update(annotation_imports)
+        name = field["name"]
+        accessor = upper_first(name)
+        declarations.append(_field_javadoc(field))
+        declarations.extend(f"    {annotation}" for annotation in annotations)
+        declarations.extend(
+            [
+                f"    private {java_type} {name};",
+                "",
+            ]
+        )
+        methods.extend(
+            [
+                f"    public {java_type} get{accessor}() {{",
+                f"        return {name};",
+                "    }",
+                "",
+                f"    public void set{accessor}({java_type} {name}) {{",
+                f"        this.{name} = {name};",
+                "    }",
+                "",
+            ]
+        )
+        field_rows.append(
+            {
+                "name": name,
+                "accessor": accessor,
+                "type": java_type,
+                "required": bool(field.get("required")),
+                "javadoc": _field_javadoc(field),
+                "annotations": list(annotations),
+            }
+        )
+    import_block = "\n".join(f"import {item};" for item in sorted(imports))
+    return engine.render(
+        profile.template("dto"),
+        {
+            "package": f"{base_package}.{package_suffix}",
+            "imports": import_block,
+            "imports_list": sorted(imports),
+            "class_name": class_name,
+            "base_class": base_class_name,
+            "class_annotations": "\n".join(class_annotations),
+            "class_annotations_list": list(class_annotations),
+            "fields": "\n".join(declarations).rstrip(),
+            "methods": "\n".join(methods).rstrip(),
+            "field_rows": field_rows,
+        },
+    )
+
+
+def _write_api_module(ctx: GenerationContext) -> None:
+    project = ctx.project
+    module = project["modules"]["api"]
+    base_package = project["basePackage"]
+    java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
+    artifacts = ctx.ir["generationDecisions"]["artifactNames"]
+    field_by_tx = {item["transactionCode"]: item for item in ctx.ir["fieldTables"]}
+
+    for suffix, class_name in (("in", "BaseRequest"), ("out", "BaseResponse")):
+        path = java_root / suffix / "base" / f"{class_name}.java"
+        ctx.writer.write(
+            path,
+            ctx.engine.render(
+                ctx.profile.template("empty-class"),
+                {
+                    "package": f"{base_package}.{suffix}.base",
+                    "class_name": class_name,
+                    "description": "公共报文基类；字段只允许由具体交易的 IR 字段表声明。",
+                },
+            ),
+        )
+
+    contract_artifacts: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for artifact in artifacts:
+        contract_artifacts[artifact["apiContract"]].append(artifact)
+        table = field_by_tx[artifact["transactionCode"]]
+        request_path = java_root / "in" / f"{artifact['requestClassName']}.java"
+        response_path = java_root / "out" / f"{artifact['responseClassName']}.java"
+        ctx.writer.write(
+            request_path,
+            _render_dto(
+                ctx.engine,
+                ctx.profile,
+                base_package,
+                "in",
+                artifact["requestClassName"],
+                "BaseRequest",
+                table["requestFields"],
+            ),
+        )
+        ctx.writer.write(
+            response_path,
+            _render_dto(
+                ctx.engine,
+                ctx.profile,
+                base_package,
+                "out",
+                artifact["responseClassName"],
+                "BaseResponse",
+                table["responseFields"],
+            ),
+        )
+        ctx.manifest["transactions"].append(
+            {
+                **artifact,
+                "requestFields": [field["name"] for field in table["requestFields"]],
+                "responseFields": [field["name"] for field in table["responseFields"]],
+                "requestSource": str(request_path.relative_to(ctx.output_dir)),
+                "responseSource": str(response_path.relative_to(ctx.output_dir)),
+            }
+        )
+
+    for contract, class_name in CONTRACT_CLASSES.items():
+        selected = sorted(
+            contract_artifacts.get(contract, []), key=lambda item: item["transactionCode"]
+        )
+        imports: list[str] = []
+        methods: list[str] = []
+        for artifact in selected:
+            imports.extend(
+                [
+                    f"import {base_package}.in.{artifact['requestClassName']};",
+                    f"import {base_package}.out.{artifact['responseClassName']};",
+                ]
+            )
+            transaction_contract = transaction_contract_class(
+                artifact["classBaseName"]
+            )
+            methods.append(
+                f"    /** 交易 {java_comment(artifact['transactionCode'])} 的单方法契约。 */\n"
+                f"    interface {transaction_contract} extends {class_name} {{\n"
+                f"        {artifact['responseClassName']} {artifact['apiMethodName']}("
+                f"{artifact['requestClassName']} request);\n"
+                "    }"
+            )
+        ctx.writer.write(
+            java_root / "api" / f"{class_name}.java",
+            ctx.engine.render(
+                ctx.profile.template("api"),
+                {
+                    "package": f"{base_package}.api",
+                    "imports": "\n".join(sorted(imports)),
+                    "class_name": class_name,
+                    "methods": "\n\n".join(methods),
+                },
+            ),
+        )
+
+
+def _write_impl_transactions(ctx: GenerationContext) -> None:
+    decisions = ctx.ir["generationDecisions"]
+    project = ctx.project
+    module = project["modules"]["impl"]
+    base_package = project["basePackage"]
+    java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
+    transactions = {item["transactionCode"]: item for item in ctx.ir["transactions"]}
+    communications = {
+        tx: binding
+        for binding in ctx.ir["communications"]
+        for tx in binding["transactionCodes"]
+    }
+    stubs = {item["transactionCode"]: item for item in decisions["businessStubs"]}
+    manifest_transactions = {
+        item["transactionCode"]: item for item in ctx.manifest["transactions"]
+    }
+
+    for artifact in sorted(decisions["artifactNames"], key=lambda item: item["transactionCode"]):
+        tx = artifact["transactionCode"]
+        stub = stubs[tx]
+        transaction = transactions[tx]
+        communication = communications[tx]
+        contract_class = CONTRACT_CLASSES[artifact["apiContract"]]
+        transaction_contract = transaction_contract_class(artifact["classBaseName"])
+        context_path = java_root / "manager" / f"{artifact['contextClassName']}.java"
+        manager_path = java_root / "manager" / f"{artifact['managerClassName']}.java"
+        interact_path = java_root / "impl" / f"{artifact['interactClassName']}.java"
+        ctx.writer.write(
+            context_path,
+            ctx.engine.render(
+                ctx.profile.template("context"),
+                {
+                    "package": f"{base_package}.manager",
+                    "base_package": base_package,
+                    "context_class": artifact["contextClassName"],
+                    "request_class": artifact["requestClassName"],
+                    "response_class": artifact["responseClassName"],
+                },
+            ),
+        )
+        # Manager files keep user bodies inside managed anchors on re-emit.
+        ctx.writer.write(
+            manager_path,
+            ctx.engine.render(
+                ctx.profile.template("manager"),
+                {
+                    "package": f"{base_package}.manager",
+                    "base_package": base_package,
+                    "manager_class": artifact["managerClassName"],
+                    "context_class": artifact["contextClassName"],
+                    "request_class": artifact["requestClassName"],
+                    "response_class": artifact["responseClassName"],
+                    "method_name": stub["methodName"],
+                    "responsibility": java_comment(stub["responsibility"]),
+                },
+            ),
+            merge=True,
+        )
+        ctx.writer.write(
+            interact_path,
+            ctx.engine.render(
+                ctx.profile.template("interact"),
+                {
+                    "package": f"{base_package}.impl",
+                    "base_package": base_package,
+                    "interact_class": artifact["interactClassName"],
+                    "contract_class": contract_class,
+                    "transaction_contract": transaction_contract,
+                    "manager_class": artifact["managerClassName"],
+                    "request_class": artifact["requestClassName"],
+                    "response_class": artifact["responseClassName"],
+                    "api_method": artifact["apiMethodName"],
+                },
+            ),
+        )
+        hooks = ctx.profile.entry_annotations(
+            transaction["entryType"], communication, transaction
+        )
+        if transaction["entryType"] == "HTTP":
+            entry_class = artifact["classBaseName"] + "Controller"
+            entry_package = "controller"
+            entry_metadata = {
+                "transactionCode": tx,
+                "entryType": "HTTP",
+                "communicationId": communication["communicationId"],
+                **communication["http"],
+                "messageFormat": communication["messageFormat"],
+                "characterEncoding": communication["characterEncoding"],
+                "routingStrategy": communication["routingStrategy"],
+            }
+        else:
+            entry_class = artifact["classBaseName"] + "SocketHandler"
+            entry_package = "socket"
+            entry_metadata = {
+                "transactionCode": tx,
+                "entryType": "SOCKET",
+                "communicationId": communication["communicationId"],
+                **communication["socket"],
+                "messageFormat": communication["messageFormat"],
+                "characterEncoding": communication["characterEncoding"],
+                "routingStrategy": communication["routingStrategy"],
+            }
+        entry_path = java_root / Path(*entry_package.split(".")) / f"{entry_class}.java"
+        ctx.writer.write(
+            entry_path,
+            ctx.engine.render(
+                ctx.profile.template("entry"),
+                {
+                    "package": f"{base_package}.{entry_package}",
+                    "base_package": base_package,
+                    "entry_class": entry_class,
+                    "interact_class": artifact["interactClassName"],
+                    "request_class": artifact["requestClassName"],
+                    "response_class": artifact["responseClassName"],
+                    "api_method": artifact["apiMethodName"],
+                    "transaction_code": java_string(tx),
+                    "communication_json": java_string(canonical_json(entry_metadata)),
+                    "extra_imports": "\n".join(
+                        f"import {item};" for item in sorted(hooks.extra_imports)
+                    ),
+                    "class_annotations": "\n".join(hooks.class_annotations),
+                    "method_annotations": "\n".join(
+                        f"    {item}" for item in hooks.method_annotations
+                    ),
+                    "parameter_annotations": "".join(
+                        f"{item} " for item in hooks.parameter_annotations
+                    ),
+                },
+            ),
+        )
+        manifest_item = manifest_transactions[tx]
+        manifest_item.update(
+            {
+                "contextSource": str(context_path.relative_to(ctx.output_dir)),
+                "managerSource": str(manager_path.relative_to(ctx.output_dir)),
+                "interactSource": str(interact_path.relative_to(ctx.output_dir)),
+                "entrySource": str(entry_path.relative_to(ctx.output_dir)),
+                "entryClassName": entry_class,
+            }
+        )
+        ctx.manifest["businessStubs"].append(
+            {
+                **stub,
+                "source": str(manager_path.relative_to(ctx.output_dir)),
+                "contextClassName": artifact["contextClassName"],
+            }
+        )
+
+
+def _constant_lines(items: list[dict[str, Any]], id_key: str) -> str:
+    lines: list[str] = []
+    used: set[str] = set()
+    for index, item in enumerate(items, start=1):
+        base = java_constant(str(item[id_key]))
+        name = base if base not in used else f"{base}_{index:03d}"
+        used.add(name)
+        lines.append(
+            f"    public static final String {name} = {java_string(canonical_json(item))};"
+        )
+    return "\n".join(lines)
+
+
+def _write_metadata_layers(ctx: GenerationContext) -> None:
+    decisions = ctx.ir["generationDecisions"]
+    project = ctx.project
+    module = project["modules"]["impl"]
+    base_package = project["basePackage"]
+    java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
+
+    crypto_constants = (
+        "    public static final String GLOBAL_SWITCH_REFERENCE = "
+        + java_string(canonical_json(ctx.ir["cryptography"]["globalSwitchReference"]))
+        + ";"
+    )
+    policy_constants = _constant_lines(
+        ctx.ir["cryptography"]["policies"], "transactionCode"
+    )
+    if policy_constants:
+        crypto_constants = crypto_constants + "\n" + policy_constants
+
+    constant_specs = [
+        (
+            "utils",
+            "GeneratedAdaptationSeams",
+            "适配缝元数据；具体适配由人工或专门任务实现。",
+            decisions["adaptationSeams"],
+            "seamId",
+        ),
+        (
+            "config",
+            "GeneratedRegionProfileItems",
+            "地区档案项元数据；运行时值必须由引用指定的外部来源注入。",
+            decisions["regionProfileItems"],
+            "itemName",
+        ),
+    ]
+    for package_suffix, class_name, description, items, id_key in constant_specs:
+        ctx.writer.write(
+            java_root / package_suffix / f"{class_name}.java",
+            ctx.engine.render(
+                ctx.profile.template("constants"),
+                {
+                    "package": f"{base_package}.{package_suffix}",
+                    "description": description,
+                    "class_name": class_name,
+                    "constants": _constant_lines(items, id_key),
+                },
+            ),
+        )
+
+    ctx.writer.write(
+        java_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
+        ctx.engine.render(
+            ctx.profile.template("constants"),
+            {
+                "package": f"{base_package}.utils.crypto",
+                "description": "加解密方案元数据；仅包含 IR 中的配置引用，不包含配置值。",
+                "class_name": "GeneratedCryptoPolicies",
+                "constants": crypto_constants,
+            },
+        ),
+    )
+
+    tx_lines: list[str] = []
+    for tx in sorted(ctx.ir["transactions"], key=lambda item: item["transactionCode"]):
+        tx_lines.append(
+            f"    public static final String {java_constant(tx['transactionCode'])} = "
+            f"{java_string(tx['transactionCode'])};"
+        )
+    ctx.writer.write(
+        java_root / "constent" / "TransactionCodes.java",
+        ctx.engine.render(
+            ctx.profile.template("constants"),
+            {
+                "package": f"{base_package}.constent",
+                "description": "IR 交易码清单。",
+                "class_name": "TransactionCodes",
+                "constants": "\n".join(tx_lines),
+            },
+        ),
+    )
+    ctx.writer.write(
+        java_root / "constent" / "GeneratedTransactions.java",
+        ctx.engine.render(
+            ctx.profile.template("constants"),
+            {
+                "package": f"{base_package}.constent",
+                "description": "IR 交易清单元数据，包含交易码、交易名称和入口类型。",
+                "class_name": "GeneratedTransactions",
+                "constants": _constant_lines(ctx.ir["transactions"], "transactionCode"),
+            },
+        ),
+    )
+
+    ctx.writer.write(
+        java_root / "esb" / "DownstreamClient.java",
+        ctx.engine.render(
+            ctx.profile.template("downstream"),
+            {"package": f"{base_package}.esb"},
+        ),
+    )
+
+    used_code_classes: set[str] = set()
+    for table in sorted(
+        referenced_code_tables(ctx.ir), key=lambda item: item["codeSetId"]
+    ):
+        class_name = java_class_from_id(table["codeSetId"], "Code")
+        if class_name in used_code_classes:
+            raise IRValidationError(
+                [f"码集类名冲突: {table['codeSetId']} -> {class_name}"]
+            )
+        used_code_classes.add(class_name)
+        entries = []
+        for index, value in enumerate(table["values"], start=1):
+            suffix = "," if index < len(table["values"]) else ";"
+            entries.append(
+                f"    VALUE_{index:03d}({java_string(value['code'])}, "
+                f"{java_string(value['meaning'])}){suffix}"
+            )
+        path = java_root / "utils" / "codes" / f"{class_name}.java"
+        ctx.writer.write(
+            path,
+            ctx.engine.render(
+                ctx.profile.template("code-table"),
+                {
+                    "package": f"{base_package}.utils.codes",
+                    "code_set_id": java_comment(table["codeSetId"]),
+                    "description": java_comment(table["dimensionDescription"]),
+                    "code_table_json": java_string(canonical_json(table)),
+                    "class_name": class_name,
+                    "entries": "\n".join(entries),
+                },
+            ),
+        )
+        ctx.manifest["codeTables"].append(
+            {
+                "codeSetId": table["codeSetId"],
+                "className": class_name,
+                "source": str(path.relative_to(ctx.output_dir)),
+                "table": table,
+            }
+        )
+    ctx.manifest["adaptationSeams"] = decisions["adaptationSeams"]
+
+
+def _write_db_module(ctx: GenerationContext) -> None:
+    project = ctx.project
+    module = project["modules"]["db"]
+    base_package = project["basePackage"]
+    path = (
+        ctx.output_dir
+        / module
+        / "src/main/java"
+        / package_path(base_package)
+        / "db"
+        / "PersistencePlans.java"
+    )
+    plans = ctx.ir["generationDecisions"]["persistencePlans"]
+    ctx.writer.write(
+        path,
+        ctx.engine.render(
+            ctx.profile.template("constants"),
+            {
+                "package": f"{base_package}.db",
+                "description": "IR 持久化决策；不推测表、字段或 SQL。",
+                "class_name": "PersistencePlans",
+                "constants": _constant_lines(plans, "transactionCode"),
+            },
+        ),
+    )
+    ctx.manifest["persistencePlans"] = plans
+
+
+#: Service-impl resource file contents (parameterization-free, plain text).
+_APPLICATION_PROPERTIES_CONTENT = """\
+# 通用配置占位。地区差异由配置中心装载为 RegionProfile。
+adapter.profile.source=${ADAPTER_PROFILE_SOURCE:}
+adapter.crypto.global-enabled=${ADAPTER_CRYPTO_GLOBAL_ENABLED:false}
+adapter.socket.enabled=${ADAPTER_SOCKET_ENABLED:false}
+"""
+
+_LOG4J2_CONTENT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+    <!-- TODO(接入): 按行内日志规范配置 Appender、脱敏和归档策略。 -->
+    <Appenders/>
+    <Loggers/>
+</Configuration>
+"""
+
+_MYBATIS_CONFIG_CONTENT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- TODO(接入): 配置行内数据源、插件、类型处理器和 Mapper 扫描。 -->
+</configuration>
+"""
+
+_JOB_XML_CONTENT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<jobs>
+    <!-- TODO(接入): 使用批准的分布式任务框架注册任务。 -->
+</jobs>
+"""
+
+_APP_CTX_DUBBO_CONTENT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<beans xmlns="http://www.springframework.org/schema/beans"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://www.springframework.org/schema/beans https://www.springframework.org/schema/beans/spring-beans.xsd">
+    <!-- TODO(接入): 使用批准的 Dubbo 版本暴露 service-api 契约。 -->
+</beans>
+"""
+
+_DB_GENERATOR_CONFIG_CONTENT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<generatorConfiguration>
+    <!-- TODO(接入): 填写行内数据源、目标 schema、表名和生成包。 -->
+</generatorConfiguration>
+"""
+
+#: (template_name, relative_posix_path_within_java_root, package_suffix) for
+#: the impl-module skeleton Java files. ``package_suffix`` is the sub-package
+#: below ``basePackage`` (e.g. ``"utils.crypto"``).
+_SKELETON_IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
+    ("skeleton/boot_Application.java.tpl", "boot/Application.java", "boot"),
+    ("skeleton/config_ApplicationConstruct.java.tpl", "config/ApplicationConstruct.java", "config"),
+    ("skeleton/config_BusinessConstruct.java.tpl", "config/BusinessConstruct.java", "config"),
+    ("skeleton/config_DownstreamConstruct.java.tpl", "config/DownstreamConstruct.java", "config"),
+    ("skeleton/config_FilterConfig.java.tpl", "config/FilterConfig.java", "config"),
+    ("skeleton/config_InMemoryRegionProfileRegistry.java.tpl", "config/InMemoryRegionProfileRegistry.java", "config"),
+    ("skeleton/config_RegionProfile.java.tpl", "config/RegionProfile.java", "config"),
+    ("skeleton/config_RegionProfileRegistry.java.tpl", "config/RegionProfileRegistry.java", "config"),
+    ("skeleton/config_SocketConstruct.java.tpl", "config/SocketConstruct.java", "config"),
+    ("skeleton/constent_Const.java.tpl", "constent/Const.java", "constent"),
+    ("skeleton/controller_MethodLevelRouter.java.tpl", "controller/MethodLevelRouter.java", "controller"),
+    ("skeleton/controller_TransportRequest.java.tpl", "controller/TransportRequest.java", "controller"),
+    ("skeleton/controller_TransportResponse.java.tpl", "controller/TransportResponse.java", "controller"),
+    ("skeleton/esb_EsbClient.java.tpl", "esb/EsbClient.java", "esb"),
+    ("skeleton/esb_MockBackend.java.tpl", "esb/MockBackend.java", "esb"),
+    ("skeleton/excep_BusinessException.java.tpl", "excep/BusinessException.java", "excep"),
+    ("skeleton/excep_ErrorCode.java.tpl", "excep/ErrorCode.java", "excep"),
+    ("skeleton/filter_RequestFilter.java.tpl", "filter/RequestFilter.java", "filter"),
+    ("skeleton/filter_TraceRequestFilter.java.tpl", "filter/TraceRequestFilter.java", "filter"),
+    ("skeleton/impl_AbstractInteractTemplate.java.tpl", "impl/AbstractInteractTemplate.java", "impl"),
+    ("skeleton/job_ExampleJob.java.tpl", "job/ExampleJob.java", "job"),
+    ("skeleton/manager_AbstractBizManager.java.tpl", "manager/AbstractBizManager.java", "manager"),
+    ("skeleton/manager_BizProcessor.java.tpl", "manager/BizProcessor.java", "manager"),
+    ("skeleton/manager_DownstreamClient.java.tpl", "manager/DownstreamClient.java", "manager"),
+    ("skeleton/manager_LocalSerialNoGenerator.java.tpl", "manager/LocalSerialNoGenerator.java", "manager"),
+    ("skeleton/manager_RedisSerialNoGenerator.java.tpl", "manager/RedisSerialNoGenerator.java", "manager"),
+    ("skeleton/manager_SerialNoGenerator.java.tpl", "manager/SerialNoGenerator.java", "manager"),
+    ("skeleton/socket_SocketClient.java.tpl", "socket/SocketClient.java", "socket"),
+    ("skeleton/socket_SocketFrameCodec.java.tpl", "socket/SocketFrameCodec.java", "socket"),
+    ("skeleton/socket_SocketGatewayServer.java.tpl", "socket/SocketGatewayServer.java", "socket"),
+    ("skeleton/socket_TransactionCodeRouter.java.tpl", "socket/TransactionCodeRouter.java", "socket"),
+    ("skeleton/socket_TransactionHandler.java.tpl", "socket/TransactionHandler.java", "socket"),
+    ("skeleton/utils_CodeMappingAdapter.java.tpl", "utils/CodeMappingAdapter.java", "utils"),
+    ("skeleton/utils_CommonUtil.java.tpl", "utils/CommonUtil.java", "utils"),
+    ("skeleton/utils_ConfiguredCodeMappingAdapter.java.tpl", "utils/ConfiguredCodeMappingAdapter.java", "utils"),
+    ("skeleton/utils_ConfiguredFieldMappingAdapter.java.tpl", "utils/ConfiguredFieldMappingAdapter.java", "utils"),
+    ("skeleton/utils_DefaultFormatAdapter.java.tpl", "utils/DefaultFormatAdapter.java", "utils"),
+    ("skeleton/utils_FieldMappingAdapter.java.tpl", "utils/FieldMappingAdapter.java", "utils"),
+    ("skeleton/utils_FormatAdapter.java.tpl", "utils/FormatAdapter.java", "utils"),
+    ("skeleton/utils_JsonMessageCodec.java.tpl", "utils/JsonMessageCodec.java", "utils"),
+    ("skeleton/utils_MessageCodec.java.tpl", "utils/MessageCodec.java", "utils"),
+    ("skeleton/utils_MessageCodecRegistry.java.tpl", "utils/MessageCodecRegistry.java", "utils"),
+    ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
+    ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
+    ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CryptoConfig.java.tpl", "utils/crypto/CryptoConfig.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CryptoPrimitives.java.tpl", "utils/crypto/CryptoPrimitives.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
+    ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
+    ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
+)
+
+#: (template_name, relative_posix_path_within_db_java_root, package_suffix) for
+#: the db-module skeleton Java files.
+_SKELETON_DB_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
+    ("skeleton/db_AdapterRecordMapper.java.tpl", "db2/mapper/AdapterRecordMapper.java", "db2.mapper"),
+    ("skeleton/db_AdapterRecord.java.tpl", "db2/model/AdapterRecord.java", "db2.model"),
+)
+
+
+def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
+    """Emit the three-module skeleton infrastructure (boot, config, esb, excep,
+    filter, impl, job, manager, socket, utils, ws/cxf, plus db and resources).
+
+    All files are fully managed (``merge=False``); only ``base_package`` is
+    parameterized so regeneration is byte-stable. Files are written during
+    the EMIT phase so they refresh on re-generation.
+    """
+    project = ctx.project
+    base_package = project["basePackage"]
+    modules = project["modules"]
+    impl_module = modules["impl"]
+    db_module = modules["db"]
+    impl_java_root = (
+        ctx.output_dir / impl_module / "src/main/java" / package_path(base_package)
+    )
+    impl_resources = ctx.output_dir / impl_module / "src/main/resources"
+    db_java_root = (
+        ctx.output_dir / db_module / "src/main/java" / package_path(base_package)
+    )
+    db_resources_dir = ctx.output_dir / db_module / "src/main/resources"
+
+    written: list[str] = []
+
+    for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
+        target = impl_java_root / Path(*relative_posix.split("/"))
+        ctx.writer.write(
+            target,
+            ctx.engine.render(
+                template_name,
+                {
+                    "base_package": base_package,
+                    "package": f"{base_package}.{package_suffix}",
+                },
+            ),
+        )
+        written.append(target.relative_to(ctx.output_dir).as_posix())
+
+    impl_resource_contents = {
+        "application.properties": _APPLICATION_PROPERTIES_CONTENT,
+        "log4j2.xml": _LOG4J2_CONTENT,
+        "mybatis-config.xml": _MYBATIS_CONFIG_CONTENT,
+        "job.xml": _JOB_XML_CONTENT,
+        "appCtxProvider-dubbo.xml": _APP_CTX_DUBBO_CONTENT,
+    }
+    for name, content in impl_resource_contents.items():
+        target = impl_resources / name
+        ctx.writer.write(target, content)
+        written.append(target.relative_to(ctx.output_dir).as_posix())
+
+    for template_name, relative_posix, package_suffix in _SKELETON_DB_JAVA_FILES:
+        target = db_java_root / Path(*relative_posix.split("/"))
+        ctx.writer.write(
+            target,
+            ctx.engine.render(
+                template_name,
+                {
+                    "base_package": base_package,
+                    "package": f"{base_package}.{package_suffix}",
+                },
+            ),
+        )
+        written.append(target.relative_to(ctx.output_dir).as_posix())
+
+    generator_config_target = db_resources_dir / "generatorConfig.xml"
+    ctx.writer.write(generator_config_target, _DB_GENERATOR_CONFIG_CONTENT)
+    written.append(generator_config_target.relative_to(ctx.output_dir).as_posix())
+
+    mapper_xml_target = (
+        db_resources_dir
+        / package_path(base_package)
+        / "db2"
+        / "mapper"
+        / "AdapterRecordMapper.xml"
+    )
+    ctx.writer.write(
+        mapper_xml_target,
+        ctx.engine.render(
+            "skeleton/db_AdapterRecordMapper.xml.tpl",
+            {"base_package": base_package},
+        ),
+    )
+    written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
+
+    return written
+
+
+def _write_poms(ctx: GenerationContext) -> list[str]:
+    """Write parent + module poms; return scaffold-owned relative paths."""
+    project = ctx.project
+    modules = project["modules"]
+    owned: list[str] = []
+    root_pom = ctx.output_dir / "pom.xml"
+    ctx.writer.write(
+        root_pom,
+        ctx.engine.render(
+            ctx.profile.template("root-pom"),
+            {
+                "group_id": project["basePackage"],
+                "artifact_id": project["modulePrefix"],
+                "api_module": modules["api"],
+                "db_module": modules["db"],
+                "impl_module": modules["impl"],
+                "java_version": project["javaVersion"],
+                "dependency_management": ctx.profile.dependency_management_xml(project),
+            },
+        ),
+    )
+    owned.append("pom.xml")
+    for key in ("api", "db", "impl"):
+        dependency_parts: list[str] = []
+        if key == "impl":
+            dependency_parts.extend(
+                [
+                    f"        <dependency><groupId>{project['basePackage']}</groupId>"
+                    f"<artifactId>{modules['api']}</artifactId><version>${{project.version}}</version></dependency>",
+                    f"        <dependency><groupId>{project['basePackage']}</groupId>"
+                    f"<artifactId>{modules['db']}</artifactId><version>${{project.version}}</version></dependency>",
+                ]
+            )
+        profile_dependencies = ctx.profile.module_dependency_xml(key, project)
+        if profile_dependencies:
+            dependency_parts.append(profile_dependencies)
+        dependencies = (
+            "    <dependencies>\n" + "\n".join(dependency_parts) + "\n    </dependencies>"
+            if dependency_parts
+            else ""
+        )
+        module_pom = ctx.output_dir / modules[key] / "pom.xml"
+        ctx.writer.write(
+            module_pom,
+            ctx.engine.render(
+                ctx.profile.template("module-pom"),
+                {
+                    "group_id": project["basePackage"],
+                    "parent_artifact": project["modulePrefix"],
+                    "artifact_id": modules[key],
+                    "dependencies": dependencies,
+                },
+            ),
+        )
+        owned.append(f"{modules[key]}/pom.xml")
+    return owned
+
+
+def _write_readme(ctx: GenerationContext) -> None:
+    project = ctx.project
+    modules = project["modules"]
+    content = f"""# Generated Interface Adapter Skeleton
+
+This project was generated deterministically from a validated IR. No LLM or
+network API participates in generation.
+
+Emitter profile: `{ctx.profile.name}` (template pack `{TEMPLATE_PACK_VERSION}`).
+
+## Modules
+
+- `{modules['api']}`: API contracts and transaction DTOs.
+- `{modules['db']}`: persistence decisions only; no inferred tables or SQL.
+- `{modules['impl']}`: controller, socket, impl, manager, utils, esb, and
+  configuration layers.
+
+Business methods declared by `businessStubs` contain only `TODO(人工业务)`
+inside a managed anchor region (`ir-engine:managed:start/end`); code outside
+managed regions and files matched by `{IGNORE_FILE}` survive regeneration.
+
+Crypto and regional configuration sources contain reference names only.
+"""
+    ctx.writer.write(ctx.output_dir / "README.md", content)
+
+
+def _new_manifest(ir: dict[str, Any], profile: EmitterProfile, override_dirs: Sequence[Path]) -> dict[str, Any]:
+    project = ir["generationDecisions"]["project"]
+    return {
+        "generatorVersion": __version__,
+        "templatePackVersion": TEMPLATE_PACK_VERSION,
+        "emitterProfile": profile.name,
+        "templateOverrides": [str(item) for item in override_dirs],
+        "irVersion": ir["irVersion"],
+        "irSha256": canonical_ir_hash(ir),
+        "basePackage": project["basePackage"],
+        "modules": project["modules"],
+        "transactions": [],
+        "businessStubs": [],
+        "codeTables": [],
+        "adaptationSeams": [],
+        "persistencePlans": [],
+        "skippedFiles": [],
+        "postProcess": {"formatter": None, "applied": False, "reason": "not configured"},
+        "templatePackMigration": None,
+    }
+
+
+def _finalize_manifest(ctx: GenerationContext) -> dict[str, Any]:
+    manifest = ctx.manifest
+    manifest["transactions"].sort(key=lambda item: item["transactionCode"])
+    manifest["businessStubs"].sort(key=lambda item: item["stubId"])
+    manifest["codeTables"].sort(key=lambda item: item["codeSetId"])
+    manifest["skippedFiles"] = sorted(ctx.writer.skipped_paths)
+    manifest["files"] = {
+        path.relative_to(ctx.output_dir).as_posix(): sha256_file(path)
+        for path in sorted(ctx.output_dir.rglob("*"))
+        if path.is_file()
+        and path.name not in {MANIFEST_NAME, OUTPUT_MARKER}
+        and not ctx.writer.is_ignored(path)
+    }
+    write_text(
+        ctx.output_dir / MANIFEST_NAME,
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    return manifest
+
+
+def _load_validated_ir(
+    ir_path: Path, schema_path: Path
+) -> dict[str, Any]:
+    ir = validate_and_load_ir(ir_path, schema_path.resolve())
+    require_java_field_names(ir)
+    _validate_generation_contract(ir)
+    return ir
+
+
+def _resolve_profile(
+    ir: dict[str, Any], profile: str | EmitterProfile | None
+) -> EmitterProfile:
+    if profile is None:
+        profile = ir["generationDecisions"].get(
+            "emitterProfile", DEFAULT_PROFILE_NAME
+        )
+    return get_profile(profile)
+
+
+def _run_post_process(
+    ctx: GenerationContext,
+    emitted_java: list[Path],
+    post_processor: Callable[[Path, list[Path]], None] | None,
+    formatter_argv: Sequence[str] | None,
+) -> None:
+    report: dict[str, Any] = {
+        "formatter": None,
+        "applied": False,
+        "reason": "not configured",
+        "fileCount": 0,
+    }
+    if post_processor is not None:
+        post_processor(ctx.output_dir, emitted_java)
+        report.update(
+            formatter="callable",
+            applied=True,
+            reason=None,
+            fileCount=len(emitted_java),
+        )
+    else:
+        argv = list(formatter_argv) if formatter_argv else (
+            ctx.profile.formatter_command() or []
+        )
+        if argv:
+            report["formatter"] = argv[0]
+            executable = shutil.which(argv[0])
+            if executable is None:
+                report["reason"] = "executable not found on PATH"
+            elif not emitted_java:
+                report["reason"] = "no emitted java files"
+            else:
+                completed = subprocess.run(
+                    [executable, *argv[1:], *[str(p) for p in emitted_java]],
+                    cwd=ctx.output_dir,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    check=False,
+                )
+                if completed.returncode == 0:
+                    report.update(applied=True, reason=None, fileCount=len(emitted_java))
+                else:
+                    report["reason"] = (
+                        completed.stderr.strip() or completed.stdout.strip() or "formatter failed"
+                    )
+    ctx.manifest["postProcess"] = report
+
+
+# ---------------------------------------------------------------------------
+# Public phase API
+# ---------------------------------------------------------------------------
+
+
+def scaffold_project(
+    ir_path: Path,
+    output_dir: Path,
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    clean: bool = False,
+    profile: str | EmitterProfile | None = None,
+    template_dirs: Iterable[Path] = (),
+) -> dict[str, Any]:
+    """Create the one-time project shell. Idempotent on existing scaffolds."""
+    ir_path = ir_path.resolve()
+    output_dir = output_dir.resolve()
+    ir = _load_validated_ir(ir_path, schema_path)
+    emitter = _resolve_profile(ir, profile)
+    override_dirs = tuple(Path(item) for item in template_dirs)
+    engine = TemplateEngine(
+        override_dirs=override_dirs, profile_subdir=emitter.template_subdir
+    )
+
+    existing = (output_dir / SCAFFOLD_MANIFEST).is_file()
+    if existing:
+        scaffold = json.loads(
+            (output_dir / SCAFFOLD_MANIFEST).read_text(encoding="utf-8")
+        )
+        if scaffold.get("emitterProfile") != emitter.name:
+            raise ValueError(
+                f"existing scaffold uses profile {scaffold.get('emitterProfile')!r}, "
+                f"refusing to scaffold with {emitter.name!r}"
+            )
+        # P3: 模板包/生成器版本升级时刷新脚手架元数据（文件内容由随后 emit 重放）。
+        if (
+            scaffold.get("templatePackVersion") != TEMPLATE_PACK_VERSION
+            or scaffold.get("generatorVersion") != __version__
+        ):
+            scaffold["templatePackVersion"] = TEMPLATE_PACK_VERSION
+            scaffold["generatorVersion"] = __version__
+            write_text(
+                output_dir / SCAFFOLD_MANIFEST,
+                json.dumps(scaffold, ensure_ascii=False, indent=2, sort_keys=True),
+            )
+        return scaffold
+
+    _prepare_scaffold_dir(output_dir, clean)
+    rules = IgnoreRules.load(output_dir)
+    writer = ProjectWriter(output_dir, rules)
+    ctx = GenerationContext(
+        output_dir=output_dir,
+        ir=ir,
+        manifest={},
+        profile=emitter,
+        engine=engine,
+        writer=writer,
+    )
+    ensure_ignore_file(output_dir)
+    pom_files = _write_poms(ctx)
+    _write_readme(ctx)
+
+    project = ir["generationDecisions"]["project"]
+    scaffold_manifest = {
+        "scaffoldVersion": 1,
+        "generatorVersion": __version__,
+        "templatePackVersion": TEMPLATE_PACK_VERSION,
+        "emitterProfile": emitter.name,
+        "templateOverrides": [str(item) for item in override_dirs],
+        "basePackage": project["basePackage"],
+        "modulePrefix": project["modulePrefix"],
+        "modules": project["modules"],
+        "files": sorted(
+            set(
+                pom_files
+                + ["README.md", IGNORE_FILE, OUTPUT_MARKER, SCAFFOLD_MANIFEST]
+            )
+        ),
+    }
+    write_text(
+        output_dir / SCAFFOLD_MANIFEST,
+        json.dumps(scaffold_manifest, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    return scaffold_manifest
+
+
+def emit_project(
+    ir_path: Path,
+    output_dir: Path,
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    profile: str | EmitterProfile | None = None,
+    template_dirs: Iterable[Path] = (),
+    post_processor: Callable[[Path, list[Path]], None] | None = None,
+    formatter_argv: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """(Re)write all IR-driven artifacts into a scaffolded project."""
+    ir_path = ir_path.resolve()
+    output_dir = output_dir.resolve()
+    ir = _load_validated_ir(ir_path, schema_path)
+    override_dirs = tuple(Path(item) for item in template_dirs)
+
+    scaffold_path = output_dir / SCAFFOLD_MANIFEST
+    if not scaffold_path.is_file():
+        raise FileNotFoundError(
+            f"scaffold manifest missing in {output_dir}; run scaffold first"
+        )
+    scaffold = json.loads(scaffold_path.read_text(encoding="utf-8"))
+    # 未显式指定 profile 时，沿用既有脚手架记录的 profile（升级/重放场景）。
+    effective_profile = profile or scaffold.get("emitterProfile")
+    emitter = _resolve_profile(ir, effective_profile)
+    project = ir["generationDecisions"]["project"]
+    if scaffold.get("emitterProfile") != emitter.name:
+        raise ValueError(
+            f"scaffold profile {scaffold.get('emitterProfile')!r} does not match "
+            f"requested profile {emitter.name!r}"
+        )
+    if scaffold.get("basePackage") != project["basePackage"]:
+        raise ValueError("scaffold basePackage does not match IR")
+    if scaffold.get("modules") != project["modules"]:
+        raise ValueError("scaffold modules do not match IR")
+
+    rules = IgnoreRules.load(output_dir)
+    _assert_scaffolded(output_dir)
+    # 记录上一次 emit 拥有的文件；本次发射完成后再清理孤儿，
+    # 这样 manager 等带托管锚点的文件才能在写入时读到旧内容做合并。
+    previous_manifest = _previous_generation_manifest(output_dir)
+    protected = _scaffold_files(output_dir)
+    previous_emitted = {
+        str(relative).replace("\\", "/")
+        for relative in previous_manifest.get("files", {})
+        if str(relative).replace("\\", "/") not in protected
+    }
+    engine = TemplateEngine(
+        override_dirs=override_dirs, profile_subdir=emitter.template_subdir
+    )
+    manifest = _new_manifest(ir, emitter, override_dirs)
+    previous_pack = previous_manifest.get("templatePackVersion")
+    if previous_pack is not None and previous_pack != TEMPLATE_PACK_VERSION:
+        manifest["templatePackMigration"] = {
+            "from": previous_pack,
+            "to": TEMPLATE_PACK_VERSION,
+        }
+    writer = ProjectWriter(output_dir, rules)
+    ctx = GenerationContext(
+        output_dir=output_dir,
+        ir=ir,
+        manifest=manifest,
+        profile=emitter,
+        engine=engine,
+        writer=writer,
+    )
+    _write_api_module(ctx)
+    _write_impl_transactions(ctx)
+    _write_metadata_layers(ctx)
+    _write_skeleton_infrastructure(ctx)
+    _write_db_module(ctx)
+
+    _remove_orphan_files(
+        output_dir, previous_emitted, set(writer.emitted_paths), rules
+    )
+
+    emitted_java = [
+        output_dir / outcome.path
+        for outcome in writer.outcomes
+        if outcome.status != "ignored" and outcome.path.endswith(".java")
+    ]
+    _run_post_process(ctx, emitted_java, post_processor, formatter_argv)
+    return _finalize_manifest(ctx)
+
+
+def generate_project(
+    ir_path: Path,
+    output_dir: Path,
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    clean: bool = False,
+    profile: str | EmitterProfile | None = None,
+    template_dirs: Iterable[Path] = (),
+    post_processor: Callable[[Path, list[Path]], None] | None = None,
+    formatter_argv: Sequence[str] | None = None,
+    phase: str = "all",
+) -> dict[str, Any]:
+    """Generate (or regenerate) a project.
+
+    phase:
+      - ``scaffold``: project shell only (idempotent);
+      - ``emit``: IR artifacts into an existing scaffold (repeatable);
+      - ``upgrade``: alias of emit emphasising template-pack upgrade;
+      - ``all`` (default): scaffold if needed then emit.
+    """
+    if phase not in {"all", "scaffold", "emit", "upgrade"}:
+        raise ValueError(f"unknown phase: {phase}")
+    ir_path = ir_path.resolve()
+    output_dir = output_dir.resolve()
+
+    if phase == "scaffold":
+        return scaffold_project(
+            ir_path,
+            output_dir,
+            schema_path,
+            clean=clean,
+            profile=profile,
+            template_dirs=template_dirs,
+        )
+
+    if phase in {"emit", "upgrade"}:
+        return emit_project(
+            ir_path,
+            output_dir,
+            schema_path,
+            profile=profile,
+            template_dirs=template_dirs,
+            post_processor=post_processor,
+            formatter_argv=formatter_argv,
+        )
+
+    # phase == "all"
+    scaffold_project(
+        ir_path,
+        output_dir,
+        schema_path,
+        clean=clean,
+        profile=profile,
+        template_dirs=template_dirs,
+    )
+    return emit_project(
+        ir_path,
+        output_dir,
+        schema_path,
+        profile=profile,
+        template_dirs=template_dirs,
+        post_processor=post_processor,
+        formatter_argv=formatter_argv,
+    )
+
+
+def upgrade_project(
+    ir_path: Path,
+    output_dir: Path,
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    profile: str | EmitterProfile | None = None,
+    template_dirs: Iterable[Path] = (),
+) -> dict[str, Any]:
+    """Re-emit into an existing project and report per-file change status."""
+    output_dir = output_dir.resolve()
+    previous_files: dict[str, str] = {}
+    manifest_path = output_dir / MANIFEST_NAME
+    if manifest_path.is_file():
+        previous_files = json.loads(manifest_path.read_text(encoding="utf-8")).get(
+            "files", {}
+        )
+    manifest = generate_project(
+        ir_path,
+        output_dir,
+        schema_path,
+        phase="upgrade",
+        profile=profile,
+        template_dirs=template_dirs,
+    )
+    changes = {"added": [], "modified": [], "unchanged": [], "removed": []}
+    current_files = manifest["files"]
+    for relative, digest in current_files.items():
+        if relative not in previous_files:
+            changes["added"].append(relative)
+        elif previous_files[relative] != digest:
+            changes["modified"].append(relative)
+        else:
+            changes["unchanged"].append(relative)
+    for relative in previous_files:
+        if relative not in current_files and relative != MANIFEST_NAME:
+            changes["removed"].append(relative)
+    for key in changes:
+        changes[key].sort()
+    manifest["upgrade"] = changes
+    write_text(
+        manifest_path,
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    return manifest
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="从已验证 IR 确定性生成 api/db/impl Java 骨架（不调用任何 AI）"
+    )
+    parser.add_argument("--ir", type=Path, required=True, help="输入 IR JSON")
+    parser.add_argument("--output", type=Path, required=True, help="生成工程目录")
+    parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="仅清理带有本生成器标记的已有输出目录",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=("all", "scaffold", "emit", "upgrade"),
+        default="all",
+        help="生成阶段：all=脚手架+产物（默认），scaffold=仅基线，emit=仅产物，upgrade=升级重放",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="发射 profile（默认读取 IR generationDecisions.emitterProfile）",
+    )
+    parser.add_argument(
+        "--template-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="用户模板覆写目录，可重复传入（优先级高于内置模板）",
+    )
+    parser.add_argument(
+        "--formatter-cmd",
+        default=None,
+        help="生成后格式化命令（如 'google-java-format --replace'），可执行文件不存在时跳过",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    formatter_argv = args.formatter_cmd.split() if args.formatter_cmd else None
+    try:
+        if args.phase == "upgrade":
+            manifest = upgrade_project(
+                args.ir,
+                args.output,
+                args.schema,
+                profile=args.profile,
+                template_dirs=args.template_dir,
+            )
+        else:
+            manifest = generate_project(
+                args.ir,
+                args.output,
+                args.schema,
+                clean=args.clean,
+                profile=args.profile,
+                template_dirs=args.template_dir,
+                formatter_argv=formatter_argv,
+                phase=args.phase,
+            )
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"生成失败: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"生成完成: {args.output.resolve()} | "
+        f"profile={manifest.get('emitterProfile', 'plain-java')} | "
+        f"交易 {len(manifest.get('transactions', []))} | "
+        f"码表 {len(manifest.get('codeTables', []))} | "
+        f"seam {len(manifest.get('adaptationSeams', []))}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
