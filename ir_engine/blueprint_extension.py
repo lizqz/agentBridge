@@ -118,9 +118,14 @@ def extend_project_copy(
 
     baseline = _inventory(plan.project_dir)
     additions: dict[Path, tuple[str, list[str]]] = {}
+    unified = plan.blueprint.get("entryMode") == "UNIFIED_GATEWAY"
     for transaction in plan.ir["transactions"]:
         tx = transaction["transactionCode"]
-        artifacts = {role: plan.artifacts[(tx, role)] for role in REQUIRED_ROLES}
+        artifacts = {
+            role: plan.artifacts[(tx, role)]
+            for role in REQUIRED_ROLES
+            if (tx, role) in plan.artifacts
+        }
         field_table = _field_table(plan.ir, tx)
         rendered = _render_transaction(plan, tx, artifacts, field_table)
         for role, content in rendered.items():
@@ -388,7 +393,16 @@ def _load_plan(
         expected_names = dict(names_by_tx[tx])
         expected_names["apiClassName"] = expected_names["classBaseName"] + "Api"
         expected_names["controllerClassName"] = expected_names["classBaseName"] + "Controller"
-        if item["class"] != expected_names[ROLE_NAME_FIELDS[role]]:
+        expected_names["sharedApiClassName"] = "GatewayApi"
+        expected_names["sharedControllerClassName"] = "GatewayController"
+        expected_names["_unified_gateway"] = blueprint.get("entryMode") == "UNIFIED_GATEWAY"
+        if expected_names["_unified_gateway"] and role in {"API_CONTRACT", "ENTRY_CONTROLLER"}:
+            expected_class = (
+                "GatewayApi" if role == "API_CONTRACT" else "GatewayController"
+            )
+        else:
+            expected_class = expected_names[ROLE_NAME_FIELDS[role]]
+        if item["class"] != expected_class:
             issues.append(f"产物 {item['artifactId']} 类名与 IR 决策不一致。")
         if item["suffix"] and not item["class"].endswith(item["suffix"]):
             issues.append(f"产物 {item['artifactId']} 类名未使用声明后缀。")
@@ -419,15 +433,27 @@ def _load_plan(
     expected_keys = {
         (tx, role) for tx in transactions for role in REQUIRED_ROLES
     }
+    unified_gateway = blueprint.get("entryMode") == "UNIFIED_GATEWAY"
+    if unified_gateway and transactions:
+        shared_roles = {"API_CONTRACT", "ENTRY_CONTROLLER"}
+        expected_keys = {
+            (tx, role)
+            for tx in transactions
+            for role in REQUIRED_ROLES
+            if role not in shared_roles
+        }
+        first_tx = next(iter(transactions))
+        expected_keys |= {(first_tx, role) for role in shared_roles}
     if set(artifacts) != expected_keys:
         missing = sorted(expected_keys - set(artifacts))
         extra = sorted(set(artifacts) - expected_keys)
         issues.append(f"七类产物覆盖不完整: missing={missing}, extra={extra}")
-    for tx in transactions:
-        api = artifacts.get((tx, "API_CONTRACT"))
-        interact = artifacts.get((tx, "ORCHESTRATION"))
-        if api and interact and interact["implements"] != [_qualified(api)]:
-            issues.append(f"交易 {tx} 的编排类必须只实现本交易独立 API 契约。")
+    if not unified_gateway:
+        for tx in transactions:
+            api = artifacts.get((tx, "API_CONTRACT"))
+            interact = artifacts.get((tx, "ORCHESTRATION"))
+            if api and interact and interact["implements"] != [_qualified(api)]:
+                issues.append(f"交易 {tx} 的编排类必须只实现本交易独立 API 契约。")
     output_paths = [item["outputPath"] for item in blueprint["artifacts"]]
     if len(output_paths) != len(set(output_paths)):
         issues.append("蓝图包含重复输出路径。")
@@ -463,13 +489,8 @@ def _render_transaction(
         for item in plan.ir["generationDecisions"]["artifactNames"]
         if item["transactionCode"] == tx
     )
-    return {
-        "API_CONTRACT": _render_api_contract(
-            artifacts["API_CONTRACT"],
-            artifacts["REQUEST_DTO"],
-            artifacts["RESPONSE_DTO"],
-            names["apiMethodName"],
-        ),
+    unified = plan.blueprint.get("entryMode") == "UNIFIED_GATEWAY"
+    rendered: dict[str, str] = {
         "REQUEST_DTO": _render_dto(
             plan,
             artifacts["REQUEST_DTO"],
@@ -484,9 +505,153 @@ def _render_transaction(
             artifacts["BUSINESS_CONTEXT"], artifacts["REQUEST_DTO"]
         ),
         "BUSINESS_MANAGER": _render_manager(artifacts, names),
-        "ORCHESTRATION": _render_interact(artifacts, names),
-        "ENTRY_CONTROLLER": _render_controller(artifacts, names),
+        "ORCHESTRATION": _render_interact(artifacts, names, unified=unified),
     }
+    if unified:
+        # 统一网关：共享契约/入口聚合所有交易，仅首个交易渲染一次
+        if "API_CONTRACT" in artifacts:
+            rendered["API_CONTRACT"] = _render_unified_api(plan, artifacts["API_CONTRACT"])
+        if "ENTRY_CONTROLLER" in artifacts:
+            rendered["ENTRY_CONTROLLER"] = _render_unified_controller(
+                plan, artifacts["ENTRY_CONTROLLER"]
+            )
+    else:
+        rendered["API_CONTRACT"] = _render_api_contract(
+            artifacts["API_CONTRACT"],
+            artifacts["REQUEST_DTO"],
+            artifacts["RESPONSE_DTO"],
+            names["apiMethodName"],
+        )
+        rendered["ENTRY_CONTROLLER"] = _render_controller(artifacts, names)
+    return rendered
+
+
+def _gateway_tx_members(plan: ExtensionPlan) -> list[dict[str, Any]]:
+    """聚合所有交易的请求/响应/编排类与方法名，供统一网关渲染。"""
+    names_by_tx = {
+        item["transactionCode"]: item
+        for item in plan.ir["generationDecisions"]["artifactNames"]
+    }
+    members: list[dict[str, Any]] = []
+    for transaction in plan.ir["transactions"]:
+        tx = transaction["transactionCode"]
+        names = names_by_tx[tx]
+        members.append(
+            {
+                "tx": tx,
+                "method": names["apiMethodName"],
+                "request": _qualified(plan.artifacts[(tx, "REQUEST_DTO")]),
+                "request_class": plan.artifacts[(tx, "REQUEST_DTO")]["class"],
+                "response": _qualified(plan.artifacts[(tx, "RESPONSE_DTO")]),
+                "response_class": plan.artifacts[(tx, "RESPONSE_DTO")]["class"],
+                "interact": _qualified(plan.artifacts[(tx, "ORCHESTRATION")]),
+                "interact_class": plan.artifacts[(tx, "ORCHESTRATION")]["class"],
+                "endpoint": _endpoint_path(plan.ir, tx),
+            }
+        )
+    return members
+
+
+def _endpoint_path(ir: dict[str, Any], tx: str) -> str:
+    for binding in ir.get("communications", []):
+        if not isinstance(binding, dict):
+            continue
+        if tx in binding.get("transactionCodes", []):
+            http = binding.get("http") or {}
+            path = str(http.get("endpointPath", "")).strip()
+            if path:
+                if not path.startswith("/"):
+                    path = "/" + path
+                # 统一网关下每交易一个端点,模板占位符替换为实际交易码,避免 Spring 路径冲突
+                if "{transactionCode}" in path:
+                    path = path.replace("{transactionCode}", tx)
+                return path
+    return "/"
+
+
+def _render_unified_api(plan: ExtensionPlan, artifact: dict[str, Any]) -> str:
+    members = _gateway_tx_members(plan)
+    imports = sorted({m["request"] for m in members} | {m["response"] for m in members})
+    method_lines = [
+        f"    {m['response_class']} {m['method']}({m['request_class']} request);"
+        for m in members
+    ]
+    body = "\n".join(method_lines)
+    import_lines = "\n".join(
+        f"import {value};"
+        for value in imports
+        if value and not value.startswith(artifact["package"] + ".")
+    )
+    blocks = [f"package {artifact['package']};", ""]
+    if import_lines:
+        blocks.extend([import_lines, ""])
+    blocks.extend(
+        [
+            "/** 统一网关 API 契约；聚合全部已确认交易的方法签名。 */",
+            f"public interface {artifact['class']} {{",
+            body,
+            "}",
+        ]
+    )
+    return "\n".join(blocks)
+
+
+def _render_unified_controller(plan: ExtensionPlan, artifact: dict[str, Any]) -> str:
+    members = _gateway_tx_members(plan)
+    imports = {
+        "org.springframework.web.bind.annotation.PostMapping",
+        "org.springframework.web.bind.annotation.RequestBody",
+        "org.springframework.web.bind.annotation.RestController",
+    }
+    for m in members:
+        imports.update({m["request"], m["response"], m["interact"]})
+    ctor_params = ", ".join(f"{m['interact_class']} {m['method']}Interact" for m in members)
+    ctor_assigns = "\n".join(
+        f"        this.{m['method']}Interact = {m['method']}Interact;" for m in members
+    )
+    fields = "\n".join(
+        f"    private final {m['interact_class']} {m['method']}Interact;" for m in members
+    )
+    methods = "\n\n".join(
+        f"    @Override\n"
+        f'    @PostMapping("{m["endpoint"]}")\n'
+        f"    public {m['response_class']} {m['method']}(@RequestBody {m['request_class']} request) {{\n"
+        f"        return {m['method']}Interact.{m['method']}(request);\n"
+        f"    }}"
+        for m in members
+    )
+    api_type = artifact["implements"][0] if artifact["implements"] else ""
+    api_class = api_type.rsplit(".", 1)[-1] if api_type else ""
+    if api_type:
+        imports.add(api_type)
+    body = (
+        f"{fields}\n\n"
+        f"    public {artifact['class']}({ctor_params}) {{\n"
+        f"{ctor_assigns}\n"
+        f"    }}\n\n"
+        f"{methods}"
+    )
+    import_lines = "\n".join(
+        f"import {value};"
+        for value in sorted(imports)
+        if value and not value.startswith(artifact["package"] + ".")
+    )
+    declaration = f"public class {artifact['class']}"
+    if api_class:
+        declaration += f" implements {api_class}"
+    blocks = [f"package {artifact['package']};", ""]
+    if import_lines:
+        blocks.extend([import_lines, ""])
+    blocks.extend(
+        [
+            "/** 统一网关入口；每交易一个服务端点，按路径分发到对应编排实现。 */",
+            "@RestController",
+            declaration + " {",
+            body,
+            "}",
+        ]
+    )
+    return "\n".join(blocks)
 
 
 def _render_dto(
@@ -496,11 +661,13 @@ def _render_dto(
 ) -> str:
     inherited = _inherited_fields(plan.project_dir, artifact["extends"])
     own_fields = [field for field in fields if field["name"] not in inherited]
+    # 嵌套子字段 → static 内部类（OBJECT → 内部类；ARRAY[OBJECT] → List<内部类>）
+    nested_types = _direct_nested_types(fields, artifact["class"])
     imports: set[str] = set()
     declarations: list[str] = []
     methods: list[str] = []
     for field in own_fields:
-        java_type, type_imports = _field_java_type(field)
+        java_type, type_imports = _field_java_type(field, nested_types=nested_types)
         imports.update(type_imports)
         name = field["name"]
         accessor = upper_first(name)
@@ -520,14 +687,77 @@ def _render_dto(
             ]
         )
     serial = "    private static final long serialVersionUID = 1L;"
+    inner_blocks = [
+        _render_inner_dto(nested_types[f["name"]], f["subFields"])
+        for f in own_fields
+        if f["name"] in nested_types and f.get("subFields")
+    ]
     rendered_body = "\n\n".join(
-        part for part in (serial, "\n".join(declarations + methods).rstrip()) if part
+        part
+        for part in (serial, "\n".join(declarations + methods).rstrip(), *inner_blocks)
+        if part
     )
     return _java_source(
         artifact,
         imports,
         rendered_body,
         "由完整 IR 字段表生成；参考工程公共字段通过基类继承。",
+    )
+
+
+def _direct_nested_types(fields: list[dict[str, Any]], owner_class: str) -> dict[str, str]:
+    """直接子字段中 OBJECT/ARRAY[OBJECT] → 内部类名映射。"""
+    result: dict[str, str] = {}
+    for field in fields:
+        sub = field.get("subFields")
+        if not sub:
+            continue
+        target = field.get("type", {}).get("targetType")
+        item = field.get("type", {}).get("itemType")
+        if target == "OBJECT" or (target == "ARRAY" and item == "OBJECT"):
+            result[field["name"]] = owner_class + upper_first(field["name"]) + "Dto"
+    return result
+
+
+def _render_inner_dto(class_name: str, fields: list[dict[str, Any]], depth: int = 1) -> str:
+    """递归渲染 static 内部 DTO 类，限制深度防止循环引用。"""
+    if depth > 6:
+        return ""
+    nested_types = _direct_nested_types(fields, class_name)
+    declarations: list[str] = []
+    methods: list[str] = []
+    for field in fields:
+        java_type, _ = _field_java_type(field, nested_types=nested_types)
+        name = field["name"]
+        accessor = upper_first(name)
+        declarations.extend(
+            [_field_javadoc(field), f"    private {java_type} {name};", ""]
+        )
+        methods.extend(
+            [
+                f"    public {java_type} get{accessor}() {{",
+                f"        return {name};",
+                "    }",
+                "",
+                f"    public void set{accessor}({java_type} {name}) {{",
+                f"        this.{name} = {name};",
+                "    }",
+                "",
+            ]
+        )
+    inner_blocks = [
+        _render_inner_dto(nested_types[f["name"]], f["subFields"], depth + 1)
+        for f in fields
+        if f["name"] in nested_types and f.get("subFields")
+    ]
+    body = "\n".join(declarations + methods).rstrip()
+    parts = [f"public static class {class_name} {{", body]
+    parts.extend(b for b in inner_blocks if b)
+    parts.append("}")
+    rendered = "\n\n".join(p for p in parts if p)
+    # 缩进一级，作为外部类的成员
+    return "\n".join(
+        ("    " + line) if line.strip() else "" for line in rendered.splitlines()
     )
 
 
@@ -614,20 +844,21 @@ def _render_manager(
 
 
 def _render_interact(
-    artifacts: dict[str, dict[str, Any]], names: dict[str, Any]
+    artifacts: dict[str, dict[str, Any]], names: dict[str, Any], unified: bool = False
 ) -> str:
     interact = artifacts["ORCHESTRATION"]
     request = artifacts["REQUEST_DTO"]
     response = artifacts["RESPONSE_DTO"]
     manager = artifacts["BUSINESS_MANAGER"]
+    # 统一网关模式下 Interact 不实现 API 契约，业务方法不得标注 @Override
+    override_api = "" if unified else "    @Override\n"
     body = f"""    private final {manager['class']} manager;
 
     public {interact['class']}({manager['class']} manager) {{
         this.manager = manager;
     }}
 
-    @Override
-    public {response['class']} {names['apiMethodName']}({request['class']} request) {{
+{override_api}    public {response['class']} {names['apiMethodName']}({request['class']} request) {{
         return execute(request);
     }}
 

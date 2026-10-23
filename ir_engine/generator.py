@@ -261,9 +261,19 @@ def _validate_generation_contract(ir: dict[str, Any]) -> None:
         raise IRValidationError(failures)
 
 
-def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
+def _field_java_type(
+    field: dict[str, Any],
+    *,
+    nested_types: dict[str, str] | None = None,
+) -> tuple[str, set[str]]:
     target_type = field["type"]["targetType"]
+    nested_types = nested_types or {}
     if target_type != "ARRAY":
+        # OBJECT 字段：如果在 nested_types 里有对应的内部类，用内部类；否则退化为 Map
+        if target_type == "OBJECT":
+            inner_class = nested_types.get(field["name"])
+            if inner_class:
+                return inner_class, set()
         java_type, imported = TARGET_TYPES[target_type]
         return java_type, {imported} if imported else set()
     item_type = field["type"].get("itemType", "OBJECT")
@@ -271,6 +281,9 @@ def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
     if item_type == "DECIMAL":
         imports.add("java.math.BigDecimal")
     elif item_type == "OBJECT":
+        inner_class = nested_types.get(field["name"])
+        if inner_class:
+            return f"List<{inner_class}>", imports
         imports.add("java.util.Map")
     return f"List<{ARRAY_ITEM_TYPES[item_type]}>", imports
 
@@ -306,20 +319,61 @@ def _render_dto(
     class_name: str,
     base_class_name: str,
     fields: list[dict[str, Any]],
+    _depth: int = 0,
 ) -> str:
+    """Render a DTO class; recurses into subFields to emit static inner classes."""
+    MAX_DEPTH = 6
+
+    # --- Phase 1: collect all nested (inner-class) requirements ---
+    # nested_defs maps "innerKey" -> (innerClassName, subFields_list)
+    nested_defs: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+    def _walk_collect(sub_fields: list[dict[str, Any]], parent_class: str, depth: int) -> None:
+        if depth >= MAX_DEPTH:
+            return
+        for f in sub_fields:
+            sf = f.get("subFields")
+            if not sf:
+                continue
+            tt = f["type"]["targetType"]
+            if tt in ("OBJECT", "ARRAY"):
+                inner_name = parent_class + upper_first(f["name"]) + "Dto"
+                key = f"{parent_class}.{f['name']}"
+                if key in nested_defs:
+                    continue
+                nested_defs[key] = (inner_name, sf)
+                _walk_collect(sf, inner_name, depth + 1)
+
+    _walk_collect(fields, class_name, _depth)
+
+    # --- Phase 2: build nested_types map for _field_java_type ---
+    # Maps field name -> "ParentClass.InnerClass" string
+    nested_types: dict[str, str] = {}
+    for key, (inner_name, _sf) in nested_defs.items():
+        # key is like "RequestDto.data" — we only need the last segment field name
+        field_name = key.split(".")[-1]
+        nested_types[field_name] = inner_name
+
+    # --- Phase 3: render the outer class fields/methods ---
     declarations: list[str] = []
     methods: list[str] = []
-    imports: set[str] = {
-        f"{base_package}.{package_suffix}.base.{base_class_name}"
-    }
+    imports: set[str] = set()
+    if _depth == 0:  # only top-level extends base class
+        imports.add(f"{base_package}.{package_suffix}.base.{base_class_name}")
     class_annotations, class_imports = profile.dto_class_annotations()
-    imports.update(class_imports)
+    # inner classes skip annotations to keep them minimal
+    if _depth == 0:
+        imports.update(class_imports)
     field_rows: list[dict[str, Any]] = []
+
     for field in fields:
-        java_type, type_imports = _field_java_type(field)
+        java_type, type_imports = _field_java_type(field, nested_types=nested_types)
         imports.update(type_imports)
-        annotations, annotation_imports = profile.dto_field_annotations(field)
-        imports.update(annotation_imports)
+        annotations: list[str] = []
+        annotation_imports: set[str] = set()
+        if _depth == 0:
+            annotations, annotation_imports = profile.dto_field_annotations(field)
+            imports.update(annotation_imports)
         name = field["name"]
         accessor = upper_first(name)
         declarations.append(_field_javadoc(field))
@@ -352,22 +406,82 @@ def _render_dto(
                 "annotations": list(annotations),
             }
         )
-    import_block = "\n".join(f"import {item};" for item in sorted(imports))
-    return engine.render(
-        profile.template("dto"),
-        {
-            "package": f"{base_package}.{package_suffix}",
-            "imports": import_block,
-            "imports_list": sorted(imports),
-            "class_name": class_name,
-            "base_class": base_class_name,
-            "class_annotations": "\n".join(class_annotations),
-            "class_annotations_list": list(class_annotations),
-            "fields": "\n".join(declarations).rstrip(),
-            "methods": "\n".join(methods).rstrip(),
-            "field_rows": field_rows,
-        },
-    )
+
+    # --- Phase 4: recursively render inner class bodies ---
+    # inner_classes_bodies: list of rendered inner class source strings
+    inner_class_bodies: list[str] = []
+    for key, (inner_name, sf) in nested_defs.items():
+        # Generate a fresh inner DTO; it extends nothing, has no annotations,
+        # and its nested fields get their own inner classes.
+        inner_source = _render_dto(
+            engine=engine,
+            profile=profile,
+            base_package=base_package,
+            package_suffix=package_suffix,
+            class_name=inner_name,
+            base_class_name="Object",  # placeholder — inner classes don't extend anything
+            fields=sf,
+            _depth=_depth + 1,
+        )
+        # Strip the package/import/class headings — we need just the class body
+        # Actually simpler: re-render with a dedicated inner template? No, let's
+        # just extract the body portion after the top-level class braces.
+        inner_body = _extract_class_body(inner_source)
+        inner_class_bodies.append(inner_body)
+
+    # --- Phase 5: assemble final source ---
+    if _depth == 0:
+        import_block = "\n".join(f"import {item};" for item in sorted(imports))
+        return engine.render(
+            profile.template("dto"),
+            {
+                "package": f"{base_package}.{package_suffix}",
+                "imports": import_block,
+                "imports_list": sorted(imports),
+                "class_name": class_name,
+                "base_class": base_class_name,
+                "class_annotations": "\n".join(class_annotations),
+                "class_annotations_list": list(class_annotations),
+                "fields": "\n".join(declarations).rstrip(),
+                "methods": "\n".join(methods).rstrip(),
+                "field_rows": field_rows,
+                "inner_classes": "\n\n".join(inner_class_bodies),
+            },
+        )
+    else:
+        # Inner class — return just the body (will be wrapped by caller)
+        parts: list[str] = [f"    /** 嵌套 DTO — 由字段 subFields 自动生成。 */"]
+        parts.append(f"    public static class {class_name} {{")
+        for line in declarations:
+            parts.append("    " + line if line.strip() else "")
+        for line in methods:
+            parts.append("    " + line if line.strip() else "")
+        if inner_class_bodies:
+            parts.append("")
+            for ib in inner_class_bodies:
+                for line in ib.splitlines():
+                    parts.append("    " + line if line.strip() else "")
+        parts.append("    }")
+        return "\n".join(parts)
+
+
+def _extract_class_body(source: str) -> str:
+    """Given a full Java class source from _render_dto, extract the body portion."""
+    lines = source.splitlines()
+    body_start = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith("public class ") and "{" in line:
+            body_start = i + 1
+            break
+    if body_start is None:
+        return source
+    body_lines = lines[body_start:]
+    # Strip trailing closing brace
+    while body_lines and body_lines[-1].strip() == "}":
+        body_lines.pop()
+    # Also strip the import block and blank lines before the class
+    # Actually we only want the member declarations and methods
+    return "\n".join(body_lines).strip()
 
 
 def _write_api_module(ctx: GenerationContext) -> None:
@@ -688,6 +802,30 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                 "description": "加解密方案元数据；仅包含 IR 中的配置引用，不包含配置值。",
                 "class_name": "GeneratedCryptoPolicies",
                 "constants": crypto_constants,
+            },
+        ),
+    )
+
+    # GeneratedCryptoBootstrap: hardcode schemeId -> tx mapping so CryptoConfig.resolve() works.
+    bootstrap_registrations: list[str] = []
+    for policy in ctx.ir.get("cryptography", {}).get("policies", []):
+        tx_code = policy.get("transactionCode")
+        scheme_id = policy.get("schemeId", "NONE")
+        if tx_code and scheme_id and scheme_id != "NONE":
+            bootstrap_registrations.append(
+                f"        profile.putCryptoScheme({java_string(str(tx_code))}, "
+                f"{java_string(str(scheme_id))});"
+            )
+    if not bootstrap_registrations:
+        bootstrap_registrations.append("        // 当前 IR 未配置加解密策略")
+    ctx.writer.write(
+        java_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java",
+        ctx.engine.render(
+            "skeleton/utils_crypto_GeneratedCryptoBootstrap.java.tpl",
+            {
+                "package": f"{base_package}.utils.crypto",
+                "region_profile_class": f"{base_package}.config.RegionProfile",
+                "scheme_registrations": "\n".join(bootstrap_registrations),
             },
         ),
     )

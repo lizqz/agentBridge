@@ -8,4 +8,5 @@ public class ${class_name} extends ${base_class} {
 ${fields}
 
 ${methods}
+${inner_classes}
 }

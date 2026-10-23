@@ -54,6 +54,12 @@
         "$ref": "#/$defs/artifact"
       }
     },
+    "entryMode": {
+      "enum": [
+        "PER_TRANSACTION",
+        "UNIFIED_GATEWAY"
+      ]
+    },
     "readiness": {
       "$ref": "#/$defs/readiness"
     }

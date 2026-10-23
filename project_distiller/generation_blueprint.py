@@ -131,6 +131,7 @@ def build_generation_blueprint(
         },
         "placementSelections": selections,
         "artifacts": artifacts,
+        "entryMode": "UNIFIED_GATEWAY" if _is_unified_gateway(ir) else "PER_TRANSACTION",
         "readiness": {
             "status": readiness_status,
             "reasons": reasons,
@@ -399,26 +400,54 @@ def _normalize_layer_checks(
     return normalized
 
 
+def _is_unified_gateway(ir: dict[str, Any]) -> bool:
+    """所有通讯绑定均为统一入口路由（SOCKET 的 TRANSACTION_CODE 或 HTTP 的 DIRECT_MANAGER）时，合并为统一网关。"""
+    comms = ir.get("communications", [])
+    if not comms:
+        return False
+    strategies = {
+        str(binding.get("routingStrategy", ""))
+        for binding in comms
+        if isinstance(binding, dict)
+    }
+    strategies.discard("")
+    if not strategies:
+        return False
+    return strategies.issubset({"TRANSACTION_CODE", "DIRECT_MANAGER"})
+
+
 def _resolve_artifacts(
     ir: dict[str, Any],
     template: dict[str, Any],
     placement_by_role: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    unified_gateway = _is_unified_gateway(ir)
     artifacts = []
     annotations_by_role = _annotations_by_role(template)
     names_by_transaction = {
         item["transactionCode"]: item for item in ir["generationDecisions"]["artifactNames"]
     }
+    shared_roles = {"API_CONTRACT", "ENTRY_CONTROLLER"} if unified_gateway else set()
+    first_tx = ir["transactions"][0]["transactionCode"] if ir["transactions"] else None
     for transaction in ir["transactions"]:
         transaction_code = transaction["transactionCode"]
         names = dict(names_by_transaction[transaction_code])
         names["apiClassName"] = names["classBaseName"] + "Api"
         names["controllerClassName"] = names["classBaseName"] + "Controller"
+        # 统一网关模式：API 契约与入口控制器为共享产物，仅首个交易生成一次
+        names["sharedApiClassName"] = "GatewayApi"
+        names["sharedControllerClassName"] = "GatewayController"
+        names["_unified_gateway"] = unified_gateway
         for role, layer, name_field in ARTIFACT_SPECS:
+            if role in shared_roles and transaction_code != first_tx:
+                continue
             placement = placement_by_role.get(role)
             if placement is None:
                 raise ContractValidationError(f"未选择 {role} 的生成位置。")
-            class_name = names[name_field]
+            if role in shared_roles:
+                class_name = names["sharedApiClassName"] if role == "API_CONTRACT" else names["sharedControllerClassName"]
+            else:
+                class_name = names[name_field]
             extends_type, implements_types = _type_relations(
                 role,
                 names,
@@ -487,8 +516,17 @@ def _type_relations(
         api_placement = placement_by_role.get("API_CONTRACT")
         if api_placement is None:
             raise ContractValidationError("未选择 API_CONTRACT 的生成位置。")
+        # 统一网关模式：Interact 不实现共享契约，由 GatewayController 委托
+        if names.get("_unified_gateway"):
+            return extends_type, []
         api_type = f"{api_placement['package']}.{names['apiClassName']}"
         return extends_type, [api_type]
+    if role == "ENTRY_CONTROLLER" and names.get("_unified_gateway"):
+        api_placement = placement_by_role.get("API_CONTRACT")
+        if api_placement is None:
+            raise ContractValidationError("未选择 API_CONTRACT 的生成位置。")
+        api_type = f"{api_placement['package']}.{names['sharedApiClassName']}"
+        return None, [api_type]
     if role == "BUSINESS_MANAGER":
         base = _template_type(template, "AbstractBizManager")
         if base:
