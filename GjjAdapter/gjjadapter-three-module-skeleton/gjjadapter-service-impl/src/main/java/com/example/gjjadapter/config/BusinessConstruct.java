@@ -31,7 +31,7 @@ public class BusinessConstruct {
             ExampleQueryManager manager,
             ExampleQueryInteractImpl interact,
             FilterConfig filterConfig) {
-        return new ExampleQueryController(profileRegistry, cryptoConfig, codecRegistry,
+        return new ExampleQueryController(profileRegistry, cryptoConfig, codecRegistry,\
                 new MethodLevelRouter(interact), manager, filterConfig);
     }
 }

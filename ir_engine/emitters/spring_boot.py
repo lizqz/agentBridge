@@ -21,7 +21,7 @@ class SpringBootProfile(EmitterProfile):
         super().__init__(
             name="spring-boot",
             template_subdir="spring-boot",
-            template_overrides={"dto": "dto.java.tpl.j2"},
+            template_overrides={"dto": "dto.java.tpl.j2", "entry": "entry.java.tpl"},
         )
 
     # -- Maven -------------------------------------------------------------

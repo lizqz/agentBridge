@@ -7,8 +7,10 @@ ${extra_imports}
 
 /** IR 通讯决策对应的入口薄壳。 */
 ${class_annotations}
-public final class ${entry_class} {
+public class ${entry_class} {
+    /** 交易码常量，用于路由识别与自动化测试定位。 */
     public static final String TRANSACTION_CODE = ${transaction_code};
+    /** 通讯元数据快照（入口路径、方法、内容类型等）。 */
     public static final String COMMUNICATION = ${communication_json};
 
     private final ${interact_class} interact;
@@ -18,7 +20,7 @@ public final class ${entry_class} {
     }
 
 ${method_annotations}
-    public ${response_class} handle(${parameter_annotations}${request_class} request) {
+    public ${response_class} ${api_method}(${parameter_annotations}${request_class} request) {
         return interact.${api_method}(request);
     }
 }

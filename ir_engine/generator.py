@@ -261,11 +261,7 @@ def _validate_generation_contract(ir: dict[str, Any]) -> None:
         raise IRValidationError(failures)
 
 
-def _field_java_type(
-    field: dict[str, Any],
-    *,
-    nested_types: dict[str, str] | None = None,
-) -> tuple[str, set[str]]:
+def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
     target_type = field["type"]["targetType"]
     nested_types = nested_types or {}
     if target_type != "ARRAY":
@@ -1278,11 +1274,21 @@ def _load_validated_ir(
 def _resolve_profile(
     ir: dict[str, Any], profile: str | EmitterProfile | None
 ) -> EmitterProfile:
-    if profile is None:
-        profile = ir["generationDecisions"].get(
-            "emitterProfile", DEFAULT_PROFILE_NAME
-        )
-    return get_profile(profile)
+    if isinstance(profile, EmitterProfile):
+        return profile
+    if profile is not None:
+        return get_profile(profile)
+    ir_profile = ir.get("generationDecisions", {}).get(
+        "emitterProfile", DEFAULT_PROFILE_NAME
+    )
+    # 旧的 complete-ir.json 可能硬编码为 plain-java；根据 communications 自动纠正。
+    comms = ir.get("communications", [])
+    has_http = any(
+        isinstance(c, dict) and c.get("entryType") == "HTTP" for c in comms
+    )
+    if has_http and ir_profile != "spring-boot":
+        return get_profile("spring-boot")
+    return get_profile(ir_profile)
 
 
 def _run_post_process(

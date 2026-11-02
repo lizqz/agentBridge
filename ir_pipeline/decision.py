@@ -393,6 +393,14 @@ def build_generation_decisions(
         raise ValueError("前五分组校验失败:\n- " + "\n- ".join(failures))
     artifact_names = _artifact_names(partial_ir)
     seams = _code_mapping_seams(partial_ir)
+    # 根据入口类型自动选择 emitter profile：HTTP 场景走 Spring Boot（有 @RestController/@PostMapping/@RequestBody），
+    # 纯 SOCKET 场景走 plain-java（无 Web 注解依赖）。
+    comms = partial_ir.get("communications", [])
+    is_http = any(
+        isinstance(c, dict) and c.get("entryType") == "HTTP" for c in comms
+    )
+    emitter_profile = "spring-boot" if is_http else "plain-java"
+
     return {
         "project": {
             "basePackage": base_package,
@@ -404,7 +412,7 @@ def build_generation_decisions(
                 "impl": f"{module_prefix}-service-impl",
             },
         },
-        "emitterProfile": "plain-java",
+        "emitterProfile": emitter_profile,
         "artifactNames": artifact_names,
         "adaptationSeams": seams,
         "businessStubs": _business_stubs(artifact_names),

@@ -816,6 +816,28 @@ def check_ir_landing(
         "entry": set((impl_root / "controller").glob("*.java"))
         | set((impl_root / "socket").glob("*.java")),
     }
+    # 骨架类在 expected_files 里有定义，但不应计入 EXTRA_OR_MISSING_ARTIFACT 的 actual
+    # （那是校验 per-transaction 动态产物的）。就地从 actual_dynamic 各分类减去。
+    manager_skeletons = {
+        impl_root / "manager" / "AbstractBizManager.java",
+        impl_root / "manager" / "DownstreamClient.java",
+    }
+    interact_skeletons = {
+        impl_root / "impl" / "AbstractInteractTemplate.java",
+    }
+    entry_skeletons = {
+        impl_root / "controller" / "MethodLevelRouter.java",
+        impl_root / "controller" / "TransportRequest.java",
+        impl_root / "controller" / "TransportResponse.java",
+        impl_root / "socket" / "SocketClient.java",
+        impl_root / "socket" / "SocketFrameCodec.java",
+        impl_root / "socket" / "SocketGatewayServer.java",
+        impl_root / "socket" / "TransactionCodeRouter.java",
+        impl_root / "socket" / "TransactionHandler.java",
+    }
+    actual_dynamic["manager"] -= manager_skeletons
+    actual_dynamic["interact"] -= interact_skeletons
+    actual_dynamic["entry"] -= entry_skeletons
     for label, expected_paths in expected_dynamic.items():
         _compare(
             issues,
@@ -919,9 +941,11 @@ def check_ir_landing(
         impl_root / "config/RegionProfileRegistry.java",
         impl_root / "config/SocketConstruct.java",
         impl_root / "constent/Const.java",
+        impl_root / "constent/TransactionCodes.java",
         impl_root / "controller/MethodLevelRouter.java",
         impl_root / "controller/TransportRequest.java",
         impl_root / "controller/TransportResponse.java",
+        impl_root / "esb/DownstreamClient.java",
         impl_root / "esb/EsbClient.java",
         impl_root / "esb/MockBackend.java",
         impl_root / "excep/BusinessException.java",
@@ -948,6 +972,7 @@ def check_ir_landing(
         impl_root / "utils/DefaultFormatAdapter.java",
         impl_root / "utils/FieldMappingAdapter.java",
         impl_root / "utils/FormatAdapter.java",
+        impl_root / "utils/GeneratedAdaptationSeams.java",
         impl_root / "utils/JsonMessageCodec.java",
         impl_root / "utils/MessageCodec.java",
         impl_root / "utils/MessageCodecRegistry.java",
@@ -958,6 +983,8 @@ def check_ir_landing(
         impl_root / "utils/crypto/CryptoPrimitives.java",
         impl_root / "utils/crypto/CryptoProvider.java",
         impl_root / "utils/crypto/EnvelopeCryptoProvider.java",
+        impl_root / "utils/crypto/GeneratedCryptoBootstrap.java",
+        impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
         impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
         impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
         impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
