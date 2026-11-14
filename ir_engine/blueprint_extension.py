@@ -118,6 +118,7 @@ def extend_project_copy(
 
     baseline = _inventory(plan.project_dir)
     additions: dict[Path, tuple[str, list[str]]] = {}
+    artifact_targets: set[Path] = set()
     unified = plan.blueprint.get("entryMode") == "UNIFIED_GATEWAY"
     for transaction in plan.ir["transactions"]:
         tx = transaction["transactionCode"]
@@ -127,11 +128,15 @@ def extend_project_copy(
             if (tx, role) in plan.artifacts
         }
         field_table = _field_table(plan.ir, tx)
-        rendered = _render_transaction(plan, tx, artifacts, field_table)
+        rendered, nested_additions = _render_transaction(
+            plan, tx, artifacts, field_table
+        )
         for role, content in rendered.items():
             artifact = artifacts[role]
             target = _artifact_path(plan, artifact)
             additions[target] = (content, [artifact["artifactId"]])
+            artifact_targets.add(target)
+        additions.update(nested_additions)
 
     conflicts: list[str] = []
     for path in additions:
@@ -143,7 +148,7 @@ def extend_project_copy(
                 f"新增产物触发保护策略 {policy}: {_relative(plan.project_dir, path)}"
             )
 
-    if len(additions) != len(plan.blueprint["artifacts"]):
+    if len(artifact_targets) != len(plan.blueprint["artifacts"]):
         conflicts.append("蓝图产物输出路径发生重复，无法完整写入七类产物。")
     if conflicts:
         raise BlueprintExtensionError("扩展工程预检失败：\n- " + "\n- ".join(conflicts))
@@ -490,17 +495,19 @@ def _render_transaction(
         if item["transactionCode"] == tx
     )
     unified = plan.blueprint.get("entryMode") == "UNIFIED_GATEWAY"
+    request_source, request_nested = _render_dto(
+        plan,
+        artifacts["REQUEST_DTO"],
+        field_table["requestFields"],
+    )
+    response_source, response_nested = _render_dto(
+        plan,
+        artifacts["RESPONSE_DTO"],
+        field_table["responseFields"],
+    )
     rendered: dict[str, str] = {
-        "REQUEST_DTO": _render_dto(
-            plan,
-            artifacts["REQUEST_DTO"],
-            field_table["requestFields"],
-        ),
-        "RESPONSE_DTO": _render_dto(
-            plan,
-            artifacts["RESPONSE_DTO"],
-            field_table["responseFields"],
-        ),
+        "REQUEST_DTO": request_source,
+        "RESPONSE_DTO": response_source,
         "BUSINESS_CONTEXT": _render_context(
             artifacts["BUSINESS_CONTEXT"], artifacts["REQUEST_DTO"]
         ),
@@ -523,7 +530,20 @@ def _render_transaction(
             names["apiMethodName"],
         )
         rendered["ENTRY_CONTROLLER"] = _render_controller(artifacts, names)
-    return rendered
+    nested_additions: dict[Path, tuple[str, list[str]]] = {}
+    request_path = _artifact_path(plan, artifacts["REQUEST_DTO"])
+    for name, source in request_nested.items():
+        nested_additions[request_path.parent / f"{name}.java"] = (
+            source,
+            [artifacts["REQUEST_DTO"]["artifactId"]],
+        )
+    response_path = _artifact_path(plan, artifacts["RESPONSE_DTO"])
+    for name, source in response_nested.items():
+        nested_additions[response_path.parent / f"{name}.java"] = (
+            source,
+            [artifacts["RESPONSE_DTO"]["artifactId"]],
+        )
+    return rendered, nested_additions
 
 
 def _gateway_tx_members(plan: ExtensionPlan) -> list[dict[str, Any]]:
@@ -658,16 +678,17 @@ def _render_dto(
     plan: ExtensionPlan,
     artifact: dict[str, Any],
     fields: list[dict[str, Any]],
-) -> str:
+) -> tuple[str, dict[str, str]]:
     inherited = _inherited_fields(plan.project_dir, artifact["extends"])
     own_fields = [field for field in fields if field["name"] not in inherited]
-    # 嵌套子字段 → static 内部类（OBJECT → 内部类；ARRAY[OBJECT] → List<内部类>）
     nested_types = _direct_nested_types(fields, artifact["class"])
     imports: set[str] = set()
     declarations: list[str] = []
     methods: list[str] = []
     for field in own_fields:
-        java_type, type_imports = _field_java_type(field, nested_types=nested_types)
+        java_type, type_imports = _field_java_type(
+            field, nested_types=nested_types, owner_class=artifact["class"]
+        )
         imports.update(type_imports)
         name = field["name"]
         accessor = upper_first(name)
@@ -686,27 +707,36 @@ def _render_dto(
                 "",
             ]
         )
+    nested_sources: dict[str, str] = {}
+    for field in own_fields:
+        key = f"{artifact['class']}.{field['name']}"
+        if key not in nested_types or not field.get("subFields"):
+            continue
+        inner_name = nested_types[key]
+        inner_source, deeper = _render_inner_dto(
+            artifact["package"], inner_name, field["subFields"]
+        )
+        nested_sources[inner_name] = inner_source
+        nested_sources.update(deeper)
     serial = "    private static final long serialVersionUID = 1L;"
-    inner_blocks = [
-        _render_inner_dto(nested_types[f["name"]], f["subFields"])
-        for f in own_fields
-        if f["name"] in nested_types and f.get("subFields")
-    ]
     rendered_body = "\n\n".join(
         part
-        for part in (serial, "\n".join(declarations + methods).rstrip(), *inner_blocks)
+        for part in (serial, "\n".join(declarations + methods).rstrip())
         if part
     )
-    return _java_source(
-        artifact,
-        imports,
-        rendered_body,
-        "由完整 IR 字段表生成；参考工程公共字段通过基类继承。",
+    return (
+        _java_source(
+            artifact,
+            imports,
+            rendered_body,
+            "由完整 IR 字段表生成；参考工程公共字段通过基类继承。",
+        ),
+        nested_sources,
     )
 
 
 def _direct_nested_types(fields: list[dict[str, Any]], owner_class: str) -> dict[str, str]:
-    """直接子字段中 OBJECT/ARRAY[OBJECT] → 内部类名映射。"""
+    """直接子字段中 OBJECT/ARRAY[OBJECT] → "Owner.field" -> 内部类名映射。"""
     result: dict[str, str] = {}
     for field in fields:
         sub = field.get("subFields")
@@ -715,19 +745,88 @@ def _direct_nested_types(fields: list[dict[str, Any]], owner_class: str) -> dict
         target = field.get("type", {}).get("targetType")
         item = field.get("type", {}).get("itemType")
         if target == "OBJECT" or (target == "ARRAY" and item == "OBJECT"):
-            result[field["name"]] = owner_class + upper_first(field["name"]) + "Dto"
+            result[f"{owner_class}.{field['name']}"] = (
+                owner_class + upper_first(field["name"]) + "Dto"
+            )
     return result
 
 
-def _render_inner_dto(class_name: str, fields: list[dict[str, Any]], depth: int = 1) -> str:
-    """递归渲染 static 内部 DTO 类，限制深度防止循环引用。"""
+def _nested_definitions(
+    fields: list[dict[str, Any]], owner_class: str
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    result: list[tuple[str, list[dict[str, Any]]]] = []
+    nested = _direct_nested_types(fields, owner_class)
+    for field in fields:
+        inner = nested.get(f"{owner_class}.{field['name']}")
+        sub_fields = field.get("subFields")
+        if inner and sub_fields:
+            result.append((inner, sub_fields))
+            result.extend(_nested_definitions(sub_fields, inner))
+    return result
+
+
+def _nested_blueprint_paths(plan: ExtensionPlan) -> set[str]:
+    paths: set[str] = set()
+    for (tx, role), artifact in plan.artifacts.items():
+        if role not in {"REQUEST_DTO", "RESPONSE_DTO"}:
+            continue
+        fields = _field_table(plan.ir, tx)[
+            "requestFields" if role == "REQUEST_DTO" else "responseFields"
+        ]
+        base = _artifact_path(plan, artifact).parent
+        for name, _sub_fields in _nested_definitions(fields, artifact["class"]):
+            paths.add(_relative(plan.project_dir, base / f"{name}.java"))
+    return paths
+
+
+def _expected_dto_field_pairs(
+    fields: list[dict[str, Any]],
+    owner_class: str,
+    skip_names: set[str] | None = None,
+    recursive: bool = False,
+) -> list[tuple[str, str]]:
+    """与生成器同规则展开 DTO 字段（默认只展开当前层）。"""
+    nested_types = _direct_nested_types(fields, owner_class)
+    pairs: list[tuple[str, str]] = []
+    skip = skip_names or set()
+    for field in fields:
+        if field["name"] in skip:
+            continue
+        pairs.append(
+            (
+                _field_java_type(
+                    field, nested_types=nested_types, owner_class=owner_class
+                )[0],
+                field["name"],
+            )
+        )
+        sub_fields = field.get("subFields") or []
+        inner = nested_types.get(f"{owner_class}.{field['name']}")
+        if recursive and sub_fields and inner:
+            pairs.extend(
+                _expected_dto_field_pairs(sub_fields, inner, recursive=True)
+            )
+    return pairs
+
+
+def _render_inner_dto(
+    package: str,
+    class_name: str,
+    fields: list[dict[str, Any]],
+    depth: int = 1,
+) -> tuple[str, dict[str, str]]:
+    """Render one nested DTO as a separate top-level class."""
     if depth > 6:
-        return ""
+        return "", {}
     nested_types = _direct_nested_types(fields, class_name)
+    imports: set[str] = set()
     declarations: list[str] = []
     methods: list[str] = []
     for field in fields:
-        java_type, _ = _field_java_type(field, nested_types=nested_types)
+        java_type, type_imports = _field_java_type(
+            field, nested_types=nested_types, owner_class=class_name
+        )
+        imports.update(type_imports)
         name = field["name"]
         accessor = upper_first(name)
         declarations.extend(
@@ -745,20 +844,35 @@ def _render_inner_dto(class_name: str, fields: list[dict[str, Any]], depth: int 
                 "",
             ]
         )
-    inner_blocks = [
-        _render_inner_dto(nested_types[f["name"]], f["subFields"], depth + 1)
-        for f in fields
-        if f["name"] in nested_types and f.get("subFields")
-    ]
+    nested_sources: dict[str, str] = {}
+    for field in fields:
+        key = f"{class_name}.{field['name']}"
+        if key not in nested_types or not field.get("subFields"):
+            continue
+        inner_name = nested_types[key]
+        inner_source, deeper = _render_inner_dto(
+            package, inner_name, field["subFields"], depth + 1
+        )
+        nested_sources[inner_name] = inner_source
+        nested_sources.update(deeper)
     body = "\n".join(declarations + methods).rstrip()
-    parts = [f"public static class {class_name} {{", body]
-    parts.extend(b for b in inner_blocks if b)
-    parts.append("}")
-    rendered = "\n\n".join(p for p in parts if p)
-    # 缩进一级，作为外部类的成员
-    return "\n".join(
-        ("    " + line) if line.strip() else "" for line in rendered.splitlines()
+    import_lines = "\n".join(
+        f"import {value};"
+        for value in sorted(imports)
+        if value and not value.startswith(package + ".")
     )
+    blocks = [f"package {package};", ""]
+    if import_lines:
+        blocks.extend([import_lines, ""])
+    blocks.extend(
+        [
+            "/** 嵌套 DTO — 由字段 subFields 自动生成。 */",
+            f"public class {class_name} {{",
+            body,
+            "}",
+        ]
+    )
+    return "\n".join(blocks), nested_sources
 
 
 def _render_api_contract(
@@ -957,6 +1071,7 @@ def _verify_change_integrity(
     changed_paths = [item.get("path") for item in changes if isinstance(item, dict)]
     changed_path_set = set(changed_paths)
     expected_added = {item["outputPath"] for item in plan.blueprint["artifacts"]}
+    expected_added |= _nested_blueprint_paths(plan)
     if changed_path_set != expected_added or len(changed_paths) != len(expected_added):
         missing = sorted(expected_added - changed_path_set)
         extra = sorted(changed_path_set - expected_added, key=str)
@@ -1032,13 +1147,37 @@ def _verify_artifacts(plan: ExtensionPlan) -> list[str]:
             ]
             inherited = _inherited_fields(plan.project_dir, artifact["extends"])
             expected_fields = sorted(
-                (_field_java_type(field)[0], field["name"])
-                for field in fields
-                if field["name"] not in inherited
+                _expected_dto_field_pairs(fields, artifact["class"], inherited)
             )
             actual_fields = sorted(INSTANCE_FIELD_RE.findall(source))
             if expected_fields != actual_fields:
                 issues.append(f"DTO 字段与 IR 不匹配: {artifact['outputPath']}")
+            for inner_name, sub_fields in _nested_definitions(
+                fields, artifact["class"]
+            ):
+                nested_path = path.parent / f"{inner_name}.java"
+                if not nested_path.is_file():
+                    issues.append(f"嵌套 DTO 缺失: {inner_name}")
+                    continue
+                nested_source = nested_path.read_text(encoding="utf-8")
+                if f"public class {inner_name}" not in nested_source:
+                    issues.append(f"嵌套 DTO 类声明缺失: {inner_name}")
+                    continue
+                nested_types = _direct_nested_types(sub_fields, inner_name)
+                expected_nested = sorted(
+                    (
+                        _field_java_type(
+                            sub,
+                            nested_types=nested_types,
+                            owner_class=inner_name,
+                        )[0],
+                        sub["name"],
+                    )
+                    for sub in sub_fields
+                )
+                actual_nested = sorted(INSTANCE_FIELD_RE.findall(nested_source))
+                if expected_nested != actual_nested:
+                    issues.append(f"嵌套 DTO 字段与 IR 不匹配: {inner_name}")
     return issues
 
 

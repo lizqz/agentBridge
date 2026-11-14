@@ -239,7 +239,7 @@ class IrTemplateEngineTests(unittest.TestCase):
         code_dir = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
-            / "adaptation/codes"
+            / "utils/codes"
         )
         self.assertEqual([], list(code_dir.glob("*.java")))
         ir_landing = next(
@@ -259,8 +259,12 @@ class IrTemplateEngineTests(unittest.TestCase):
             {"CATEGORY_SOURCE", "CATEGORY_TARGET"},
             {item["codeSetId"] for item in manifest["codeTables"]},
         )
-        self.assertTrue(list(project.rglob("CategorySourceCode.java")))
-        self.assertTrue(list(project.rglob("CategoryTargetCode.java")))
+        enum_path = next(project.rglob("GeneratedCodeEnum.java"))
+        source = enum_path.read_text(encoding="utf-8")
+        self.assertIn('CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"', source)
+        self.assertIn('CATEGORY_TYPE_CODE_01("CATEGORY_TYPE", "01"', source)
+        self.assertFalse(list(project.rglob("CategorySourceCode.java")))
+        self.assertFalse(list(project.rglob("CategoryTargetCode.java")))
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
     def test_four_transactions_map_to_their_own_interact_methods(self) -> None:
@@ -503,10 +507,13 @@ class IrTemplateEngineTests(unittest.TestCase):
 
     def test_changed_code_value_is_rejected(self) -> None:
         project = self.generated_project()
-        code_table = next(project.rglob("CategorySourceCode.java"))
-        source = code_table.read_text(encoding="utf-8")
-        code_table.write_text(
-            source.replace('VALUE_001("A",', 'VALUE_001("X",'),
+        code_enum = next(project.rglob("GeneratedCodeEnum.java"))
+        source = code_enum.read_text(encoding="utf-8")
+        code_enum.write_text(
+            source.replace(
+                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"',
+                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "X"',
+            ),
             encoding="utf-8",
         )
 

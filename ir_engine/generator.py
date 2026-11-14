@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,7 @@ from ir_engine.common import (
     write_text,
 )
 from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
+from ir_engine.naming import code_constant
 from ir_engine.managed import (
     IGNORE_FILE,
     IgnoreRules,
@@ -261,13 +263,63 @@ def _validate_generation_contract(ir: dict[str, Any]) -> None:
         raise IRValidationError(failures)
 
 
-def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
-    target_type = field["type"]["targetType"]
+
+def _unique_constant(name: str, used: set[str]) -> str:
+    candidate = name
+    index = 2
+    while candidate in used:
+        candidate = f"{name}_{index}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _nested_key(owner_class: str, field_name: str) -> str:
+    return f"{owner_class}.{field_name}"
+
+
+def _collect_type_imports(fields: list[dict[str, Any]]) -> set[str]:
+    """Collect imports needed by fields at any nesting depth."""
+    imports: set[str] = set()
+    for field in fields:
+        type_info = field["type"]
+        target_type = type_info["targetType"]
+        sub_fields = field.get("subFields") or []
+        if target_type == "ARRAY":
+            imports.add("java.util.List")
+            item_type = type_info.get("itemType", "OBJECT")
+            if item_type == "DECIMAL":
+                imports.add("java.math.BigDecimal")
+            elif item_type == "OBJECT" and not sub_fields:
+                imports.add("java.util.Map")
+        elif target_type == "OBJECT" and not sub_fields:
+            imports.add("java.util.Map")
+        elif target_type == "DECIMAL":
+            imports.add("java.math.BigDecimal")
+        if sub_fields:
+            imports.update(_collect_type_imports(sub_fields))
+    return imports
+
+
+def _field_java_type(
+    field: dict[str, Any],
+    nested_types: dict[str, str] | None = None,
+    owner_class: str | None = None,
+) -> tuple[str, set[str]]:
     nested_types = nested_types or {}
+    target_type = field["type"]["targetType"]
+    field_key = _nested_key(owner_class or "", field["name"])
+
+    def inner_class_name() -> str | None:
+        value = nested_types.get(field_key)
+        if value is None:
+            value = nested_types.get(field["name"])
+        return value
+
     if target_type != "ARRAY":
         # OBJECT 字段：如果在 nested_types 里有对应的内部类，用内部类；否则退化为 Map
         if target_type == "OBJECT":
-            inner_class = nested_types.get(field["name"])
+            inner_class = inner_class_name()
             if inner_class:
                 return inner_class, set()
         java_type, imported = TARGET_TYPES[target_type]
@@ -277,7 +329,7 @@ def _field_java_type(field: dict[str, Any]) -> tuple[str, set[str]]:
     if item_type == "DECIMAL":
         imports.add("java.math.BigDecimal")
     elif item_type == "OBJECT":
-        inner_class = nested_types.get(field["name"])
+        inner_class = inner_class_name()
         if inner_class:
             return f"List<{inner_class}>", imports
         imports.add("java.util.Map")
@@ -316,8 +368,9 @@ def _render_dto(
     base_class_name: str,
     fields: list[dict[str, Any]],
     _depth: int = 0,
+    nested_outputs: dict[str, str] | None = None,
 ) -> str:
-    """Render a DTO class; recurses into subFields to emit static inner classes."""
+    """Render a DTO class; nested subFields become separate top-level classes."""
     MAX_DEPTH = 6
 
     # --- Phase 1: collect all nested (inner-class) requirements ---
@@ -326,44 +379,62 @@ def _render_dto(
 
     def _walk_collect(sub_fields: list[dict[str, Any]], parent_class: str, depth: int) -> None:
         if depth >= MAX_DEPTH:
-            return
+            raise IRValidationError(
+                [f"字段 {parent_class} 的嵌套层级超过上限 {MAX_DEPTH}"]
+            )
         for f in sub_fields:
             sf = f.get("subFields")
             if not sf:
                 continue
             tt = f["type"]["targetType"]
-            if tt in ("OBJECT", "ARRAY"):
-                inner_name = parent_class + upper_first(f["name"]) + "Dto"
-                key = f"{parent_class}.{f['name']}"
-                if key in nested_defs:
-                    continue
-                nested_defs[key] = (inner_name, sf)
-                _walk_collect(sf, inner_name, depth + 1)
+            if tt not in ("OBJECT", "ARRAY"):
+                raise IRValidationError(
+                    [
+                        f"字段 {parent_class}.{f['name']} 声明了 subFields，"
+                        f"但类型为 {tt}；嵌套字段只允许 OBJECT 或 ARRAY[OBJECT]"
+                    ]
+                )
+            if tt == "ARRAY" and f["type"].get("itemType") != "OBJECT":
+                raise IRValidationError(
+                    [
+                        f"字段 {parent_class}.{f['name']} 声明了 subFields，"
+                        "但数组元素类型不是 OBJECT"
+                    ]
+                )
+            inner_name = parent_class + upper_first(f["name"]) + "Dto"
+            key = _nested_key(parent_class, f["name"])
+            if key in nested_defs:
+                continue
+            nested_defs[key] = (inner_name, sf)
+        # Deeper levels are rendered by the recursive _render_dto call for
+        # this inner class; collecting them here would emit duplicates.
 
     _walk_collect(fields, class_name, _depth)
 
     # --- Phase 2: build nested_types map for _field_java_type ---
-    # Maps field name -> "ParentClass.InnerClass" string
-    nested_types: dict[str, str] = {}
-    for key, (inner_name, _sf) in nested_defs.items():
-        # key is like "RequestDto.data" — we only need the last segment field name
-        field_name = key.split(".")[-1]
-        nested_types[field_name] = inner_name
+    # Maps "OwnerClass.fieldName" -> inner class name, so same-named fields
+    # nested under different parents cannot collide.
+    nested_types: dict[str, str] = {
+        key: inner_name for key, (inner_name, _sf) in nested_defs.items()
+    }
 
     # --- Phase 3: render the outer class fields/methods ---
     declarations: list[str] = []
     methods: list[str] = []
     imports: set[str] = set()
+    imports.update(_collect_type_imports(fields))
     if _depth == 0:  # only top-level extends base class
         imports.add(f"{base_package}.{package_suffix}.base.{base_class_name}")
-    class_annotations, class_imports = profile.dto_class_annotations()
-    # inner classes skip annotations to keep them minimal
-    if _depth == 0:
+        class_annotations, class_imports = profile.dto_class_annotations()
         imports.update(class_imports)
+    else:
+        class_annotations, class_imports = (), ()
     field_rows: list[dict[str, Any]] = []
 
     for field in fields:
-        java_type, type_imports = _field_java_type(field, nested_types=nested_types)
+        java_type, type_imports = _field_java_type(
+            field, nested_types=nested_types, owner_class=class_name
+        )
         imports.update(type_imports)
         annotations: list[str] = []
         annotation_imports: set[str] = set()
@@ -403,31 +474,25 @@ def _render_dto(
             }
         )
 
-    # --- Phase 4: recursively render inner class bodies ---
-    # inner_classes_bodies: list of rendered inner class source strings
-    inner_class_bodies: list[str] = []
-    for key, (inner_name, sf) in nested_defs.items():
-        # Generate a fresh inner DTO; it extends nothing, has no annotations,
-        # and its nested fields get their own inner classes.
-        inner_source = _render_dto(
-            engine=engine,
-            profile=profile,
-            base_package=base_package,
-            package_suffix=package_suffix,
-            class_name=inner_name,
-            base_class_name="Object",  # placeholder — inner classes don't extend anything
-            fields=sf,
-            _depth=_depth + 1,
-        )
-        # Strip the package/import/class headings — we need just the class body
-        # Actually simpler: re-render with a dedicated inner template? No, let's
-        # just extract the body portion after the top-level class braces.
-        inner_body = _extract_class_body(inner_source)
-        inner_class_bodies.append(inner_body)
+    # --- Phase 4: render nested classes as separate top-level files ---
+    if nested_outputs is not None:
+        for inner_name, sf in nested_defs.values():
+            inner_source = _render_dto(
+                engine=engine,
+                profile=profile,
+                base_package=base_package,
+                package_suffix=package_suffix,
+                class_name=inner_name,
+                base_class_name="",
+                fields=sf,
+                _depth=_depth + 1,
+                nested_outputs=nested_outputs,
+            )
+            nested_outputs[inner_name] = inner_source
 
     # --- Phase 5: assemble final source ---
+    import_block = "\n".join(f"import {item};" for item in sorted(imports))
     if _depth == 0:
-        import_block = "\n".join(f"import {item};" for item in sorted(imports))
         return engine.render(
             profile.template("dto"),
             {
@@ -441,24 +506,19 @@ def _render_dto(
                 "fields": "\n".join(declarations).rstrip(),
                 "methods": "\n".join(methods).rstrip(),
                 "field_rows": field_rows,
-                "inner_classes": "\n\n".join(inner_class_bodies),
+                "inner_classes": "",
             },
         )
-    else:
-        # Inner class — return just the body (will be wrapped by caller)
-        parts: list[str] = [f"    /** 嵌套 DTO — 由字段 subFields 自动生成。 */"]
-        parts.append(f"    public static class {class_name} {{")
-        for line in declarations:
-            parts.append("    " + line if line.strip() else "")
-        for line in methods:
-            parts.append("    " + line if line.strip() else "")
-        if inner_class_bodies:
-            parts.append("")
-            for ib in inner_class_bodies:
-                for line in ib.splitlines():
-                    parts.append("    " + line if line.strip() else "")
-        parts.append("    }")
-        return "\n".join(parts)
+    return engine.render(
+        "nested-dto.java.tpl",
+        {
+            "package": f"{base_package}.{package_suffix}",
+            "imports": import_block,
+            "class_name": class_name,
+            "fields": "\n".join(declarations).rstrip(),
+            "methods": "\n".join(methods).rstrip(),
+        },
+    )
 
 
 def _extract_class_body(source: str) -> str:
@@ -508,30 +568,36 @@ def _write_api_module(ctx: GenerationContext) -> None:
         table = field_by_tx[artifact["transactionCode"]]
         request_path = java_root / "in" / f"{artifact['requestClassName']}.java"
         response_path = java_root / "out" / f"{artifact['responseClassName']}.java"
-        ctx.writer.write(
-            request_path,
-            _render_dto(
-                ctx.engine,
-                ctx.profile,
-                base_package,
-                "in",
-                artifact["requestClassName"],
-                "BaseRequest",
-                table["requestFields"],
-            ),
+        request_nested: dict[str, str] = {}
+        request_source = _render_dto(
+            ctx.engine,
+            ctx.profile,
+            base_package,
+            "in",
+            artifact["requestClassName"],
+            "BaseRequest",
+            table["requestFields"],
+            nested_outputs=request_nested,
         )
-        ctx.writer.write(
-            response_path,
-            _render_dto(
-                ctx.engine,
-                ctx.profile,
-                base_package,
-                "out",
-                artifact["responseClassName"],
-                "BaseResponse",
-                table["responseFields"],
-            ),
+        ctx.writer.write(request_path, request_source)
+        for inner_name, inner_source in request_nested.items():
+            ctx.writer.write(java_root / "in" / f"{inner_name}.java", inner_source)
+
+        response_nested: dict[str, str] = {}
+        response_source = _render_dto(
+            ctx.engine,
+            ctx.profile,
+            base_package,
+            "out",
+            artifact["responseClassName"],
+            "BaseResponse",
+            table["responseFields"],
+            nested_outputs=response_nested,
         )
+        ctx.writer.write(response_path, response_source)
+        for inner_name, inner_source in response_nested.items():
+            ctx.writer.write(java_root / "out" / f"{inner_name}.java", inner_source)
+
         ctx.manifest["transactions"].append(
             {
                 **artifact,
@@ -539,6 +605,28 @@ def _write_api_module(ctx: GenerationContext) -> None:
                 "responseFields": [field["name"] for field in table["responseFields"]],
                 "requestSource": str(request_path.relative_to(ctx.output_dir)),
                 "responseSource": str(response_path.relative_to(ctx.output_dir)),
+                "requestNestedSources": [
+                    {
+                        "className": name,
+                        "source": str(
+                            (java_root / "in" / f"{name}.java").relative_to(
+                                ctx.output_dir
+                            )
+                        ),
+                    }
+                    for name in request_nested
+                ],
+                "responseNestedSources": [
+                    {
+                        "className": name,
+                        "source": str(
+                            (java_root / "out" / f"{name}.java").relative_to(
+                                ctx.output_dir
+                            )
+                        ),
+                    }
+                    for name in response_nested
+                ],
             }
         )
 
@@ -865,46 +953,94 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         ),
     )
 
-    used_code_classes: set[str] = set()
-    for table in sorted(
+    code_tables = sorted(
         referenced_code_tables(ctx.ir), key=lambda item: item["codeSetId"]
-    ):
-        class_name = java_class_from_id(table["codeSetId"], "Code")
-        if class_name in used_code_classes:
-            raise IRValidationError(
-                [f"码集类名冲突: {table['codeSetId']} -> {class_name}"]
-            )
-        used_code_classes.add(class_name)
-        entries = []
-        for index, value in enumerate(table["values"], start=1):
-            suffix = "," if index < len(table["values"]) else ";"
-            entries.append(
-                f"    VALUE_{index:03d}({java_string(value['code'])}, "
-                f"{java_string(value['meaning'])}){suffix}"
-            )
-        path = java_root / "utils" / "codes" / f"{class_name}.java"
+    )
+    if code_tables:
+        enum_constants: set[str] = set()
+        enum_entries: list[str] = []
+        value_count = sum(len(table["values"]) for table in code_tables)
+        index = 0
+        for table in code_tables:
+            for value in table["values"]:
+                index += 1
+                suffix = "," if index < value_count else ";"
+                constant = code_constant(
+                    table["dimensionName"],
+                    value["code"],
+                    value["meaning"],
+                    enum_constants,
+                )
+                enum_entries.append(
+                    f"    {constant}({java_string(table['dimensionName'])}, "
+                    f"{java_string(value['code'])}, "
+                    f"{java_string(value['meaning'])}){suffix}"
+                )
+        enum_path = java_root / "utils" / "codes" / "GeneratedCodeEnum.java"
         ctx.writer.write(
-            path,
+            enum_path,
             ctx.engine.render(
-                ctx.profile.template("code-table"),
+                "code-enum.java.tpl",
                 {
                     "package": f"{base_package}.utils.codes",
-                    "code_set_id": java_comment(table["codeSetId"]),
-                    "description": java_comment(table["dimensionDescription"]),
-                    "code_table_json": java_string(canonical_json(table)),
-                    "class_name": class_name,
-                    "entries": "\n".join(entries),
+                    "class_name": "GeneratedCodeEnum",
+                    "entries": "\n".join(enum_entries),
+                    "metadata": java_string(canonical_json(code_tables)),
                 },
             ),
         )
-        ctx.manifest["codeTables"].append(
-            {
-                "codeSetId": table["codeSetId"],
-                "className": class_name,
-                "source": str(path.relative_to(ctx.output_dir)),
-                "table": table,
-            }
+        constants_lines: list[str] = []
+        constant_names: set[str] = set()
+        for table in code_tables:
+            metadata_name = _unique_constant(
+                f"{table['dimensionName']}_METADATA", constant_names
+            )
+            constants_lines.append(
+                f"    /** {java_comment(table['dimensionDescription'])} 码表元数据。 */"
+            )
+            constants_lines.append(
+                f"    public static final String {metadata_name} = "
+                f"{java_string(canonical_json(table))};"
+            )
+            for value in table["values"]:
+                enum_name = code_constant(
+                    table["dimensionName"], value["code"], value["meaning"]
+                )
+                constant_name = _unique_constant(
+                    enum_name, constant_names
+                )
+                constants_lines.append(
+                    f"    /** {java_comment(value['meaning'])} */"
+                )
+                constants_lines.append(
+                    f"    public static final String {constant_name} = "
+                    f"{java_string(value['code'])};"
+                )
+        constants_path = java_root / "constent" / "GeneratedCodeConstants.java"
+        ctx.writer.write(
+            constants_path,
+            ctx.engine.render(
+                ctx.profile.template("constants"),
+                {
+                    "package": f"{base_package}.constent",
+                    "description": "IR 码表统一常量。",
+                    "class_name": "GeneratedCodeConstants",
+                    "constants": "\n".join(constants_lines),
+                },
+            ),
         )
+        for table in code_tables:
+            ctx.manifest["codeTables"].append(
+                {
+                    "codeSetId": table["codeSetId"],
+                    "className": "GeneratedCodeEnum",
+                    "source": str(enum_path.relative_to(ctx.output_dir)),
+                    "constantsSource": str(
+                        constants_path.relative_to(ctx.output_dir)
+                    ),
+                    "table": table,
+                }
+            )
     ctx.manifest["adaptationSeams"] = decisions["adaptationSeams"]
 
 

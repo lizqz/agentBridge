@@ -224,6 +224,15 @@
         "source": {
           "enum": ["STRUCTURED_TABLE", "EXPLICIT_DEFINITION", "SAMPLE_MESSAGE", "CROSS_REFERENCE", "PROSE", "LLM_INFERENCE"],
           "description": "v2.1 来源标注，可选。"
+        },
+        "subFields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/Field"
+          },
+          "description": "OBJECT 或 ARRAY[OBJECT] 字段的子字段；仅在文档存在层级证据时生成，最大嵌套 6 层。"
         }
       }
     },

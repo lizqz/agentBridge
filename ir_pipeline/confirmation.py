@@ -343,6 +343,7 @@ def _automatic_field(
     label: str,
     dimensions: set[str],
     actions: list[str],
+    depth: int = 0,
 ) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         actions.append(f"{label} 不是字段对象，已忽略")
@@ -381,6 +382,18 @@ def _automatic_field(
         if item_type not in _ITEM_TYPES:
             actions.append(f"{label}.{name} 的数组元素类型采用 STRING")
 
+    raw_sub_fields = value.get("subFields")
+    if isinstance(raw_sub_fields, list) and raw_sub_fields:
+        if target_type == "ARRAY":
+            field_type["itemType"] = "OBJECT"
+        elif target_type != "OBJECT":
+            actions.append(
+                f"{label}.{name} 的 subFields 因父类型不是 OBJECT/ARRAY 已移除"
+            )
+            raw_sub_fields = None
+    else:
+        raw_sub_fields = None
+
     field: dict[str, Any] = {
         "name": name,
         "description": description,
@@ -397,6 +410,30 @@ def _automatic_field(
         field["codeDimension"] = dimension
     elif dimension:
         actions.append(f"{label}.{name} 引用的无效码值维度已移除")
+    if raw_sub_fields and depth < 6:
+        children: list[dict[str, Any]] = []
+        seen_child_names: set[str] = set()
+        for index, child in enumerate(raw_sub_fields):
+            child_field = _automatic_field(
+                child,
+                label=f"{label}.{name}.subFields[{index}]",
+                dimensions=dimensions,
+                actions=actions,
+                depth=depth + 1,
+            )
+            if child_field is None:
+                continue
+            if child_field["name"] in seen_child_names:
+                actions.append(
+                    f"{label}.{name}.subFields 的重复字段 {child_field['name']} 已忽略"
+                )
+                continue
+            seen_child_names.add(child_field["name"])
+            children.append(child_field)
+        if children:
+            field["subFields"] = children
+    elif raw_sub_fields:
+        actions.append(f"{label}.{name} 的 subFields 超过 6 层，已移除")
     return field
 
 

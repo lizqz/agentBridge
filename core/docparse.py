@@ -173,7 +173,12 @@ class ParsedTable:
                     # A later duplicate column (merged header group) stays empty
                     # for this row; keep the value already contributed.
                     continue
-                record[header] = value
+                key = header
+                suffix = 2
+                while key in record:
+                    key = f"{header}#{suffix}"
+                    suffix += 1
+                record[key] = value
             result.append(record)
         return result
 

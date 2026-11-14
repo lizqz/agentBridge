@@ -235,6 +235,8 @@ def apply_field_form(
     fields = table[field_key]
     for index, existing in enumerate(fields):
         if existing.get("name") == name:
+            if existing.get("subFields") and target_type in ("OBJECT", "ARRAY"):
+                field["subFields"] = existing["subFields"]
             fields[index] = field
             break
     else:
