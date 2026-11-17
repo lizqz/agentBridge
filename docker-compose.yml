@@ -1,0 +1,79 @@
+# ============================================================
+# agentbridge Docker Compose 启动文件
+#
+# 首次部署：
+#   1) cp .env.example .env      # 填入 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+#   2) mkdir -p generated
+#      sudo chown -R 1000:1000 generated      # UID/GID 与下面 user 字段保持一致
+#   3) docker compose up -d --build
+#   4) 访问 http://<服务器IP>:8000
+#
+# 日常更新：
+#   git pull && docker compose up -d --build
+#
+# 注意事项：
+#   - Dockerfile 文件名是全小写的 dockerfile，必须显式指定 dockerfile 字段，
+#     否则 compose 找不到默认的 Dockerfile。
+#   - 应用把会话、任务进度放在进程内存里，并直接写 SQLite，
+#     只能单进程运行：不要覆盖 command 去加 uvicorn --workers。
+#   - 构建阶段会在镜像内用 Node 编译前端，首次构建会拉取 pip / npm 依赖。
+#   - 镜像未安装 LibreOffice，.doc 文件需先另存为 .docx 再上传。
+# ============================================================
+
+services:
+  agentbridge:
+    build:
+      context: .
+      dockerfile: dockerfile
+    image: agentbridge:latest
+    container_name: agentbridge
+    restart: unless-stopped
+
+    # 宿主端口可用 APP_PORT 覆盖，容器内固定 8000
+    ports:
+      - "${APP_PORT:-8000}:8000"
+
+    # LLM 凭据、访问密码、日志开关全部从这里注入
+    # 注意 1：不把 .env 挂进容器，镜像本身也不包含 .env
+    # 注意 2：compose 会对 env 文件做变量插值。启用访问密码时
+    #   AGENTBRIDGE_PASSWORD_HASH 形如 pbkdf2_sha256$600000$salt$digest，
+    #   含 3 个 $，必须用单引号包成
+    #   AGENTBRIDGE_PASSWORD_HASH='pbkdf2_sha256$600000$...'
+    #   否则 $ 会被当成变量引用而破坏哈希；SESSION_SECRET 同理建议加引号。
+    env_file:
+      - .env
+
+    # 回收 depends JAR 等子进程，避免僵尸进程堆积
+    init: true
+
+    environment:
+      TZ: Asia/Shanghai
+      # 与下面的挂载目录保持一致，日志落到宿主 generated/logs/
+      LOG_DIR: /app/generated/logs
+
+    # 以非 root 运行。宿主 generated/ 必须归同一 UID 所有，否则写日志、
+    # 保存上传文件会 Permission denied。宿主用户不是 1000 时用 APP_UID/APP_GID 覆盖。
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+
+    volumes:
+      # 业务数据：上传文件、任务产物、SQLite 库、滚动日志
+      - ./generated:/app/generated
+
+    healthcheck:
+      # 用免登录的 /api/auth/status；开启访问密码后 /api/health 会返回 401
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/auth/status',timeout=3).getcode()==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+    # 生成任务可能正在写产物，给容器留出优雅退出时间
+    stop_grace_period: 30s
+
+    # 限制 Docker 自身收集的 stdout 日志，避免长期运行占满磁盘
+    # （应用日志另在 generated/logs/ 下按 LOG_MAX_BYTES 滚动）
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
