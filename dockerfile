@@ -14,6 +14,7 @@
 #       RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-core \
 #           && rm -rf /var/lib/apt/lists/*  # 约 +300MB
 #
+# 前端在镜像内构建（Node stage），无需本地预构建 frontend/dist/
 # 构建：
 #   docker build -t agentbridge .
 # 运行：
@@ -39,14 +40,33 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements-docker.txt
 
 # ------------------------------------------------------------
-# Stage 2: 提供 JDK 8（depends jar 是 class major 52 即 Java 8 编译的）
+# Stage 2: 构建前端（Node 只在此阶段，不进运行时镜像）
+# 产物 dist 由下面的 runtime stage 拷走，本地无需预构建
+# ------------------------------------------------------------
+FROM node:22-bookworm-slim AS frontend
+
+WORKDIR /app/frontend
+
+# 先只复制依赖清单 —— 源码变更时可复用 npm ci 的缓存层
+COPY frontend/package.json frontend/package-lock.json ./
+
+# 国内网络加速，无法访问 npmmirror 时可去掉 --registry 参数
+RUN npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund
+
+# 复制前端源码（.dockerignore 已排除 node_modules 与 dist）
+COPY frontend/ ./
+
+RUN npm run build
+
+# ------------------------------------------------------------
+# Stage 3: 提供 JDK 8（depends jar 是 class major 52 即 Java 8 编译的）
 # Debian bookworm 仓库已移除 openjdk-8，用 Adoptium Temurin 官方镜像
 # 作为中间 stage 拷贝 JDK 目录过来，避免自己管理版本号和下载地址
 # ------------------------------------------------------------
 FROM eclipse-temurin:8-jdk-jammy AS jdk
 
 # ------------------------------------------------------------
-# Stage 3: 运行时镜像
+# Stage 4: 运行时镜像
 # ------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
 
@@ -80,8 +100,8 @@ COPY ir_pipeline/    ./ir_pipeline/
 COPY project_distiller/ ./project_distiller/
 COPY webapp/         ./webapp/
 
-# 前端构建产物（已在本地构建好 frontend/dist/）
-COPY frontend/dist/  ./frontend/dist/
+# 前端构建产物（来自 Stage 2 的 Node 构建）
+COPY --from=frontend /app/frontend/dist ./frontend/dist/
 
 # 品牌静态资源
 COPY assets/         ./assets/

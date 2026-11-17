@@ -22,19 +22,17 @@ tests/
 .coverage
 htmlcov/
 
-# 前端开发产物 —— dist 会单独复制
+# 前端：源码与依赖清单需进构建上下文（dockerfile 内 Node stage 构建 dist）
+# node_modules 与 dist 都不进上下文，dist 一律由镜像内构建产出
 frontend/node_modules/
-frontend/src/
-frontend/*.config.*
-frontend/package*.json
-frontend/tsconfig*.json
-frontend/index.html
+frontend/dist/
 
 # 大的 Java 骨架与压缩包 —— 运行时不用
 GjjAdapter/
 *.zip
 *.jar
-!project_distiller/vendor/**           # depends-0.9.7.jar 运行时需要
+# depends-0.9.7.jar 运行时需要，不能被上面的 *.jar 规则排除
+!project_distiller/vendor/**
 *.class
 
 # 生成物与缓存
