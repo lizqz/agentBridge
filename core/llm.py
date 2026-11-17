@@ -21,6 +21,9 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TIMEOUT = 120.0
+# 网络重试交给调用方（提取层）统一决策，避免 SDK 内部重试把单次调用放大成 3×timeout
+DEFAULT_MAX_RETRIES = 0
+MAX_RETRIES_LIMIT = 5
 REQUEST_TEMPERATURE = 0
 
 
@@ -38,6 +41,7 @@ class LLMSettings:
     base_url: str
     model: str
     timeout: float
+    max_retries: int = DEFAULT_MAX_RETRIES
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,23 @@ def _timeout_seconds(value: str | float | None) -> float:
     return timeout
 
 
+def _max_retries(value: str | int | None) -> int:
+    raw_value: str | int = DEFAULT_MAX_RETRIES if value is None else value
+    try:
+        retries = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise LLMConfigurationError(
+            f"LLM_MAX_RETRIES 必须是 0~{MAX_RETRIES_LIMIT} 的整数，"
+            f"当前值为 {raw_value!r}"
+        ) from error
+    if retries < 0 or retries > MAX_RETRIES_LIMIT:
+        raise LLMConfigurationError(
+            f"LLM_MAX_RETRIES 必须在 0~{MAX_RETRIES_LIMIT} 之间，"
+            f"当前值为 {raw_value!r}"
+        )
+    return retries
+
+
 def get_configured_model() -> str:
     """Return the effective model name without requiring an API key."""
     load_project_env()
@@ -90,6 +111,7 @@ def get_llm_settings(
     *,
     api_key: str | None = None,
     timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> LLMSettings:
     """Resolve and validate the shared OpenAI-compatible client settings."""
     load_project_env()
@@ -109,11 +131,17 @@ def get_llm_settings(
     configured_timeout: str | float | None = (
         timeout if timeout is not None else _non_empty(os.getenv("LLM_TIMEOUT"))
     )
+    configured_retries: str | int | None = (
+        max_retries
+        if max_retries is not None
+        else _non_empty(os.getenv("LLM_MAX_RETRIES"))
+    )
     return LLMSettings(
         api_key=resolved_key,
         base_url=base_url,
         model=model,
         timeout=_timeout_seconds(configured_timeout),
+        max_retries=_max_retries(configured_retries),
     )
 
 
@@ -170,12 +198,13 @@ def call_chat_completion(
     settings = get_llm_settings(api_key=api_key, timeout=timeout)
     request_chars = sum(len(str(message.get("content", ""))) for message in messages)
     LOGGER.info(
-        "LLM 请求开始 model=%s baseUrl=%s messages=%d chars=%d timeout=%.1fs",
+        "LLM 请求开始 model=%s baseUrl=%s messages=%d chars=%d timeout=%.1fs maxRetries=%d",
         settings.model,
         settings.base_url,
         len(messages),
         request_chars,
         settings.timeout,
+        settings.max_retries,
     )
     _log_llm_payloads(LOGGER, messages)
     started = time.perf_counter()
@@ -184,6 +213,7 @@ def call_chat_completion(
             api_key=settings.api_key,
             base_url=settings.base_url,
             timeout=settings.timeout,
+            max_retries=settings.max_retries,
         )
         completion = client.chat.completions.create(
             model=settings.model,

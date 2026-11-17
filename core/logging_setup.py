@@ -48,15 +48,20 @@ REDACTED = "***REDACTED***"
 request_id_var: ContextVar[str] = ContextVar("agentbridge_request_id", default="-")
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(pass(word|wd)?|pwd|secret|token|api[-_]?key|apikey|authorization|cookie"
+    r"(password|passwd|pwd|secret|token|api[-_]?key|apikey|authorization|cookie"
     r"|session[-_]?id|credential|private[-_]?key|access[-_]?key)",
+    re.IGNORECASE,
+)
+# 不含凭据语义的键：即使命中上面的子串（如 validationPassed），也只递归处理值
+_SAFE_KEY_RE = re.compile(
+    r"^(passed|validation[-_]?passed|status|ok|result)$",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9]{6,}\b")
 _ASSIGNMENT_RE = re.compile(
-    r"((?:[\"']?(?:password|passwd|pwd|token|secret|api[_-]?key|apikey"
-    r"|session[-_]?id|credential)[\"']?\s*[:=]\s*))"
+    r"((?<![A-Za-z0-9_])[\"']?(?:password|passwd|pwd|token|secret|api[_-]?key|apikey"
+    r"|session[-_]?id|credential)[\"']?\s*[:=]\s*)"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)",
     re.IGNORECASE,
 )
@@ -189,7 +194,14 @@ def redact_for_log(
                 result["..."] = f"<截断，共 {len(value)} 项>"
                 break
             text_key = str(key)
-            if _SENSITIVE_KEY_RE.search(text_key):
+            if _SAFE_KEY_RE.match(text_key):
+                result[text_key] = redact_for_log(
+                    item,
+                    max_depth=max_depth - 1,
+                    max_items=max_items,
+                    max_string=max_string,
+                )
+            elif _SENSITIVE_KEY_RE.search(text_key):
                 result[text_key] = REDACTED
             else:
                 result[text_key] = redact_for_log(

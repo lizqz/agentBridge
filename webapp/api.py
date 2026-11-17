@@ -61,6 +61,10 @@ from ir_pipeline.confirmation import (
     reconcile_pending_confirmations,
     validate_confirmed_ir,
 )
+from ir_pipeline.document_format import (
+    describe_document_format,
+    sniff_document_format,
+)
 from ir_pipeline.validation import validate_group
 from project_distiller import DistillationError, analyze_project_archive
 from webapp.analysis_cache import CachedDistillation, DistillationCache, sha256_path
@@ -236,6 +240,23 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
     with target.open("wb") as output:
         shutil.copyfileobj(upload.file, output)
     resolved = target.resolve()
+    if suffix in {".doc", ".docx"}:
+        kind = sniff_document_format(resolved)
+        invalid = (suffix == ".docx" and kind != "docx") or (
+            suffix == ".doc" and kind not in {"doc", "docx"}
+        )
+        if invalid:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            LOGGER.warning(
+                "上传文件格式与后缀不符 filename=%s suffix=%s actualKind=%s",
+                original_name,
+                suffix,
+                kind,
+            )
+            raise HTTPException(
+                status_code=415,
+                detail={"message": describe_document_format(kind)},
+            )
     LOGGER.info(
         "上传文件已保存 filename=%s suffix=%s sizeBytes=%d target=%s",
         original_name,
@@ -2672,8 +2693,15 @@ def create_app(
     def release_agent_session(session_id: str) -> dict[str, Any]:
         with _LOCK:
             released = _AGENT_SESSIONS.pop(session_id, None) is not None
-        LOGGER.info("Agent 会话释放 sessionId=%s released=%s", session_id, released)
-        return {"sessionId": session_id, "released": released}
+        if released:
+            LOGGER.info("Agent 会话已释放 sessionId=%s", session_id)
+        else:
+            LOGGER.info("Agent 会话不存在或已释放 sessionId=%s", session_id)
+        return {
+            "sessionId": session_id,
+            "released": released,
+            "alreadyReleased": not released,
+        }
 
     @app.post(
         "/api/agent/{session_id}/confirmations/transactions.entryType/preview"
@@ -3277,6 +3305,8 @@ def create_app(
                 else "validation_error",
                 "status": final.get("status", "failed"),
                 "validationPassed": bool(final.get("validationPassed")),
+                "validationStatus": final.get("validationStatus")
+                or ("passed" if final.get("validationPassed") else "failed"),
                 "generationAttempts": final.get("generationAttempts", 0),
                 "events": final.get("events", []),
                 "updates": [next(iter(update), "") for update in updates],

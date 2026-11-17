@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from core.llm import LLMResponse, call_chat_completion, parse_llm_content
+from core.llm import (
+    LLMRequestError,
+    LLMResponse,
+    call_chat_completion,
+    parse_llm_content,
+)
 from core.logging_setup import format_payload
 from ir.validate_ir import check_crypto_literals
 from ir_engine.common import DEFAULT_SCHEMA, write_text
@@ -1600,7 +1605,10 @@ class NarrowTaskRunner:
         ground_evidence: DocumentEvidence | None = None,
     ) -> tuple[Any | None, list[str]]:
         previous_errors: list[str] = []
+        attempts_used = 0
         for attempt in range(1, self.max_attempts + 1):
+            attempts_used = attempt
+            provider_failure = False
             errors: list[str] = []
             response_sha256 = None
             started = time.perf_counter()
@@ -1644,7 +1652,13 @@ class NarrowTaskRunner:
                         validate_group(schema_group, schema_value, self.schema_path)
                     )
                     errors.extend(ground(transformed, ground_evidence or self.evidence))
-            except Exception as error:  # noqa: BLE001 - retries normalize provider/schema failures
+            except LLMRequestError as error:
+                # 网关/超时类失败不重试：SDK 内部重试已关闭，再用多轮 attempt 放大
+                # 只会把一次 120s 的超时拖成几分钟的"无响应"
+                errors.append(str(error))
+                transformed = None
+                provider_failure = True
+            except Exception as error:  # noqa: BLE001 - retries normalize payload/schema failures
                 errors.append(str(error))
                 transformed = None
 
@@ -1677,10 +1691,20 @@ class NarrowTaskRunner:
                 format_payload(errors, max_chars=2000),
             )
             previous_errors = errors
+            if provider_failure:
+                LOGGER.error(
+                    "提取任务调用失败，跳过剩余重试 task=%s attempt=%d/%d durationMs=%.1f error=%s",
+                    task_id,
+                    attempt,
+                    self.max_attempts,
+                    duration_ms,
+                    format_payload(errors, max_chars=2000),
+                )
+                break
         LOGGER.error(
             "提取任务重试耗尽 task=%s attempts=%d finalErrors=%s",
             task_id,
-            self.max_attempts,
+            attempts_used,
             format_payload(previous_errors, max_chars=2000),
         )
         return None, previous_errors

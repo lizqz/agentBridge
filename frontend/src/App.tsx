@@ -182,14 +182,18 @@ type WorkflowResult = {
   stage: string
   status: string
   validationPassed: boolean
+  validationStatus?: 'passed' | 'partial' | 'failed'
   generationAttempts: number
   events: Array<Record<string, unknown>>
   validationReport: {
+    status?: 'passed' | 'partial' | 'failed'
     summary?: Record<string, number>
     checks?: Array<{
       id?: string
       name?: string
       passed?: boolean
+      status?: 'passed' | 'failed' | 'skipped'
+      details?: { skipped?: string } & Record<string, unknown>
       issues?: Array<{ message?: string }>
     }>
   }
@@ -2418,12 +2422,15 @@ function FieldRecordAddSelect({ value, onChange, readOnly = false }: { value: Js
 export function WorkflowResults({ result, onReset, onBack }: { result: WorkflowResult; onReset: () => void; onBack: () => void }) {
   const summary = result.validationReport.summary || {}
   const checks = result.validationReport.checks || []
+  const validationStatus = result.validationStatus || (result.validationPassed ? 'passed' : 'failed')
+  const isPartial = validationStatus === 'partial'
+  const skippedChecks = checks.filter((check) => check.status === 'skipped')
   const addedFiles = result.generatedFiles.filter((file) => file.changeType === 'ADDED' || !file.changeType)
   const modifiedFiles = result.generatedFiles.filter((file) => file.changeType === 'MODIFIED')
   const existingFiles = result.generatedFiles.filter((file) => file.changeType === 'EXISTING')
   const totalChecks = typeof summary.total === 'number' && Number.isFinite(summary.total) ? summary.total : checks.length
   const passedChecks = typeof summary.passed === 'number' && Number.isFinite(summary.passed) ? summary.passed : checks.filter((check) => check.passed).length
-  const failedChecks = checks.filter((check) => !check.passed)
+  const failedChecks = checks.filter((check) => (check.status ? check.status === 'failed' : !check.passed))
   const issueCount = failedChecks.reduce(
     (total, check) => total + Math.max(1, check.issues?.length || 0),
     0,
@@ -2458,11 +2465,11 @@ export function WorkflowResults({ result, onReset, onBack }: { result: WorkflowR
       <header className="results-toolbar">
         <div className="results-toolbar-leading">
           <BackStepButton onClick={onBack} label="查看已确认内容" />
-          <div className={`results-status ${result.validationPassed ? 'passed' : 'failed'}`}>
-            {result.validationPassed ? <CheckCircle size={21} weight="fill" /> : <Warning size={21} weight="fill" />}
+          <div className={`results-status ${isPartial ? 'partial' : result.validationPassed ? 'passed' : 'failed'}`}>
+            {result.validationPassed && !isPartial ? <CheckCircle size={21} weight="fill" /> : <Warning size={21} weight="fill" />}
             <div>
-              <h2 id="results-title" ref={titleRef} tabIndex={-1}>{result.validationPassed ? '工程生成与验证已完成' : '工程已生成，验证存在问题'}</h2>
-              <span>{passedChecks}/{totalChecks} 项通过，共生成 {result.generationAttempts} 次</span>
+              <h2 id="results-title" ref={titleRef} tabIndex={-1}>{isPartial ? '工程已生成，部分检查已跳过' : result.validationPassed ? '工程生成与验证已完成' : '工程已生成，验证存在问题'}</h2>
+              <span>{passedChecks}/{totalChecks} 项通过{skippedChecks.length ? `，${skippedChecks.length} 项跳过` : ''}，共生成 {result.generationAttempts} 次</span>
             </div>
           </div>
         </div>
@@ -2477,7 +2484,7 @@ export function WorkflowResults({ result, onReset, onBack }: { result: WorkflowR
       <section className="generation-overview" aria-label="生成结果概览">
         <div className="generation-summary">
           <span className="section-kicker">Generation summary</span>
-          <h3>{result.validationPassed ? '已生成可下载的接口适配工程' : '已生成工程，但需先处理验证问题'}</h3>
+          <h3>{isPartial ? '已生成工程，但有检查项未执行（详见右侧验证列表）' : result.validationPassed ? '已生成可下载的接口适配工程' : '已生成工程，但需先处理验证问题'}</h3>
           <p>本次结果共包含 {result.generatedFiles.length} 个文件；新增 {addedFiles.length} 个，修改 {modifiedFiles.length} 个，保留 {existingFiles.length} 个。</p>
           <div className="generation-metrics" aria-label="文件变更统计">
             <span><strong>{result.generatedFiles.length}</strong>总文件</span>
@@ -2838,7 +2845,24 @@ const VALIDATION_CHECK_LABELS: Record<string, string> = {
 }
 
 function ValidationChecks({ checks }: { checks: NonNullable<WorkflowResult['validationReport']['checks']> }) {
-  return <div className="validation-list">{checks.map((check) => <div key={check.id || check.name} className={check.passed ? 'pass' : 'fail'}>{check.passed ? <CheckCircle size={20} weight="fill" /> : <Warning size={20} weight="fill" />}<div><strong>{check.name || (check.id ? VALIDATION_CHECK_LABELS[check.id] : '') || check.id}</strong>{check.issues?.length ? <span>{check.issues.map((item) => item.message).filter(Boolean).join('；')}</span> : <span>{check.passed ? '检查通过' : '检查未通过，报告未返回问题详情'}</span>}</div></div>)}</div>
+  return (
+    <div className="validation-list">
+      {checks.map((check) => {
+        const skipped = check.status === 'skipped'
+        const passed = !skipped && Boolean(check.passed)
+        const skippedReason = typeof check.details?.skipped === 'string' ? check.details.skipped : '检查已跳过'
+        return (
+          <div key={check.id || check.name} className={skipped ? 'skip' : passed ? 'pass' : 'fail'}>
+            {passed ? <CheckCircle size={20} weight="fill" /> : <Warning size={20} weight="fill" />}
+            <div>
+              <strong>{check.name || (check.id ? VALIDATION_CHECK_LABELS[check.id] : '') || check.id}</strong>
+              {skipped ? <span>已跳过：{skippedReason}</span> : check.issues?.length ? <span>{check.issues.map((item) => item.message).filter(Boolean).join('；')}</span> : <span>{passed ? '检查通过' : '检查未通过，报告未返回问题详情'}</span>}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 const ACTIONABLE_CONSISTENCY_CODES = new Set([

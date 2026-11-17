@@ -51,6 +51,37 @@ class RedactionTests(unittest.TestCase):
         self.assertNotIn("p@ss", cleaned)
         self.assertIn(REDACTED, cleaned)
 
+    def test_validation_flags_are_not_redacted(self) -> None:
+        payload = {
+            "validationPassed": True,
+            "passed": True,
+            "status": "passed",
+            "result": {"passed": True, "issueCount": 0},
+            "password": "p@ssw0rd",
+        }
+
+        redacted = redact_for_log(payload)
+
+        self.assertIs(True, redacted["validationPassed"])
+        self.assertIs(True, redacted["passed"])
+        self.assertEqual("passed", redacted["status"])
+        self.assertIs(True, redacted["result"]["passed"])
+        self.assertEqual(REDACTED, redacted["password"])
+
+    def test_identifier_containing_token_is_not_treated_as_assignment(self) -> None:
+        source = 'public static final String GETTOKEN = "{\\"mode\\":\\"NONE\\"}";'
+
+        cleaned = redact_text(source)
+
+        self.assertIn('"{\\"mode\\":\\"NONE\\"}"', cleaned)
+        self.assertNotIn(REDACTED, cleaned)
+
+    def test_real_token_assignment_is_still_redacted(self) -> None:
+        cleaned = redact_text('token = "abc123"')
+
+        self.assertIn(REDACTED, cleaned)
+        self.assertNotIn("abc123", cleaned)
+
     def test_payload_is_truncated(self) -> None:
         rendered = format_payload({"value": "x" * 10_000}, max_chars=200)
 

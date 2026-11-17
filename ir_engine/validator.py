@@ -115,11 +115,20 @@ def _check_result(
     name: str,
     issues: list[dict[str, Any]],
     details: dict[str, Any],
+    *,
+    skipped: bool = False,
 ) -> dict[str, Any]:
+    if skipped:
+        status = "skipped"
+    elif issues:
+        status = "failed"
+    else:
+        status = "passed"
     return {
         "id": check_id,
         "name": name,
-        "passed": not issues,
+        "passed": status == "passed",
+        "status": status,
         "issues": issues,
         "details": details,
     }
@@ -229,7 +238,9 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 "跳过编译校验：外部依赖工程且未找到 Maven project=%s",
                 project_dir,
             )
-            return _check_result("compile", "Java 编译（零警告）", [], details)
+            return _check_result(
+                "compile", "Java 编译（零警告）", [], details, skipped=True
+            )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
         try:
             completed = subprocess.run(
@@ -249,7 +260,9 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 project_dir,
                 error,
             )
-            return _check_result("compile", "Java 编译（零警告）", [], details)
+            return _check_result(
+                "compile", "Java 编译（零警告）", [], details, skipped=True
+            )
         diagnostics = [
             line
             for line in (completed.stdout + completed.stderr).splitlines()
@@ -368,7 +381,9 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             "外部依赖缺失，跳过编译校验 project=%s",
             project_dir,
         )
-        return _check_result("compile", "Java 编译（零警告）", [], details)
+        return _check_result(
+            "compile", "Java 编译（零警告）", [], details, skipped=True
+        )
     LOGGER.info(
         "javac 编译完成 project=%s exitCode=%s diagnostics=%d durationMs=%.1f",
         project_dir,
@@ -1581,37 +1596,56 @@ def validate_project(
             "id": "golden",
             "name": "golden-file 确定性",
             "passed": golden_result["passed"],
+            "status": "passed" if golden_result["passed"] else "failed",
             "issues": golden_result.get("mismatched", []) + golden_result.get("missing", []),
             "details": golden_result,
         })
-    passed_count = sum(check["passed"] for check in checks)
+    failed_count = sum(1 for check in checks if check.get("status") == "failed")
+    skipped_count = sum(1 for check in checks if check.get("status") == "skipped")
+    passed_count = len(checks) - failed_count - skipped_count
+    if failed_count:
+        overall_status = "failed"
+    elif skipped_count:
+        overall_status = "partial"
+    else:
+        overall_status = "passed"
     report = {
         "reportVersion": REPORT_VERSION,
         "validatorVersion": __version__,
         "ir": str(ir_path),
         "project": str(project_dir),
-        "passed": passed_count == len(checks),
-        "status": "passed" if passed_count == len(checks) else "failed",
+        "passed": overall_status == "passed",
+        "status": overall_status,
         "summary": {
             "total": len(checks),
             "passed": passed_count,
-            "failed": len(checks) - passed_count,
+            "failed": failed_count,
+            "skipped": skipped_count,
             "issueCount": sum(len(check["issues"]) for check in checks),
         },
         "checks": checks,
     }
     LOGGER.info(
-        "节点⑤校验完成 ir=%s project=%s passed=%s checks=%d/%d issueCount=%d durationMs=%.1f",
+        "节点⑤校验完成 ir=%s project=%s status=%s passed=%s checks=%d/%d skipped=%d issueCount=%d durationMs=%.1f",
         ir_path,
         project_dir,
+        report["status"],
         report["passed"],
         report["summary"]["passed"],
         report["summary"]["total"],
+        report["summary"]["skipped"],
         report["summary"]["issueCount"],
         (time.perf_counter() - started) * 1000,
     )
     for check in checks:
-        if not check["passed"]:
+        if check.get("status") == "skipped":
+            LOGGER.warning(
+                "校验项已跳过 id=%s name=%s reason=%s",
+                check.get("id"),
+                check.get("name"),
+                check.get("details", {}).get("skipped"),
+            )
+        elif not check["passed"]:
             LOGGER.warning(
                 "校验项未通过 id=%s name=%s issueCount=%d issues=%s",
                 check.get("id"),

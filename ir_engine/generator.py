@@ -1816,7 +1816,7 @@ def generate_project(
     output_dir = output_dir.resolve()
     started = time.perf_counter()
     LOGGER.info(
-        "节点④生成开始 ir=%s outputDir=%s phase=%s clean=%s profile=%s templateDirs=%s",
+        "节点④生成开始 ir=%s outputDir=%s phase=%s clean=%s profileRequested=%s templateDirs=%s",
         ir_path,
         output_dir,
         phase,

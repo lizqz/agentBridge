@@ -72,6 +72,7 @@ class AdapterWorkflowState(TypedDict, total=False):
     validationReport: dict[str, Any]
     validationReportPath: str
     validationPassed: bool
+    validationStatus: str
     status: str
     failureDetails: list[dict[str, Any]]
     events: Annotated[list[dict[str, Any]], operator.add]
@@ -122,7 +123,8 @@ def _validation_failures(report: dict[str, Any]) -> list[dict[str, Any]]:
             "issues": check.get("issues", []),
         }
         for check in report.get("checks", [])
-        if not check.get("passed")
+        if check.get("status") == "failed"
+        or (check.get("status") is None and not check.get("passed"))
     ]
 
 
@@ -324,17 +326,25 @@ def build_workflow(
         final_path = run_dir / "validation-report.json"
         _json_file(attempt_path, report)
         failures = _validation_failures(report)
+        overall_status = str(
+            report.get("status") or ("passed" if report.get("passed") else "failed")
+        )
+        # partial 表示没有失败项、但有检查被跳过（例如未找到 Maven 无法编译），
+        # 不应触发重新生成，交由前端展示“部分检查已跳过”。
+        succeeded = overall_status in {"passed", "partial"}
         return {
             "validationReport": report,
             "validationReportPath": _json_file(final_path, report),
-            "validationPassed": bool(report.get("passed")),
+            "validationPassed": succeeded,
+            "validationStatus": overall_status,
             "failureDetails": failures,
-            "status": "validated" if report.get("passed") else "retry_pending",
+            "status": "validated" if succeeded else "retry_pending",
             "events": _event(
                 "node5_validate",
-                "passed" if report.get("passed") else "failed",
+                overall_status,
                 generationAttempt=attempt,
                 issueCount=report.get("summary", {}).get("issueCount", 0),
+                skippedCount=report.get("summary", {}).get("skipped", 0),
             ),
         }
 

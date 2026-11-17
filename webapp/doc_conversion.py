@@ -9,6 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from ir_pipeline.document_format import describe_document_format, sniff_document_format
+
 LOGGER = logging.getLogger(__name__)
 
 CONVERSION_TIMEOUT_SECONDS = 120
@@ -98,8 +100,23 @@ def convert_doc_to_docx(doc_path: Path) -> Path:
     ``RuntimeError`` with an actionable message.
     """
     resolved = Path(doc_path).resolve()
-    if resolved.suffix.lower() != ".doc":
+    if resolved.suffix.lower() not in {".doc", ".docx"}:
         return resolved
+    kind = sniff_document_format(resolved)
+    if kind == "docx":
+        if resolved.suffix.lower() == ".docx":
+            return resolved
+        # 后缀是 .doc、内容却是 OOXML：直接按 docx 处理，省掉 LibreOffice 转换
+        target = resolved.with_suffix(".docx")
+        shutil.copy2(resolved, target)
+        LOGGER.info(
+            "doc 后缀但内容为 docx，已按 docx 处理 file=%s target=%s",
+            resolved,
+            target,
+        )
+        return target
+    if kind != "doc":
+        raise RuntimeError(describe_document_format(kind))
     binary = find_libreoffice()
     if binary is None:
         LOGGER.error(
