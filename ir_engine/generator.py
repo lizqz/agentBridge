@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
+import logging
+
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,12 +63,13 @@ from ir_engine.templating import TemplateEngine
 
 HERE = Path(__file__).resolve().parent
 TEMPLATE_DIR = HERE / "templates"
+LOGGER = logging.getLogger(__name__)
 OUTPUT_MARKER = ".ir-engine-output"
 MANIFEST_NAME = "generation-manifest.json"
 SCAFFOLD_MANIFEST = "scaffold-manifest.json"
 
 #: Version of the built-in template pack; bumped when base templates change.
-TEMPLATE_PACK_VERSION = "1"
+TEMPLATE_PACK_VERSION = "2"
 
 TARGET_TYPES: dict[str, tuple[str, str | None]] = {
     "STRING": ("String", None),
@@ -1153,6 +1156,7 @@ _SKELETON_IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/socket_SocketClient.java.tpl", "socket/SocketClient.java", "socket"),
     ("skeleton/socket_SocketFrameCodec.java.tpl", "socket/SocketFrameCodec.java", "socket"),
     ("skeleton/socket_SocketGatewayServer.java.tpl", "socket/SocketGatewayServer.java", "socket"),
+    ("skeleton/socket_SocketServer.java.tpl", "socket/SocketServer.java", "socket"),
     ("skeleton/socket_TransactionCodeRouter.java.tpl", "socket/TransactionCodeRouter.java", "socket"),
     ("skeleton/socket_TransactionHandler.java.tpl", "socket/TransactionHandler.java", "socket"),
     ("skeleton/utils_CodeMappingAdapter.java.tpl", "utils/CodeMappingAdapter.java", "utils"),
@@ -1185,6 +1189,132 @@ _SKELETON_DB_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
+    """Render socket assembly snippets from IR communications/artifacts.
+
+    ``string.Template`` cannot loop over transactions, so the generator passes
+    pre-rendered Java fragments to the skeleton templates. This keeps the
+    generated ``SocketConstruct``/``ApplicationConstruct`` aligned with the
+    actual transaction list instead of the removed ExampleQuery sample.
+    """
+    ir = ctx.ir
+    artifacts = {
+        item["transactionCode"]: item
+        for item in ir["generationDecisions"]["artifactNames"]
+    }
+    communications = [
+        item
+        for item in (ir.get("communications") or [])
+        if isinstance(item, dict) and item.get("entryType") == "SOCKET"
+    ]
+    communications.sort(
+        key=lambda item: str(
+            item.get("transactionCodes") or item.get("transactionCode") or ""
+        )
+    )
+
+    imports: list[str] = []
+    registrations: list[str] = []
+    for communication in communications:
+        raw_codes = communication.get("transactionCodes")
+        if isinstance(raw_codes, list):
+            transaction_codes = [str(item) for item in raw_codes if item]
+        else:
+            transaction_codes = [str(communication.get("transactionCode", ""))]
+        for transaction_code in transaction_codes:
+            artifact = artifacts.get(transaction_code)
+            if not artifact:
+                continue
+            base_package = ctx.project["basePackage"]
+            request_class = artifact["requestClassName"]
+            response_class = artifact["responseClassName"]
+            interact_class = artifact["interactClassName"]
+            manager_class = artifact["managerClassName"]
+            entry_class = artifact.get("entryClassName") or (
+                artifact["classBaseName"] + "SocketHandler"
+            )
+            api_method = artifact["apiMethodName"]
+            variable = (
+                artifact["classBaseName"][:1].lower()
+                + artifact["classBaseName"][1:]
+                + "SocketHandler"
+            )
+            imports.extend(
+                [
+                    f"import {base_package}.in.{request_class};",
+                    f"import {base_package}.out.{response_class};",
+                    f"import {base_package}.impl.{interact_class};",
+                    f"import {base_package}.manager.{manager_class};",
+                    f"import {base_package}.socket.{entry_class};",
+                ]
+            )
+            registrations.extend(
+                [
+                    f"        final {entry_class} {variable} = new {entry_class}(",
+                    f"                new {interact_class}(new {manager_class}()));",
+                    f"        router.register({java_string(transaction_code)}, new TransactionHandler() {{",
+                    "            @Override",
+                    "            public TransportResponse handle(TransportRequest request) {",
+                    f"                {request_class} body = envelopeCodec.decode(request.getBody(), {request_class}.class);",
+                    f"                {response_class} response = {variable}.{api_method}(body);",
+                    '                return new TransportResponse(null, "<response><JYDM>"',
+                    f"                        + {java_string(transaction_code)}",
+                    '                        + "</JYDM>" + envelopeCodec.encode(response)',
+                    '                        + "</response>");',
+                    "            }",
+                    "        });",
+                ]
+            )
+
+    fixed_length_bytes = 4
+    if communications:
+        socket = communications[0].get("socket") or {}
+        framing = socket.get("framing")
+        raw_length = socket.get("fixedLengthBytes")
+        if raw_length is None:
+            raw_length = socket.get("lengthHeaderBytes")
+        if raw_length is None:
+            raw_length = 8 if framing == "FIXED_LENGTH" else 4
+        try:
+            fixed_length_bytes = max(1, int(raw_length))
+        except (TypeError, ValueError):
+            fixed_length_bytes = 4
+
+    if communications:
+        first = communications[0]
+        message_format = str(first.get("messageFormat") or "XML")
+        charset = str(first.get("characterEncoding") or "UTF-8")
+        start_block = "\n".join(
+            [
+                "        RegionProfile profile = new RegionProfile();",
+                f"        profile.setRegionId({java_string('default')});",
+                f"        profile.setCharset({java_string(charset)});",
+                f"        profile.setMessageFormat({java_string(message_format)});",
+                '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
+                "        GeneratedCryptoBootstrap.initialize(profile);",
+                "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
+                "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
+                "                .register(new JsonMessageCodec())",
+                "                .register(new XmlMessageCodec());",
+                "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
+                f"                {java_string('default')}, registry,",
+                "                codecs.resolve(profile.getMessageFormat()));",
+                "        int port = Integer.parseInt(",
+                '                System.getProperty("adapter.socket.port", "9000"));',
+                "        new SocketServer(port).start(gateway);",
+            ]
+        )
+    else:
+        start_block = "        // 当前 IR 未声明 SOCKET 入口。"
+
+    return {
+        "fixed_length_bytes": str(fixed_length_bytes),
+        "socket_imports": "\n".join(imports),
+        "socket_registrations": "\n".join(registrations),
+        "socket_start_block": start_block,
+    }
+
+
 def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     """Emit the three-module skeleton infrastructure (boot, config, esb, excep,
     filter, impl, job, manager, socket, utils, ws/cxf, plus db and resources).
@@ -1208,19 +1338,16 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     db_resources_dir = ctx.output_dir / db_module / "src/main/resources"
 
     written: list[str] = []
+    socket_values = _socket_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
         target = impl_java_root / Path(*relative_posix.split("/"))
-        ctx.writer.write(
-            target,
-            ctx.engine.render(
-                template_name,
-                {
-                    "base_package": base_package,
-                    "package": f"{base_package}.{package_suffix}",
-                },
-            ),
-        )
+        values = {
+            "base_package": base_package,
+            "package": f"{base_package}.{package_suffix}",
+        }
+        values.update(socket_values)
+        ctx.writer.write(target, ctx.engine.render(template_name, values))
         written.append(target.relative_to(ctx.output_dir).as_posix())
 
     impl_resource_contents = {
@@ -1417,13 +1544,7 @@ def _resolve_profile(
     ir_profile = ir.get("generationDecisions", {}).get(
         "emitterProfile", DEFAULT_PROFILE_NAME
     )
-    # 旧的 complete-ir.json 可能硬编码为 plain-java；根据 communications 自动纠正。
-    comms = ir.get("communications", [])
-    has_http = any(
-        isinstance(c, dict) and c.get("entryType") == "HTTP" for c in comms
-    )
-    if has_http and ir_profile != "spring-boot":
-        return get_profile("spring-boot")
+    # 显式 profile 优先；默认 plain-java，HTTP 的 spring-boot 由决策阶段写入。
     return get_profile(ir_profile)
 
 
@@ -1648,6 +1769,27 @@ def emit_project(
     return _finalize_manifest(ctx)
 
 
+def _log_generation_finished(
+    manifest: dict[str, Any],
+    output_dir: Path,
+    phase: str,
+    started: float,
+) -> None:
+    files = manifest.get("files", {})
+    LOGGER.info(
+        "节点④生成完成 phase=%s outputDir=%s files=%d profile=%s transactions=%d "
+        "codeTables=%d seams=%d durationMs=%.1f",
+        phase,
+        output_dir,
+        len(files) if isinstance(files, dict) else "-",
+        manifest.get("emitterProfile", "plain-java"),
+        len(manifest.get("transactions", [])),
+        len(manifest.get("codeTables", [])),
+        len(manifest.get("adaptationSeams", [])),
+        (time.perf_counter() - started) * 1000,
+    )
+
+
 def generate_project(
     ir_path: Path,
     output_dir: Path,
@@ -1672,9 +1814,19 @@ def generate_project(
         raise ValueError(f"unknown phase: {phase}")
     ir_path = ir_path.resolve()
     output_dir = output_dir.resolve()
+    started = time.perf_counter()
+    LOGGER.info(
+        "节点④生成开始 ir=%s outputDir=%s phase=%s clean=%s profile=%s templateDirs=%s",
+        ir_path,
+        output_dir,
+        phase,
+        clean,
+        profile if isinstance(profile, str) else getattr(profile, "name", profile),
+        template_dirs,
+    )
 
     if phase == "scaffold":
-        return scaffold_project(
+        manifest = scaffold_project(
             ir_path,
             output_dir,
             schema_path,
@@ -1682,9 +1834,11 @@ def generate_project(
             profile=profile,
             template_dirs=template_dirs,
         )
+        _log_generation_finished(manifest, output_dir, phase, started)
+        return manifest
 
     if phase in {"emit", "upgrade"}:
-        return emit_project(
+        manifest = emit_project(
             ir_path,
             output_dir,
             schema_path,
@@ -1693,6 +1847,8 @@ def generate_project(
             post_processor=post_processor,
             formatter_argv=formatter_argv,
         )
+        _log_generation_finished(manifest, output_dir, phase, started)
+        return manifest
 
     # phase == "all"
     scaffold_project(
@@ -1703,7 +1859,7 @@ def generate_project(
         profile=profile,
         template_dirs=template_dirs,
     )
-    return emit_project(
+    manifest = emit_project(
         ir_path,
         output_dir,
         schema_path,
@@ -1712,6 +1868,8 @@ def generate_project(
         post_processor=post_processor,
         formatter_argv=formatter_argv,
     )
+    _log_generation_finished(manifest, output_dir, phase, started)
+    return manifest
 
 
 def upgrade_project(

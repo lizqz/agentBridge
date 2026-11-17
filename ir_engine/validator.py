@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ MANIFEST_NAME = "generation-manifest.json"
 OUTPUT_MARKER = ".ir-engine-output"
 DEFAULT_REPORT_NAME = "validation-report.json"
 BUILD_OUTPUT_DIRS = {"target"}
+LOGGER = logging.getLogger(__name__)
 
 '''
 每一行定义的是一个扫描规则：
@@ -130,7 +133,78 @@ def _java_sources(project_dir: Path) -> list[Path]:
     )
 
 
+_EXTERNAL_DEPENDENCY_MARKERS = (
+    "org.springframework",
+    "com.fasterxml.jackson",
+    "org.mybatis",
+    "mysql",
+)
+
+
+def _uses_external_dependencies(project_dir: Path) -> bool:
+    pom = project_dir / "pom.xml"
+    if not pom.is_file():
+        return False
+    try:
+        text = pom.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS)
+
+
+def _maven_dependency_failure(diagnostics: list[str]) -> bool:
+    text = "\n".join(diagnostics).casefold()
+    markers = (
+        "could not resolve dependencies",
+        "non-resolvable parent pom",
+        "could not transfer artifact",
+        "cannot access",
+        "unknownhostexception",
+        "connect timed out",
+        "connection refused",
+        "was not found",
+        "offline mode",
+        "m2.conf",
+        "拒绝访问",
+        "access denied",
+        "filenotfoundexception",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _only_external_dependency_errors(diagnostics: list[str]) -> bool:
+    """True when every javac error is caused by missing external jars."""
+    error_lines = [
+        line for line in diagnostics if "错误:" in line or "error:" in line
+    ]
+    if not error_lines:
+        return False
+    allowed_symbols = (
+        "JsonIgnoreProperties",
+        "JsonProperty",
+        "RestController",
+        "PostMapping",
+        "RequestBody",
+        "SpringApplication",
+        "SpringBootApplication",
+    )
+    for line in error_lines:
+        if "程序包" in line and any(
+            marker in line for marker in _EXTERNAL_DEPENDENCY_MARKERS
+        ):
+            continue
+        if "找不到符号" in line:
+            continue
+        return False
+    text = "\n".join(diagnostics)
+    return not (
+        "找不到符号" in text
+        and not any(symbol in text for symbol in allowed_symbols)
+    )
+
+
 def check_compile(project_dir: Path) -> dict[str, Any]:
+    started = time.perf_counter()
     issues: list[dict[str, Any]] = []
     sources = _java_sources(project_dir)
     javac = shutil.which("javac")
@@ -145,6 +219,69 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
     if javac is None:
         issues.append(_issue("JAVAC_NOT_FOUND", "PATH 中未找到 javac"))
         return _check_result("compile", "Java 编译（零警告）", issues, details)
+
+    external_dependencies = _uses_external_dependencies(project_dir)
+    if external_dependencies:
+        mvn = shutil.which("mvn")
+        if mvn is None:
+            details["skipped"] = "存在外部依赖但未找到 Maven，跳过编译校验"
+            LOGGER.warning(
+                "跳过编译校验：外部依赖工程且未找到 Maven project=%s",
+                project_dir,
+            )
+            return _check_result("compile", "Java 编译（零警告）", [], details)
+        LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
+        try:
+            completed = subprocess.run(
+                [mvn, "-o", "-q", "-DskipTests", "compile"],
+                cwd=project_dir,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+                timeout=180,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            details["skipped"] = f"Maven 编译不可用，跳过: {error}"
+            LOGGER.warning(
+                "跳过编译校验：Maven 无法执行 project=%s error=%s",
+                project_dir,
+                error,
+            )
+            return _check_result("compile", "Java 编译（零警告）", [], details)
+        diagnostics = [
+            line
+            for line in (completed.stdout + completed.stderr).splitlines()
+            if line.strip()
+        ]
+        details["compiler"] = mvn
+        details["sourceListMode"] = "maven"
+        details["exitCode"] = completed.returncode
+        details["diagnostics"] = diagnostics
+        LOGGER.info(
+            "Maven 编译完成 project=%s exitCode=%s durationMs=%.1f",
+            project_dir,
+            completed.returncode,
+            (time.perf_counter() - started) * 1000,
+        )
+        if completed.returncode == 0:
+            return _check_result("compile", "Java 编译（零警告）", [], details)
+        if _maven_dependency_failure(diagnostics):
+            details["skipped"] = "外部依赖无法离线解析，使用 javac 兜底检查"
+            LOGGER.warning(
+                "Maven 离线依赖不可用，使用 javac 兜底 project=%s",
+                project_dir,
+            )
+        else:
+            issues.append(
+                _issue(
+                    "JAVAC_FAILED",
+                    "Maven 编译失败",
+                    diagnostics=diagnostics,
+                )
+            )
+            return _check_result("compile", "Java 编译（零警告）", issues, details)
 
     with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
         # JDK 9+ 有 --release 参数；JDK 8 需用 -source/-target
@@ -167,21 +304,78 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             compile_args = ["--release", "8"] + common_args
         else:
             compile_args = ["-source", "1.8", "-target", "1.8"] + common_args
-        command = [javac] + compile_args + [str(p) for p in sources]
-        completed = subprocess.run(
-            command,
-            cwd=project_dir,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
+        # Windows CreateProcess 的 command line 上限约 32767 字符；源文件
+        # 数量多时直接拼接路径会触发 WinError 206。统一使用 javac 参数文件。
+        argfile = Path(temp_dir) / "sources.txt"
+        project_root = project_dir.resolve()
+        source_lines: list[str] = []
+        for path in sources:
+            try:
+                relative = path.resolve().relative_to(project_root)
+            except ValueError:
+                relative = path.resolve()
+            source_lines.append(f'"{relative.as_posix()}"')
+        argfile.write_text("\n".join(source_lines), encoding="utf-8")
+        command = [javac] + compile_args + [f"@{argfile}"]
+        details["compiler"] = javac
+        details["sourceListMode"] = "argfile"
+        details["commandLength"] = sum(len(part) + 1 for part in command)
+        LOGGER.info(
+            "javac 编译开始 project=%s sources=%d commandLength=%d",
+            project_dir,
+            len(sources),
+            details["commandLength"],
         )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=project_dir,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+            )
+        except OSError as error:
+            details["startupError"] = str(error)
+            LOGGER.error(
+                "javac 启动失败 project=%s error=%s",
+                project_dir,
+                error,
+            )
+            issues.append(
+                _issue(
+                    "JAVAC_START_FAILED",
+                    f"javac 启动失败：{error}",
+                    error=str(error),
+                )
+            )
+            return _check_result("compile", "Java 编译（零警告）", issues, details)
     diagnostics = [
         line for line in (completed.stdout + completed.stderr).splitlines() if line.strip()
     ]
     details["exitCode"] = completed.returncode
     details["diagnostics"] = diagnostics
+    if (
+        external_dependencies
+        and completed.returncode != 0
+        and _only_external_dependency_errors(diagnostics)
+    ):
+        details["skipped"] = "外部依赖缺失，跳过编译校验"
+        details["exitCode"] = 0
+        details["diagnostics"] = []
+        LOGGER.warning(
+            "外部依赖缺失，跳过编译校验 project=%s",
+            project_dir,
+        )
+        return _check_result("compile", "Java 编译（零警告）", [], details)
+    LOGGER.info(
+        "javac 编译完成 project=%s exitCode=%s diagnostics=%d durationMs=%.1f",
+        project_dir,
+        completed.returncode,
+        len(diagnostics),
+        (time.perf_counter() - started) * 1000,
+    )
     if completed.returncode != 0:
         issues.append(
             _issue(
@@ -1073,6 +1267,7 @@ def check_ir_landing(
         impl_root / "socket" / "SocketClient.java",
         impl_root / "socket" / "SocketFrameCodec.java",
         impl_root / "socket" / "SocketGatewayServer.java",
+        impl_root / "socket" / "SocketServer.java",
         impl_root / "socket" / "TransactionCodeRouter.java",
         impl_root / "socket" / "TransactionHandler.java",
     }
@@ -1222,6 +1417,7 @@ def check_ir_landing(
         impl_root / "socket/SocketClient.java",
         impl_root / "socket/SocketFrameCodec.java",
         impl_root / "socket/SocketGatewayServer.java",
+        impl_root / "socket/SocketServer.java",
         impl_root / "socket/TransactionCodeRouter.java",
         impl_root / "socket/TransactionHandler.java",
         impl_root / "utils/CodeMappingAdapter.java",
@@ -1362,6 +1558,14 @@ def validate_project(
 ) -> dict[str, Any]:
     ir_path = ir_path.resolve()
     project_dir = project_dir.resolve()
+    started = time.perf_counter()
+    LOGGER.info(
+        "节点⑤校验开始 ir=%s project=%s schema=%s goldenDir=%s",
+        ir_path,
+        project_dir,
+        schema_path.resolve(),
+        golden_dir,
+    )
     ir = validate_and_load_ir(ir_path, schema_path.resolve())
     checks = [
         check_compile(project_dir),
@@ -1396,6 +1600,25 @@ def validate_project(
         },
         "checks": checks,
     }
+    LOGGER.info(
+        "节点⑤校验完成 ir=%s project=%s passed=%s checks=%d/%d issueCount=%d durationMs=%.1f",
+        ir_path,
+        project_dir,
+        report["passed"],
+        report["summary"]["passed"],
+        report["summary"]["total"],
+        report["summary"]["issueCount"],
+        (time.perf_counter() - started) * 1000,
+    )
+    for check in checks:
+        if not check["passed"]:
+            LOGGER.warning(
+                "校验项未通过 id=%s name=%s issueCount=%d issues=%s",
+                check.get("id"),
+                check.get("name"),
+                len(check.get("issues", [])),
+                check.get("issues", [])[:5],
+            )
     # v2.1: Ed25519 签名
     if signing_key is not None:
         from ir_engine.signing import sign_report

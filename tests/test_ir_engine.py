@@ -482,7 +482,7 @@ class IrTemplateEngineTests(unittest.TestCase):
             / "gjjadapter-service-impl"
             / "src/main/resources/application.properties"
         )
-        resource.parent.mkdir(parents=True)
+        resource.parent.mkdir(parents=True, exist_ok=True)
         resource.write_text(
             "key=U3VzcGVjdGVkS2V5TWF0ZXJpYWxGb3JWYWxpZGF0b3JUZXN0MTIzNDU2Nzg5MA==\n",
             encoding="utf-8",

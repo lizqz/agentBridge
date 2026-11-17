@@ -6,8 +6,10 @@ import argparse
 import copy
 import hashlib
 import json
+import logging
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from core.llm import LLMResponse, call_chat_completion, parse_llm_content
+from core.logging_setup import format_payload
 from ir.validate_ir import check_crypto_literals
 from ir_engine.common import DEFAULT_SCHEMA, write_text
 from ir_pipeline import __version__
@@ -32,6 +35,7 @@ from ir_pipeline.validation import (
 )
 
 LLMCallable = Callable[[list[dict[str, str]]], Any]
+LOGGER = logging.getLogger(__name__)
 
 _LABELED_TRANSACTION_RE = re.compile(
     r"(?:交易|接口|服务)\s*(?:代码|编码|编号|码)\s*[:：]?\s*"
@@ -92,7 +96,9 @@ type 目前只输出 {\"documentType\": \"文档原始类型\"}；targetType 由
 - 字节数组、二进制、BYTES、BINARY -> BINARY（Java byte[]）
 - 数组、列表、ARRAY、LIST -> ARRAY；对象、JSON、OBJECT、MAP -> OBJECT
 - 无法确定时使用 STRING（Java String），不要返回 null 或省略 targetType。
-字段名保持文档原始大小写。required 必须是 JSON 布尔值。""",
+字段名保持文档原始大小写；如果表中有英文字段标识列（如英文名、Field Name、元素名、
+节点属性），name 取该英文标识，中文含义写入 description；如果只有中文名称，name
+保留中文原文，由决策阶段统一映射为合法 Java 字段名。required 必须是 JSON 布尔值。""",
     "codeTables": """只抽取码值表。输出 JSON 对象且顶层只能有 codeTables。
 每张表严格包含 codeSetId、dimensionName、dimensionDescription、codeSetRole、scope、
 transactionCodes、values；values 每项只能有 code 和 meaning。标识、角色和作用域必须
@@ -759,11 +765,16 @@ def _field_level_and_name(raw_name: Any) -> tuple[int, str]:
     ellipsis = _ELLIPSIS_PREFIX_RE.match(stripped)
     if ellipsis:
         token = ellipsis.group(0)
-        if "…" in token:
-            level += max(1, token.count("…"))
-        elif len(token) >= 2:
-            level += max(1, len(token) // 3)
-        stripped = stripped[ellipsis.end():]
+        remaining = stripped[ellipsis.end():].strip()
+        # “……DATA” 是加密业务数据体标记，不是嵌套层级（仅匹配大写字面量）
+        if remaining == "DATA":
+            stripped = remaining
+        else:
+            if "…" in token:
+                level += max(1, token.count("…"))
+            elif len(token) >= 2:
+                level += max(1, len(token) // 3)
+            stripped = stripped[ellipsis.end():]
     tree = _TREE_PREFIX_RE.match(stripped)
     if tree:
         level += max(1, len(tree.group(0)) // 2)
@@ -1592,6 +1603,14 @@ class NarrowTaskRunner:
         for attempt in range(1, self.max_attempts + 1):
             errors: list[str] = []
             response_sha256 = None
+            started = time.perf_counter()
+            LOGGER.info(
+                "提取任务开始 task=%s attempt=%d/%d previousErrors=%d",
+                task_id,
+                attempt,
+                self.max_attempts,
+                len(previous_errors),
+            )
             try:
                 response = _as_llm_response(
                     self.llm_callable(
@@ -1638,9 +1657,32 @@ class NarrowTaskRunner:
                     response_sha256=response_sha256,
                 )
             )
+            duration_ms = (time.perf_counter() - started) * 1000
             if not errors:
+                LOGGER.info(
+                    "提取任务通过 task=%s attempt=%d/%d durationMs=%.1f responseSha256=%s",
+                    task_id,
+                    attempt,
+                    self.max_attempts,
+                    duration_ms,
+                    (response_sha256 or "-")[:16],
+                )
                 return transformed, []
+            LOGGER.warning(
+                "提取任务失败 task=%s attempt=%d/%d durationMs=%.1f errors=%s",
+                task_id,
+                attempt,
+                self.max_attempts,
+                duration_ms,
+                format_payload(errors, max_chars=2000),
+            )
             previous_errors = errors
+        LOGGER.error(
+            "提取任务重试耗尽 task=%s attempts=%d finalErrors=%s",
+            task_id,
+            self.max_attempts,
+            format_payload(previous_errors, max_chars=2000),
+        )
         return None, previous_errors
 
 
@@ -1655,6 +1697,16 @@ def extract_document_to_ir(
 ) -> dict[str, Any]:
     evidence = load_document_evidence(document_path)
     source_sha256 = hashlib.sha256(Path(document_path).resolve().read_bytes()).hexdigest()
+    document_file = Path(document_path).resolve()
+    LOGGER.info(
+        "节点①提取开始 document=%s sizeBytes=%s maxAttempts=%d scanSemanticConsistency=%s resume=%s",
+        document_file,
+        document_file.stat().st_size if document_file.is_file() else "-",
+        max_attempts,
+        scan_semantic_consistency,
+        bool(resume_artifact),
+    )
+    started = time.perf_counter()
     if not _has_interface_evidence(evidence):
         reason = (
             "文档中未发现可用于接口规范提取的交易码、字段表、请求/响应报文或服务端点；"
@@ -1674,6 +1726,12 @@ def extract_document_to_ir(
             "cryptography": {},
             "communications": [],
         }
+        LOGGER.warning(
+            "节点①未发现接口证据 document=%s durationMs=%.1f reason=%s",
+            document_file,
+            (time.perf_counter() - started) * 1000,
+            reason,
+        )
         return {
             "artifactVersion": __version__,
             "stage": "NODE_1_EXTRACTION",
@@ -2051,6 +2109,19 @@ def extract_document_to_ir(
         )
         consistency_findings.extend(semantic_findings)
 
+    LOGGER.info(
+        "节点①提取完成 document=%s complete=%s transactions=%d fieldTables=%d "
+        "codeTables=%d pending=%d consistencyFindings=%d taskTraces=%d durationMs=%.1f",
+        document_file,
+        not pending,
+        len(transactions),
+        len(field_tables),
+        len(code_tables),
+        len(pending),
+        len(consistency_findings),
+        len(runner.traces),
+        (time.perf_counter() - started) * 1000,
+    )
     return {
         "artifactVersion": __version__,
         "stage": "NODE_1_EXTRACTION",

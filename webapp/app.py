@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 import shutil
 import sys
@@ -18,6 +19,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+LOGGER = logging.getLogger(__name__)
+
 from core import (
     align_code_values,
     evaluate_alignment,
@@ -29,6 +32,7 @@ from core import (
 )
 from core.config import load_project_env
 from core.llm import call_chat_completion, get_llm_settings
+from core.logging_setup import configure_logging
 from ir_agent.workflow import (
     WorkflowServices,
     WorkflowSession,
@@ -3597,6 +3601,7 @@ def _run_unified_extraction(
             *rendered_evidence,
         )
     except Exception as error:  # noqa: BLE001 - surface provider and extraction errors
+        LOGGER.exception("Gradio 节点①提取失败")
         yield (
             "",
             f"**节点①失败：** {error}",
@@ -4215,6 +4220,7 @@ def _continue_unified_workflow(
             gr.update(open=False),
         )
     except Exception as error:  # noqa: BLE001 - keep the browser as the sole error surface
+        LOGGER.exception("Gradio 工作流执行失败")
         yield (
             f"**工作流失败：** {error}",
             hidden,
@@ -6373,5 +6379,8 @@ def build_app() -> gr.Blocks:
 
 
 if __name__ == "__main__":
+    load_project_env()
+    configure_logging()
     get_llm_settings()
+    LOGGER.info("Gradio 调试界面启动")
     build_app().queue().launch()

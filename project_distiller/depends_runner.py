@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import time
 import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -16,6 +18,8 @@ from typing import Any
 
 from .errors import DependsEnvironmentError, DependsExecutionError, DependsOutputError
 from .models import DependencyEdge, JavaClass
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_DEPENDS_JAR = Path(__file__).resolve().parent / "vendor/depends/depends-0.9.7.jar"
 DEFAULT_DEPENDS_SHA256 = "004b232f258b15a85195accb37905a339a01de7b99ea5029be3fc0ea8d3664e7"
@@ -89,6 +93,15 @@ class DependsRunner:
         java_executable = self._validate_environment()
         graphs: dict[str, dict[str, Any]] = {}
         logs: dict[str, str] = {}
+        started = time.perf_counter()
+        LOGGER.info(
+            "Depends 依赖图分析开始 projectRoot=%s outputDir=%s sources=%d java=%s jar=%s",
+            source_root,
+            output_root,
+            len(inventory),
+            java_executable,
+            self.jar_path,
+        )
         for granularity in ("file", "structure"):
             if progress_callback is not None:
                 progress_callback(granularity, "start")
@@ -103,7 +116,7 @@ class DependsRunner:
             if progress_callback is not None:
                 progress_callback(granularity, "complete")
 
-        return normalize_graphs(
+        result = normalize_graphs(
             source_root,
             inventory,
             graphs["file"],
@@ -111,6 +124,14 @@ class DependsRunner:
             self.minimum_coverage,
             logs,
         )
+        LOGGER.info(
+            "Depends 依赖图分析完成 projectRoot=%s classes=%d edges=%d durationMs=%.1f",
+            source_root,
+            len(result.classes),
+            len(result.edges),
+            (time.perf_counter() - started) * 1000,
+        )
+        return result
 
     def _validate_environment(self) -> str:
         java_executable = shutil.which(self.java_command)
@@ -194,6 +215,13 @@ class DependsRunner:
             output_name,
         ]
         try:
+            started = time.perf_counter()
+            LOGGER.info(
+                "Depends 子进程开始 granularity=%s timeoutSeconds=%d jar=%s",
+                granularity,
+                self.timeout_seconds,
+                self.jar_path,
+            )
             completed = subprocess.run(
                 command,
                 capture_output=True,
@@ -203,19 +231,37 @@ class DependsRunner:
                 cwd=source_root,
             )
         except subprocess.TimeoutExpired as exc:
+            LOGGER.error(
+                "Depends 子进程超时 granularity=%s timeoutSeconds=%d",
+                granularity,
+                self.timeout_seconds,
+            )
             raise DependsExecutionError(
                 f"Depends {granularity} 图解析超时（{self.timeout_seconds} 秒）。"
             ) from exc
         except OSError as exc:
+            LOGGER.error("Depends 子进程启动失败 granularity=%s error=%s", granularity, exc)
             raise DependsExecutionError(f"无法启动 Depends：{exc}") from exc
 
         log = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
         if completed.returncode != 0:
+            LOGGER.error(
+                "Depends 子进程失败 granularity=%s returnCode=%s durationMs=%.1f logTail=%s",
+                granularity,
+                completed.returncode,
+                (time.perf_counter() - started) * 1000,
+                _bounded_log(log),
+            )
             raise DependsExecutionError(
                 f"Depends {granularity} 图解析失败（退出码 {completed.returncode}）："
                 f"\n{_bounded_log(log)}"
             )
         if PROBLEM_LOG_RE.search(log):
+            LOGGER.error(
+                "Depends 子进程日志出现错误 granularity=%s logTail=%s",
+                granularity,
+                _bounded_log(log),
+            )
             raise DependsExecutionError(
                 f"Depends {granularity} 图日志中出现解析错误，已停止生成空结果："
                 f"\n{_bounded_log(log)}"
@@ -223,6 +269,13 @@ class DependsRunner:
 
         output_path = output_root / f"{output_name}-{granularity}.json"
         graph = load_and_validate_graph(output_path, granularity)
+        LOGGER.info(
+            "Depends 子进程完成 granularity=%s durationMs=%.1f logChars=%d output=%s",
+            granularity,
+            (time.perf_counter() - started) * 1000,
+            len(log),
+            output_path,
+        )
         return graph, log
 
 

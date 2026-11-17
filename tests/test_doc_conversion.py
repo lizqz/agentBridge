@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import copy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from docx import Document
 from fastapi.testclient import TestClient
 
-from docx import Document
 from webapp.api import create_app
-from webapp.doc_conversion import convert_doc_to_docx
+from webapp.doc_conversion import convert_doc_to_docx, find_libreoffice
 
 
 class ConvertDocToDocxTests(unittest.TestCase):
@@ -22,11 +23,26 @@ class ConvertDocToDocxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "legacy.doc"
             source.write_bytes(b"legacy-doc-bytes")
-            with patch("webapp.doc_conversion.shutil.which", return_value=None):
-                with self.assertRaisesRegex(
-                    RuntimeError, "LibreOffice.*另存为 .docx"
-                ):
-                    convert_doc_to_docx(source)
+            with (
+                patch("webapp.doc_conversion.find_libreoffice", return_value=None),
+                self.assertLogs("webapp.doc_conversion", level="ERROR") as captured,
+                self.assertRaisesRegex(RuntimeError, "LibreOffice.*另存为 .docx"),
+            ):
+                convert_doc_to_docx(source)
+            self.assertIn("未找到 LibreOffice", "\n".join(captured.output))
+
+    def test_env_override_is_preferred(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "soffice.exe"
+            binary.write_bytes(b"")
+            with (
+                patch.dict("os.environ", {"LIBREOFFICE_PATH": str(binary)}),
+                patch(
+                    "webapp.doc_conversion.shutil.which",
+                    return_value="/usr/bin/soffice",
+                ),
+            ):
+                self.assertEqual(binary, find_libreoffice())
 
     def test_successful_conversion_returns_generated_docx(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -39,7 +55,7 @@ class ConvertDocToDocxTests(unittest.TestCase):
                 return type("Result", (), {"returncode": 0, "stderr": "", "stdout": ""})()
 
             with (
-                patch("webapp.doc_conversion.shutil.which", return_value="/usr/bin/soffice"),
+                patch("webapp.doc_conversion.find_libreoffice", return_value=Path("/usr/bin/soffice")),
                 patch("webapp.doc_conversion.subprocess.run", side_effect=fake_run),
             ):
                 converted = convert_doc_to_docx(source)
@@ -53,11 +69,11 @@ class ConvertDocToDocxTests(unittest.TestCase):
             source.write_bytes(b"broken")
             result = type("Result", (), {"returncode": 1, "stderr": "boom", "stdout": ""})()
             with (
-                patch("webapp.doc_conversion.shutil.which", return_value="/usr/bin/soffice"),
+                patch("webapp.doc_conversion.find_libreoffice", return_value=Path("/usr/bin/soffice")),
                 patch("webapp.doc_conversion.subprocess.run", return_value=result),
+                self.assertRaisesRegex(RuntimeError, "boom"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "boom"):
-                    convert_doc_to_docx(source)
+                convert_doc_to_docx(source)
 
     def test_missing_output_after_conversion_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -65,11 +81,37 @@ class ConvertDocToDocxTests(unittest.TestCase):
             source.write_bytes(b"empty")
             result = type("Result", (), {"returncode": 0, "stderr": "", "stdout": ""})()
             with (
-                patch("webapp.doc_conversion.shutil.which", return_value="/usr/bin/soffice"),
+                patch("webapp.doc_conversion.find_libreoffice", return_value=Path("/usr/bin/soffice")),
                 patch("webapp.doc_conversion.subprocess.run", return_value=result),
+                self.assertRaisesRegex(RuntimeError, "未生成 .docx"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "未生成 .docx"):
-                    convert_doc_to_docx(source)
+                convert_doc_to_docx(source)
+
+    def test_conversion_timeout_is_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "slow.doc"
+            source.write_bytes(b"slow")
+            timeout = subprocess.TimeoutExpired(cmd="soffice", timeout=120)
+            with (
+                patch("webapp.doc_conversion.find_libreoffice", return_value=Path("/usr/bin/soffice")),
+                patch("webapp.doc_conversion.subprocess.run", side_effect=timeout),
+                self.assertRaisesRegex(RuntimeError, "超时"),
+            ):
+                convert_doc_to_docx(source)
+
+    def test_conversion_start_failure_is_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "unstartable.doc"
+            source.write_bytes(b"x")
+            with (
+                patch("webapp.doc_conversion.find_libreoffice", return_value=Path("/usr/bin/soffice")),
+                patch(
+                    "webapp.doc_conversion.subprocess.run",
+                    side_effect=OSError("permission denied"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "无法启动 LibreOffice"),
+            ):
+                convert_doc_to_docx(source)
 
 
 class ApiDocUploadTests(unittest.TestCase):

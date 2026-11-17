@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,6 +14,9 @@ from openai import OpenAI, OpenAIError
 
 from .config import PROJECT_ENV_FILE, load_project_env
 from .dataio import DataFormatError, parse_json_document
+from .logging_setup import format_payload, redact_for_log
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
@@ -140,6 +145,21 @@ def parse_llm_content(content: str) -> LLMResponse:
         )
 
 
+def _log_llm_payloads(logger: logging.Logger, messages: list[dict[str, str]]) -> None:
+    from .logging_setup import LoggingOptions
+
+    if not (
+        logger.isEnabledFor(logging.DEBUG)
+        or LoggingOptions.from_environment().llm_messages
+    ):
+        return
+    payload = [
+        {"role": message.get("role"), "content": message.get("content")}
+        for message in messages
+    ]
+    logger.debug("LLM 请求消息 payload=%s", format_payload(payload))
+
+
 def call_chat_completion(
     messages: list[dict[str, str]],
     *,
@@ -148,6 +168,17 @@ def call_chat_completion(
 ) -> LLMResponse:
     """Call an OpenAI-compatible Chat Completions endpoint."""
     settings = get_llm_settings(api_key=api_key, timeout=timeout)
+    request_chars = sum(len(str(message.get("content", ""))) for message in messages)
+    LOGGER.info(
+        "LLM 请求开始 model=%s baseUrl=%s messages=%d chars=%d timeout=%.1fs",
+        settings.model,
+        settings.base_url,
+        len(messages),
+        request_chars,
+        settings.timeout,
+    )
+    _log_llm_payloads(LOGGER, messages)
+    started = time.perf_counter()
     try:
         client = OpenAI(
             api_key=settings.api_key,
@@ -168,8 +199,42 @@ def call_chat_completion(
         TypeError,
         ValueError,
     ) as error:
+        LOGGER.error(
+            "LLM 请求失败 model=%s durationMs=%.1f errorType=%s error=%s",
+            settings.model,
+            (time.perf_counter() - started) * 1000,
+            type(error).__name__,
+            redact_for_log(str(error)),
+        )
         raise LLMRequestError(f"LLM 请求失败：{error}") from error
 
+    duration_ms = (time.perf_counter() - started) * 1000
+    usage = getattr(completion, "usage", None)
+    LOGGER.info(
+        "LLM 请求完成 model=%s durationMs=%.1f responseChars=%d promptTokens=%s completionTokens=%s",
+        settings.model,
+        duration_ms,
+        len(content) if isinstance(content, str) else -1,
+        getattr(usage, "prompt_tokens", None),
+        getattr(usage, "completion_tokens", None),
+    )
+
     if not isinstance(content, str):
+        LOGGER.error("LLM 返回内容不是文本 model=%s contentType=%s", settings.model, type(content).__name__)
         raise LLMRequestError("LLM 返回的 message.content 不是文本")
-    return parse_llm_content(content)
+    response = parse_llm_content(content)
+    if response.parse_error:
+        LOGGER.warning(
+            "LLM 响应 JSON 解析失败 model=%s durationMs=%.1f responseChars=%d error=%s",
+            settings.model,
+            duration_ms,
+            len(content),
+            response.parse_error,
+        )
+    else:
+        LOGGER.debug(
+            "LLM 响应内容 model=%s payload=%s",
+            settings.model,
+            format_payload(response.data),
+        )
+    return response

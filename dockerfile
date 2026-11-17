@@ -55,7 +55,8 @@ ENV VIRTUAL_ENV=/opt/venv \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    PORT=8000
+    PORT=8000 \
+    LOG_DIR=/app/generated/logs
 
 WORKDIR /app
 
@@ -96,4 +97,4 @@ USER appuser
 EXPOSE 8000
 
 # 覆盖 api.py 里硬编码的 host=127.0.0.1，容器内需绑定 0.0.0.0
-CMD ["uvicorn", "webapp.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "webapp.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

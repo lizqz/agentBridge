@@ -19,6 +19,17 @@ def load_project_env(env_file: Path | None = None) -> bool:
         "LLM_MODEL",
         "LLM_TIMEOUT",
         "DEEPSEEK_API_KEY",
+        "LOG_LEVEL",
+        "LOG_DIR",
+        "LOG_FILE_NAME",
+        "LOG_FILE_ENABLED",
+        "LOG_MAX_BYTES",
+        "LOG_BACKUP_COUNT",
+        "LOG_HTTP_BODY",
+        "LOG_HTTP_MAX_CAPTURE_BYTES",
+        "LOG_PAYLOAD_MAX_CHARS",
+        "LOG_LLM_MESSAGES",
+        "LIBREOFFICE_PATH",
     ):
         if name in os.environ and not os.environ[name].strip():
             os.environ.pop(name)

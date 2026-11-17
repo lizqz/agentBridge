@@ -86,29 +86,55 @@ HTTP controller / Socket gateway
 
 ## 技术栈占位
 
-父 POM 说明了待接入的 Dubbo、行内父框架、配置中心、分布式任务、MyBatis、DB2/MySQL、CXF、限流、Redis 和国密库。当前不声明虚构版本，源码只依赖 JDK 8；接入时应使用行内制品库批准的坐标和版本。
+工程为标准 Spring Boot 风格：根 POM 以 `spring-boot-dependencies`（2.7.x，兼容 Java 8 的最后主线）统一管理版本，`gjjadapter-service-impl` 引入 `spring-boot-starter` 与 `spring-boot-starter-web` 并配置 `spring-boot-maven-plugin`，`gjjadapter-db` 引入 `mybatis`。接入时应将版本替换为行内制品库批准的坐标。
 
-JSON/XML Codec、Redis 流水号、CXF 客户端、Socket 网络发送、国密原语和容器启动均为明确的接入占位。`MockBackend` 用于结构验证，不模拟真实下游接口。
+父 POM 说明了待接入的 Dubbo、行内父框架、配置中心、分布式任务、DB2/MySQL、CXF、限流、Redis 和国密库。`boot/Application` 为 `@SpringBootApplication` 启动类；`config` 包的手工装配类保留为容器接入前的结构占位，接入时迁移为 Spring `@Configuration`。
+
+JSON/XML Codec、Redis 流水号、CXF 客户端、Socket 网络发送、国密原语均为明确的接入占位。`MockBackend` 用于结构验证，不模拟真实下游接口。
+
+## 金融综合服务网接口（cbirc）
+
+按 `金融综合服务网接口文档` 新增的接口与实现位于 `cbirc` 包：
+
+| 接口 | 路由 | 契约 | 说明 |
+| --- | --- | --- | --- |
+| token 生成 | `POST /cbirc/auth/getToken` | `CbircAuthApi` | `retCode` 0/1001 |
+| 城市更新项目信息查询 | `POST /cbirc/zjw/csgxxm/query` | `CbircProjectApi` | `status` 0-7 |
+| 项目专项贷款信息报送 | `POST /cbirc/zjw/csgxxm/loan` | `CbircProjectApi` | `status` 0-7 |
+
+请求/响应 DTO 在 `service-api/cbirc`，入口、编排、响应封装和状态码映射在 `service-impl/cbirc`。
+`data` 字段按文档使用 SM4-ECB（PKCS#7、UTF-8、大写十六进制密文）加解密；加解密实现为
+`utils/crypto/Sm4EcbCipher`，无第三方国密库依赖。
+
+运行前通过环境变量注入凭据与密钥（配置项只保留占位符）：
+
+| 环境变量 | 配置项 | 说明 |
+| --- | --- | --- |
+| `CBIRC_CHANNEL_ID` | `cbirc.auth.channel-id` | 金综网分配的 channelId |
+| `CBIRC_PASSWORD` | `cbirc.auth.password` | 密码或密码的 SHA-256 摘要 |
+| `CBIRC_TOKEN_TTL_HOURS` | `cbirc.auth.token-ttl-hours` | token 有效期，默认 12 |
+| `CBIRC_USER_KEY` | `cbirc.crypto.user-key` | 32 位十六进制 user_key |
+| `CBIRC_CRYPTO_ENABLED` | `cbirc.crypto.enabled` | 加解密开关，默认 true |
+| `CBIRC_CRYPTO_ALLOW_PLAINTEXT` | `cbirc.crypto.allow-plaintext` | 仅联调允许明文 data，默认 false |
 
 ## 编译与验证
 
-安装 Maven 后可编译三个模块：
+安装 Maven 与 JDK 8+ 后构建三个模块：
 
 ```bash
 mvn clean package
 ```
 
-在没有 Maven 的环境中，可直接验证所有源码的 Java 8 兼容性并运行无 JUnit 冒烟测试：
+仅构建可运行模块及其上游依赖：
 
 ```bash
-BUILD_DIR=/tmp/gjjadapter-skeleton-build
-find gjjadapter-service-api/src/main/java \
-     gjjadapter-db/src/main/java \
-     gjjadapter-service-impl/src/main/java \
-     gjjadapter-service-impl/src/test/java \
-     -name '*.java' -print0 \
-  | xargs -0 javac --release 8 -Xlint:all -d "$BUILD_DIR"
-java -cp "$BUILD_DIR" com.example.gjjadapter.SkeletonSmokeTest
+mvn -pl gjjadapter-service-impl -am clean package
+```
+
+启动（依赖装配完成后）：
+
+```bash
+java -jar gjjadapter-service-impl/target/gjjadapter-service-impl-1.0.0-SNAPSHOT.jar
 ```
 
 资源 XML 可使用以下命令检查语法：

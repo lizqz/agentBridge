@@ -257,7 +257,7 @@ class PhaseSeparationTests(unittest.TestCase):
         )
         migrated = emit_project(IR_PATH, project)
         self.assertEqual(
-            migrated["templatePackMigration"], {"from": "0", "to": "1"}
+            migrated["templatePackMigration"], {"from": "0", "to": "2"}
         )
         replayed = emit_project(IR_PATH, project)
         self.assertIsNone(replayed["templatePackMigration"])

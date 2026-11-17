@@ -11,4 +11,17 @@
     <artifactId>gjjadapter-service-api</artifactId>
     <packaging>jar</packaging>
     <description>服务契约、请求 DTO 和响应 DTO，不包含实现逻辑</description>
+
+    <dependencies>
+        <!-- DTO 使用 Bean Validation 注解声明文档约束；版本由 Spring Boot BOM 管理。 -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+        <!-- 请求报文 data 既可能是加密字符串，也可能是明文对象。 -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+    </dependencies>
 </project>
