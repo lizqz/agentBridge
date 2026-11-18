@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -61,6 +62,54 @@ class ReleaseSessionsForDocumentTests(unittest.TestCase):
         self.assertNotIn("same-doc", api._AGENT_SESSIONS)
         self.assertIn("other-mode", api._AGENT_SESSIONS)
         self.assertIn("other-doc", api._AGENT_SESSIONS)
+
+    def test_expired_session_is_purged(self) -> None:
+        with api._LOCK:
+            stale = _record("abc", "mode-a", self.root)
+            stale.created_at = time.monotonic() - 7201
+            stale.last_used_at = time.monotonic() - 7201
+            api._AGENT_SESSIONS["stale"] = stale
+            api._AGENT_SESSIONS["fresh"] = _record("def", "mode-a", self.root)
+
+        purged = api._purge_expired_sessions(ttl_seconds=7200)
+
+        self.assertEqual(["stale"], purged)
+        self.assertNotIn("stale", api._AGENT_SESSIONS)
+        self.assertIn("fresh", api._AGENT_SESSIONS)
+
+    def test_inactive_session_expires_even_if_recently_created(self) -> None:
+        with api._LOCK:
+            record = _record("abc", "mode-a", self.root)
+            record.created_at = time.monotonic()
+            record.last_used_at = time.monotonic() - 7201
+            api._AGENT_SESSIONS["idle"] = record
+
+        purged = api._purge_expired_sessions(ttl_seconds=7200)
+
+        self.assertEqual(["idle"], purged)
+
+    def test_touch_renews_ttl(self) -> None:
+        with api._LOCK:
+            record = _record("abc", "mode-a", self.root)
+            record.created_at = time.monotonic() - 7201
+            record.last_used_at = time.monotonic() - 7201
+            api._AGENT_SESSIONS["sid"] = record
+
+        api._touch_session_by_path("/api/agent/sid/continue")
+        purged = api._purge_expired_sessions(ttl_seconds=7200)
+
+        self.assertEqual([], purged)
+        self.assertIn("sid", api._AGENT_SESSIONS)
+
+    def test_session_id_is_extracted_from_agent_path(self) -> None:
+        self.assertEqual(
+            "sid", api._session_id_from_agent_path("/api/agent/sid/continue")
+        )
+        self.assertIsNone(api._session_id_from_agent_path("/api/agent/start"))
+        self.assertIsNone(api._session_id_from_agent_path("/api/health"))
+
+    def test_reclaim_memory_is_safe(self) -> None:
+        api._reclaim_memory()
 
 
 class ContinueFailureReleaseTests(unittest.TestCase):

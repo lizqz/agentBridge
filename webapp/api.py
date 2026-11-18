@@ -8,10 +8,13 @@ implementations remain in their original modules.
 from __future__ import annotations
 
 import copy
+import ctypes
+import gc
 import hashlib
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -140,6 +143,8 @@ class AgentRecord:
     document_path: Path
     task_mode: str
     document_sha256: str = ""
+    created_at: float = field(default_factory=time.monotonic)
+    last_used_at: float = field(default_factory=time.monotonic)
     confirmation_previews: dict[str, dict[str, Any]] = field(default_factory=dict)
     confirmed_communication_codes: set[str] = field(default_factory=set)
 
@@ -240,7 +245,86 @@ def _release_sessions_for_document(document_sha256: str, task_mode: str) -> list
             document_sha256[:12],
             task_mode,
         )
+    if stale:
+        _reclaim_memory()
     return stale
+
+
+SESSION_JANITOR_INTERVAL_SECONDS = 60.0
+DEFAULT_AGENT_SESSION_TTL_SECONDS = 7200.0
+DEFAULT_ANALYSIS_JOB_TTL_SECONDS = 3600.0
+
+
+def _ttl_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(value, 0.0)
+
+
+def _reclaim_memory() -> None:
+    """Return freed Python heap pages to the OS so RSS does not stay at peak."""
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        return
+
+
+def _session_id_from_agent_path(path: str) -> str | None:
+    parts = path.split("/")
+    if len(parts) >= 4 and parts[1] == "api" and parts[2] == "agent":
+        session_id = parts[3]
+        if not session_id or session_id == "start":
+            return None
+        return session_id
+    return None
+
+
+def _touch_session_by_path(path: str) -> None:
+    """Refresh last-used time for any API operation on the session (TTL renews)."""
+    session_id = _session_id_from_agent_path(path)
+    if not session_id:
+        return
+    with _LOCK:
+        record = _AGENT_SESSIONS.get(session_id)
+    if record is not None:
+        record.last_used_at = time.monotonic()
+
+
+def _purge_expired_sessions(ttl_seconds: float | None = None) -> list[str]:
+    """Release sessions idle past the TTL (not a concurrency cap)."""
+    ttl = (
+        _ttl_seconds("AGENT_SESSION_TTL_SECONDS", DEFAULT_AGENT_SESSION_TTL_SECONDS)
+        if ttl_seconds is None
+        else ttl_seconds
+    )
+    if ttl <= 0:
+        return []
+    now = time.monotonic()
+    with _LOCK:
+        expired = [
+            session_id
+            for session_id, record in _AGENT_SESSIONS.items()
+            if now - record.last_used_at > ttl
+        ]
+        for session_id in expired:
+            _AGENT_SESSIONS.pop(session_id, None)
+    for session_id in expired:
+        LOGGER.warning(
+            "Agent 会话超时未使用，已自动释放 sessionId=%s ttlSeconds=%.0f",
+            session_id,
+            ttl,
+        )
+    if expired:
+        _reclaim_memory()
+    return expired
 
 
 def _http_error(error: Exception, *, status_code: int = 400) -> HTTPException:
@@ -2174,7 +2258,50 @@ def create_app(
             )
         else:
             LOGGER.info("AgentBridge 服务启动（已跳过 LLM 配置校验）")
-        yield
+
+        def purge_expired_analysis_jobs() -> None:
+            ttl = _ttl_seconds(
+                "ANALYSIS_JOB_TTL_SECONDS", DEFAULT_ANALYSIS_JOB_TTL_SECONDS
+            )
+            if ttl <= 0:
+                return
+            now = time.monotonic()
+            with analysis_jobs_lock:
+                expired = [
+                    job_id
+                    for job_id, job in analysis_jobs.items()
+                    if now - job.started_at > ttl
+                ]
+                for job_id in expired:
+                    analysis_jobs.pop(job_id, None)
+            for job_id in expired:
+                LOGGER.warning(
+                    "工程分析任务超时，已自动释放 jobId=%s ttlSeconds=%.0f",
+                    job_id,
+                    ttl,
+                )
+            if expired:
+                _reclaim_memory()
+
+        stop_event = threading.Event()
+
+        def session_janitor() -> None:
+            while not stop_event.wait(SESSION_JANITOR_INTERVAL_SECONDS):
+                try:
+                    _purge_expired_sessions()
+                    purge_expired_analysis_jobs()
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception("会话清理任务异常")
+
+        threading.Thread(
+            target=session_janitor,
+            name="agentbridge-session-janitor",
+            daemon=True,
+        ).start()
+        try:
+            yield
+        finally:
+            stop_event.set()
         LOGGER.info("AgentBridge 服务关闭")
 
     app = FastAPI(
@@ -2506,6 +2633,13 @@ def create_app(
     public_api_paths = {"/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 
     @app.middleware("http")
+    async def refresh_agent_session_activity(
+        request: Request, call_next: Any
+    ) -> Response:
+        _touch_session_by_path(request.url.path)
+        return await call_next(request)
+
+    @app.middleware("http")
     async def require_authenticated_api(request: Request, call_next: Any) -> Response:
         if (
             auth is not None
@@ -2737,6 +2871,7 @@ def create_app(
         with _LOCK:
             released = _AGENT_SESSIONS.pop(session_id, None) is not None
         if released:
+            _reclaim_memory()
             LOGGER.info("Agent 会话已释放 sessionId=%s", session_id)
         else:
             LOGGER.info("Agent 会话不存在或已释放 sessionId=%s", session_id)
@@ -3382,9 +3517,11 @@ def create_app(
             LOGGER.exception("Agent 工作流继续失败 sessionId=%s", session_id)
             raise _http_error(error) from error
         finally:
-            # 会话结束（成功或失败）即释放，避免失败请求把内存会话永久留在进程里
+            # 会话结束（成功或失败）即释放，并把空闲堆页归还给 OS
             with _LOCK:
-                _AGENT_SESSIONS.pop(session_id, None)
+                released = _AGENT_SESSIONS.pop(session_id, None) is not None
+            if released:
+                _reclaim_memory()
         result = {
             **response_payload,
             "taskId": task_id,
