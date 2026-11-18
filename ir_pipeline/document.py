@@ -12,6 +12,11 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from core.docparse import CODE_TABLE, FIELD_TABLE, ParsedTable, parse_docx
+from ir_pipeline.document_format import (
+    DocumentFormatError,
+    describe_document_format,
+    sniff_document_format,
+)
 
 PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]+KEY-----.*?-----END [A-Z ]+KEY-----",
@@ -865,6 +870,9 @@ def load_document_evidence(path: Path) -> DocumentEvidence:
         raise FileNotFoundError(f"接口文档不存在: {resolved}")
 
     if resolved.suffix.lower() == ".docx":
+        kind = sniff_document_format(resolved)
+        if kind != "docx":
+            raise DocumentFormatError(describe_document_format(kind))
         document = Document(resolved)
         paragraph_items: list[tuple[int, int, str]] = []
         paragraph_ordinal = 0

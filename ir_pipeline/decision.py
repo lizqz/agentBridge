@@ -15,6 +15,7 @@ from ir_engine.common import DEFAULT_SCHEMA, load_json, write_text
 from ir_pipeline import __version__
 from ir_pipeline.document import contains_secret_literal, redact_secret_literals
 from ir_pipeline.extractor import LLMCallable, _as_llm_response
+from ir_pipeline.field_names import build_field_name_mapping
 from ir_pipeline.validation import validate_complete_ir, validate_predecision_ir
 
 
@@ -434,6 +435,8 @@ def decide_complete_ir(
     base_package: str = "com.example.gjjadapter",
     module_prefix: str = "gjjadapter",
     schema_path: Path = DEFAULT_SCHEMA,
+    llm_callable: LLMCallable | None = None,
+    max_field_name_attempts: int = 2,
 ) -> DecisionResult:
     if "partialIr" in extraction:
         if not extraction.get("complete"):
@@ -441,6 +444,11 @@ def decide_complete_ir(
         partial_ir = extraction["partialIr"]
     else:
         partial_ir = extraction
+    partial_ir, field_name_report = build_field_name_mapping(
+        partial_ir,
+        llm_callable=llm_callable,
+        max_attempts=max_field_name_attempts,
+    )
     decisions = build_generation_decisions(
         partial_ir,
         base_package=base_package,
@@ -455,6 +463,10 @@ def decide_complete_ir(
         "stage": "NODE_3_DECISION",
         "passed": True,
         "llmChoiceCount": 0,
+        "fieldNameMappingCount": field_name_report["mappingCount"],
+        "fieldNameMappingSources": field_name_report["bySource"],
+        "fieldNameMappingUnresolved": field_name_report["unresolvedCount"],
+        "fieldNameMappings": field_name_report["mappings"],
         "ruleDecisions": {
             "artifactCount": len(decisions["artifactNames"]),
             "adaptationSeamCount": len(decisions["adaptationSeams"]),

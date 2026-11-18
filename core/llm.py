@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,10 +14,16 @@ from openai import OpenAI, OpenAIError
 
 from .config import PROJECT_ENV_FILE, load_project_env
 from .dataio import DataFormatError, parse_json_document
+from .logging_setup import format_payload, redact_for_log
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TIMEOUT = 120.0
+# 网络重试交给调用方（提取层）统一决策，避免 SDK 内部重试把单次调用放大成 3×timeout
+DEFAULT_MAX_RETRIES = 0
+MAX_RETRIES_LIMIT = 5
 REQUEST_TEMPERATURE = 0
 
 
@@ -33,6 +41,7 @@ class LLMSettings:
     base_url: str
     model: str
     timeout: float
+    max_retries: int = DEFAULT_MAX_RETRIES
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,23 @@ def _timeout_seconds(value: str | float | None) -> float:
     return timeout
 
 
+def _max_retries(value: str | int | None) -> int:
+    raw_value: str | int = DEFAULT_MAX_RETRIES if value is None else value
+    try:
+        retries = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise LLMConfigurationError(
+            f"LLM_MAX_RETRIES 必须是 0~{MAX_RETRIES_LIMIT} 的整数，"
+            f"当前值为 {raw_value!r}"
+        ) from error
+    if retries < 0 or retries > MAX_RETRIES_LIMIT:
+        raise LLMConfigurationError(
+            f"LLM_MAX_RETRIES 必须在 0~{MAX_RETRIES_LIMIT} 之间，"
+            f"当前值为 {raw_value!r}"
+        )
+    return retries
+
+
 def get_configured_model() -> str:
     """Return the effective model name without requiring an API key."""
     load_project_env()
@@ -85,6 +111,7 @@ def get_llm_settings(
     *,
     api_key: str | None = None,
     timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> LLMSettings:
     """Resolve and validate the shared OpenAI-compatible client settings."""
     load_project_env()
@@ -104,11 +131,17 @@ def get_llm_settings(
     configured_timeout: str | float | None = (
         timeout if timeout is not None else _non_empty(os.getenv("LLM_TIMEOUT"))
     )
+    configured_retries: str | int | None = (
+        max_retries
+        if max_retries is not None
+        else _non_empty(os.getenv("LLM_MAX_RETRIES"))
+    )
     return LLMSettings(
         api_key=resolved_key,
         base_url=base_url,
         model=model,
         timeout=_timeout_seconds(configured_timeout),
+        max_retries=_max_retries(configured_retries),
     )
 
 
@@ -140,6 +173,26 @@ def parse_llm_content(content: str) -> LLMResponse:
         )
 
 
+def _log_llm_payloads(
+    logger: logging.Logger,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    max_chars: int,
+) -> None:
+    """Log the full request messages (redacted and size-bounded)."""
+    payload = [
+        {"role": message.get("role"), "content": message.get("content")}
+        for message in messages
+    ]
+    logger.info(
+        "LLM 请求消息 model=%s messages=%d payload=%s",
+        model,
+        len(messages),
+        format_payload(payload, max_chars=max_chars),
+    )
+
+
 def call_chat_completion(
     messages: list[dict[str, str]],
     *,
@@ -147,19 +200,47 @@ def call_chat_completion(
     timeout: float | None = None,
 ) -> LLMResponse:
     """Call an OpenAI-compatible Chat Completions endpoint."""
+    from .logging_setup import LoggingOptions
+
     settings = get_llm_settings(api_key=api_key, timeout=timeout)
+    options = LoggingOptions.from_environment()
+    debug_enabled = LOGGER.isEnabledFor(logging.DEBUG)
+    log_messages = options.llm_messages or debug_enabled
+    log_responses = options.llm_responses or debug_enabled
+    request_chars = sum(len(str(message.get("content", ""))) for message in messages)
+    LOGGER.info(
+        "LLM 请求开始 model=%s baseUrl=%s messages=%d chars=%d timeout=%.1fs maxRetries=%d",
+        settings.model,
+        settings.base_url,
+        len(messages),
+        request_chars,
+        settings.timeout,
+        settings.max_retries,
+    )
+    if log_messages:
+        _log_llm_payloads(
+            LOGGER,
+            settings.model,
+            messages,
+            max_chars=options.payload_max_chars,
+        )
+    started = time.perf_counter()
+    finish_reason: str | None = None
     try:
         client = OpenAI(
             api_key=settings.api_key,
             base_url=settings.base_url,
             timeout=settings.timeout,
+            max_retries=settings.max_retries,
         )
         completion = client.chat.completions.create(
             model=settings.model,
             messages=messages,
             temperature=REQUEST_TEMPERATURE,
         )
-        content = completion.choices[0].message.content
+        choice = completion.choices[0]
+        content = choice.message.content
+        finish_reason = getattr(choice, "finish_reason", None)
     except (
         OpenAIError,
         AttributeError,
@@ -168,8 +249,51 @@ def call_chat_completion(
         TypeError,
         ValueError,
     ) as error:
+        LOGGER.error(
+            "LLM 请求失败 model=%s durationMs=%.1f errorType=%s error=%s",
+            settings.model,
+            (time.perf_counter() - started) * 1000,
+            type(error).__name__,
+            redact_for_log(str(error)),
+        )
         raise LLMRequestError(f"LLM 请求失败：{error}") from error
 
+    duration_ms = (time.perf_counter() - started) * 1000
+    usage = getattr(completion, "usage", None)
+    LOGGER.info(
+        "LLM 请求完成 model=%s durationMs=%.1f responseChars=%d promptTokens=%s completionTokens=%s",
+        settings.model,
+        duration_ms,
+        len(content) if isinstance(content, str) else -1,
+        getattr(usage, "prompt_tokens", None),
+        getattr(usage, "completion_tokens", None),
+    )
+
     if not isinstance(content, str):
+        LOGGER.error("LLM 返回内容不是文本 model=%s contentType=%s", settings.model, type(content).__name__)
         raise LLMRequestError("LLM 返回的 message.content 不是文本")
-    return parse_llm_content(content)
+    if log_responses:
+        LOGGER.info(
+            "LLM 响应原文 model=%s durationMs=%.1f finishReason=%s rawChars=%d content=%s",
+            settings.model,
+            duration_ms,
+            finish_reason or "-",
+            len(content),
+            format_payload(content, max_chars=options.payload_max_chars),
+        )
+    response = parse_llm_content(content)
+    if response.parse_error:
+        LOGGER.warning(
+            "LLM 响应 JSON 解析失败 model=%s durationMs=%.1f responseChars=%d error=%s",
+            settings.model,
+            duration_ms,
+            len(content),
+            response.parse_error,
+        )
+    else:
+        LOGGER.debug(
+            "LLM 响应内容 model=%s payload=%s",
+            settings.model,
+            format_payload(response.data),
+        )
+    return response

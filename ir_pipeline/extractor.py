@@ -6,15 +6,23 @@ import argparse
 import copy
 import hashlib
 import json
+import logging
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from core.llm import LLMResponse, call_chat_completion, parse_llm_content
+from core.llm import (
+    LLMRequestError,
+    LLMResponse,
+    call_chat_completion,
+    parse_llm_content,
+)
+from core.logging_setup import format_payload
 from ir.validate_ir import check_crypto_literals
 from ir_engine.common import DEFAULT_SCHEMA, write_text
 from ir_pipeline import __version__
@@ -32,6 +40,7 @@ from ir_pipeline.validation import (
 )
 
 LLMCallable = Callable[[list[dict[str, str]]], Any]
+LOGGER = logging.getLogger(__name__)
 
 _LABELED_TRANSACTION_RE = re.compile(
     r"(?:交易|接口|服务)\s*(?:代码|编码|编号|码)\s*[:：]?\s*"
@@ -76,6 +85,10 @@ entryType 只能是 HTTP 或 SOCKET，必须有文档证据；不明确时不要
     "fieldTables": """只抽取指定交易的一张字段表。输出 JSON 对象且顶层只能有 fieldTable。
 fieldTable 包含 transactionCode、requestFields、responseFields。每个字段严格包含
 name、description、type、required，以及有证据时的 note、codeDimension、formatHint。
+当文档用缩进、前导省略号（如 ...data）、树形符号或“层级”列表达父子关系，或样例报文
+显示字段是嵌套对象/对象数组时，父字段必须输出 subFields，子字段结构与顶层字段相同。
+subFields 只允许出现在 OBJECT 或 ARRAY[OBJECT] 字段上，最多 6 层；没有层级证据时
+禁止凭空编造 subFields，保持扁平输出。
 type 目前只输出 {\"documentType\": \"文档原始类型\"}；targetType 由本地确定性规则归一化，不能留空。
 类型映射规则（只用于理解原文，不要把 Java 类型写进 documentType）：
 - 字符串、字符型、字符、C、AN、ANS、VARCHAR、CHAR -> STRING（Java String）
@@ -88,7 +101,9 @@ type 目前只输出 {\"documentType\": \"文档原始类型\"}；targetType 由
 - 字节数组、二进制、BYTES、BINARY -> BINARY（Java byte[]）
 - 数组、列表、ARRAY、LIST -> ARRAY；对象、JSON、OBJECT、MAP -> OBJECT
 - 无法确定时使用 STRING（Java String），不要返回 null 或省略 targetType。
-字段名保持文档原始大小写。required 必须是 JSON 布尔值。""",
+字段名保持文档原始大小写；如果表中有英文字段标识列（如英文名、Field Name、元素名、
+节点属性），name 取该英文标识，中文含义写入 description；如果只有中文名称，name
+保留中文原文，由决策阶段统一映射为合法 Java 字段名。required 必须是 JSON 布尔值。""",
     "codeTables": """只抽取码值表。输出 JSON 对象且顶层只能有 codeTables。
 每张表严格包含 codeSetId、dimensionName、dimensionDescription、codeSetRole、scope、
 transactionCodes、values；values 每项只能有 code 和 meaning。标识、角色和作用域必须
@@ -125,6 +140,7 @@ OUTPUT_CONTRACTS: dict[str, Any] = {
                     "note": "optional string",
                     "codeDimension": "optional identifier",
                     "formatHint": "optional string",
+                    "subFields": "optional array of the same field shape; only with nesting evidence",
                 }
             ],
             "responseFields": "same item structure as requestFields",
@@ -450,40 +466,83 @@ def _document_type(document_type: str) -> dict[str, Any]:
     return result
 
 
+MAX_FIELD_NESTING_DEPTH = 6
+_FIELD_REQUIRED_KEYS = {"name", "description", "type", "required"}
+_FIELD_OPTIONAL_KEYS = {"note", "codeDimension", "formatHint"}
+
+
+def _normalize_field_item(item: Any, path: str, depth: int = 0) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise TypeError(f"{path} 必须是对象")
+    if not _FIELD_REQUIRED_KEYS.issubset(item) or set(item) - _FIELD_REQUIRED_KEYS - _FIELD_OPTIONAL_KEYS - {"subFields"}:
+        raise ValueError(f"{path} 字段键不符合窄任务契约")
+    if not isinstance(item["required"], bool):
+        raise TypeError(f"{path}.required 必须是布尔值")
+    name = str(item["name"]).strip()
+    if not name:
+        raise ValueError(f"{path}.name 不能为空")
+    raw_type = item["type"]
+    if not isinstance(raw_type, dict) or set(raw_type) != {"documentType"}:
+        raise ValueError(f"{path}.type 只能包含 documentType")
+    normalized: dict[str, Any] = {
+        "name": name,
+        "description": item["description"],
+        "type": _document_type(raw_type["documentType"]),
+        "required": item["required"],
+    }
+    for key in _FIELD_OPTIONAL_KEYS:
+        if key in item and item[key] not in (None, ""):
+            normalized[key] = item[key]
+
+    sub_fields = item.get("subFields")
+    if sub_fields in (None, []):
+        return normalized
+    if not isinstance(sub_fields, list):
+        raise TypeError(f"{path}.subFields 必须是数组")
+    target_type = normalized["type"].get("targetType")
+    if target_type not in ("OBJECT", "ARRAY"):
+        raise ValueError(
+            f"{path} 声明了 subFields，但类型为 {target_type}；"
+            "嵌套字段只允许 OBJECT 或 ARRAY"
+        )
+    if target_type == "ARRAY" and normalized["type"].get("itemType") != "OBJECT":
+        raise ValueError(
+            f"{path} 是 ARRAY 但 itemType 不是 OBJECT，不能声明 subFields"
+        )
+    if depth >= MAX_FIELD_NESTING_DEPTH:
+        raise ValueError(
+            f"{path}.subFields 嵌套层级超过上限 {MAX_FIELD_NESTING_DEPTH}"
+        )
+    children: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for index, child in enumerate(sub_fields):
+        normalized_child = _normalize_field_item(
+            child, f"{path}.subFields[{index}]", depth + 1
+        )
+        if normalized_child["name"] in seen_names:
+            raise ValueError(
+                f"{path}.subFields 存在重复字段 {normalized_child['name']}"
+            )
+        seen_names.add(normalized_child["name"])
+        children.append(normalized_child)
+    normalized["subFields"] = children
+    return normalized
+
+
 def _normalize_field_table(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError("fieldTable 必须是对象")
     if set(value) != {"transactionCode", "requestFields", "responseFields"}:
         raise ValueError("fieldTable 键必须严格为 transactionCode/requestFields/responseFields")
     result = {"transactionCode": value["transactionCode"]}
-    required_keys = {"name", "description", "type", "required"}
-    optional_keys = {"note", "codeDimension", "formatHint"}
     for direction in ("requestFields", "responseFields"):
         fields = value.get(direction)
         if not isinstance(fields, list):
             raise TypeError(f"{direction} 必须是数组")
-        normalized_fields = []
-        for index, item in enumerate(fields):
-            if not isinstance(item, dict):
-                raise TypeError(f"{direction}[{index}] 必须是对象")
-            if not required_keys.issubset(item) or set(item) - required_keys - optional_keys:
-                raise ValueError(f"{direction}[{index}] 字段键不符合窄任务契约")
-            if not isinstance(item["required"], bool):
-                raise TypeError(f"{direction}[{index}].required 必须是布尔值")
-            raw_type = item["type"]
-            if not isinstance(raw_type, dict) or set(raw_type) != {"documentType"}:
-                raise ValueError(f"{direction}[{index}].type 只能包含 documentType")
-            normalized = {
-                "name": item["name"],
-                "description": item["description"],
-                "type": _document_type(raw_type["documentType"]),
-                "required": item["required"],
-            }
-            for key in optional_keys:
-                if key in item and item[key] not in (None, ""):
-                    normalized[key] = item[key]
-            normalized_fields.append(normalized)
-        result[direction] = normalized_fields
+        result[direction] = [
+            _normalize_field_item(item, f"{direction}[{index}]")
+            for index, item in enumerate(fields)
+        ]
     return result
 
 
@@ -686,14 +745,79 @@ def _structured_code_tables(
     return code_tables, dimensions_by_section
 
 
+_LEVEL_COLUMN_KEYS = ("层级", "级别", "层次", "level", "Level", "LEVEL")
+_TREE_PREFIX_RE = re.compile(r"^[│├└┌┐┘┬┴┼─]+")
+_ELLIPSIS_PREFIX_RE = re.compile(r"^[.…·•●○◦]+")
+
+
+def _row_level(row: dict[str, Any]) -> int | None:
+    """Read an explicit level column; 1-based levels become 0-based."""
+    for key in _LEVEL_COLUMN_KEYS:
+        if key not in row:
+            continue
+        value = str(row[key]).strip()
+        if re.fullmatch(r"\d+", value):
+            return max(0, int(value) - 1)
+    return None
+
+
+def _field_level_and_name(raw_name: Any) -> tuple[int, str]:
+    """Infer nesting level from indentation, leading ellipsis or tree glyphs."""
+    text = str(raw_name or "").replace("\u3000", " ")
+    leading = len(text) - len(text.lstrip(" \t"))
+    level = leading // 2
+    stripped = text.strip()
+    ellipsis = _ELLIPSIS_PREFIX_RE.match(stripped)
+    if ellipsis:
+        token = ellipsis.group(0)
+        remaining = stripped[ellipsis.end():].strip()
+        # “……DATA” 是加密业务数据体标记，不是嵌套层级（仅匹配大写字面量）
+        if remaining == "DATA":
+            stripped = remaining
+        else:
+            if "…" in token:
+                level += max(1, token.count("…"))
+            elif len(token) >= 2:
+                level += max(1, len(token) // 3)
+            stripped = stripped[ellipsis.end():]
+    tree = _TREE_PREFIX_RE.match(stripped)
+    if tree:
+        level += max(1, len(tree.group(0)) // 2)
+        stripped = stripped[tree.end():]
+    stripped = stripped.lstrip(".:：-–— ").strip()
+    return level, stripped
+
+
+def _build_field_tree(
+    entries: list[tuple[int, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Turn (level, field) rows into nested subFields trees."""
+    roots: list[dict[str, Any]] = []
+    stack: list[tuple[int, dict[str, Any]]] = []
+    for level, entry_field in entries:
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        if stack:
+            parent = stack[-1][1]
+            parent.setdefault("subFields", []).append(entry_field)
+            parent_type = parent.setdefault("type", {})
+            if parent_type.get("targetType") != "ARRAY":
+                parent_type["targetType"] = "OBJECT"
+        else:
+            roots.append(entry_field)
+        stack.append((level, entry_field))
+    return roots
+
+
 def _structured_field(
     row: dict[str, Any],
     dimensions_by_section: dict[str, str],
     evidence: DocumentEvidence,
     transaction_code: str,
     direction: str,
+    name_override: str | None = None,
 ) -> dict[str, Any] | None:
-    raw_name = str(row.get("字段名称", "")).strip()
+    raw_name = name_override if name_override is not None else str(row.get("字段名称", "")).strip()
     name = re.sub(r"^[.…·]+", "", raw_name).strip()
     if not name:
         return None
@@ -842,6 +966,211 @@ def _sample_document_type(
     return None
 
 
+_ENUM_TOKEN_RE = re.compile(
+    r"([A-Za-z0-9_.-]{1,32})\s*[-–—:：]\s*(.+?)\s*$"
+)
+_ENUM_SPLIT_RE = re.compile(r"[；;\n]+")
+
+
+def _parse_enum_values(text: str) -> list[dict[str, str]]:
+    values: list[dict[str, str]] = []
+    for part in _ENUM_SPLIT_RE.split(str(text or "")):
+        match = _ENUM_TOKEN_RE.search(part)
+        if not match:
+            continue
+        code = match.group(1).strip()
+        meaning = match.group(2).strip()
+        if not code or not meaning:
+            continue
+        if re.fullmatch(r"y{2,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2}", code, re.IGNORECASE):
+            continue
+        values.append({"code": code, "meaning": meaning})
+    return values if len(values) >= 2 else []
+
+
+def _raw_enum_text(
+    evidence: DocumentEvidence,
+    transaction_code: str,
+    direction: str,
+    field_name: str,
+) -> str:
+    for table in evidence.field_tables:
+        if table.get("transactionCode") != transaction_code:
+            continue
+        if str(table.get("direction", "")) + "Fields" != direction:
+            continue
+        for row in table.get("rows", []):
+            names = (
+                str(row.get("字段名称", "")),
+                str(row.get("字段名称#2", "")),
+            )
+            if any(
+                normalize_for_evidence(name).endswith(
+                    normalize_for_evidence(field_name)
+                )
+                for name in names
+                if name
+            ):
+                return "\n".join(str(value) for value in row.values())
+    return ""
+
+
+def _structured_enum_code_tables(
+    field_tables: list[dict[str, Any]],
+    evidence: DocumentEvidence,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    seen_dimensions: set[str] = set()
+    for table in field_tables:
+        transaction_code = str(table.get("transactionCode", "")).strip()
+        for direction, role in (
+            ("requestFields", "SOURCE"),
+            ("responseFields", "TARGET"),
+        ):
+            def walk(fields: list[dict[str, Any]]) -> None:
+                for field in fields:
+                    values: list[dict[str, str]] = []
+                    for key in ("note", "description", "formatHint"):
+                        values = _parse_enum_values(str(field.get(key, "")))
+                        if values:
+                            break
+                    if not values:
+                        values = _parse_enum_values(
+                            _raw_enum_text(
+                                evidence,
+                                transaction_code,
+                                direction,
+                                field["name"],
+                            )
+                        )
+                    if values and "codeDimension" not in field:
+                        dimension = re.sub(
+                            r"(?<!^)(?=[A-Z])",
+                            "_",
+                            f"{transaction_code}_{field['name']}",
+                        )
+                        dimension = re.sub(
+                            r"[^A-Za-z0-9_]", "_", dimension
+                        ).upper()
+                        if dimension and dimension[0].isdigit():
+                            dimension = "DIM_" + dimension
+                        code_set_id = re.sub(
+                            r"[^A-Za-z0-9_.-]",
+                            "_",
+                            f"{transaction_code}_{field['name']}",
+                        )
+                        if code_set_id and code_set_id[0].isdigit():
+                            code_set_id = "CODE_" + code_set_id
+                        field["codeDimension"] = dimension
+                        if dimension in seen_dimensions:
+                            continue
+                        seen_dimensions.add(dimension)
+                        result.append(
+                            {
+                                "codeSetId": code_set_id,
+                                "dimensionName": dimension,
+                                "dimensionDescription": (
+                                    f"{transaction_code} {field['name']} 返回码"
+                                ),
+                                "codeSetRole": role,
+                                "scope": "TRANSACTION",
+                                "transactionCodes": [transaction_code],
+                                "values": values,
+                            }
+                        )
+                    walk(field.get("subFields") or [])
+
+            walk(table[direction])
+    return result
+
+
+def _structured_parent_field(
+    row: dict[str, Any], raw_name: str
+) -> dict[str, Any] | None:
+    """Build the merged parent column of a two-column field table."""
+    name = re.sub(r"[（(][^）)]*[）)]", "", raw_name).strip()
+    name = re.sub(r"^[.…·]+", "", name).strip()
+    if not name:
+        return None
+    is_array = bool(
+        re.search(r"list|\[\s*\]|数组|列表", raw_name, re.IGNORECASE)
+    )
+    field_type: dict[str, Any] = {
+        "documentType": "文档未明确",
+        "targetType": "ARRAY" if is_array else "OBJECT",
+    }
+    if is_array:
+        field_type["itemType"] = "OBJECT"
+    required_text = str(row.get("是否必须", "")).strip().casefold()
+    return {
+        "name": name,
+        "description": name,
+        "type": field_type,
+        "required": required_text
+        in {"m", "true", "yes", "y", "是", "必填", "required"},
+    }
+
+
+def _structured_rows(
+    table: dict[str, Any],
+    evidence: DocumentEvidence,
+    transaction_code: str,
+    dimensions_by_section: dict[str, str],
+) -> list[dict[str, Any]]:
+    parsed: list[tuple[int, dict[str, Any]]] = []
+    current_parent: dict[str, Any] | None = None
+    direction = str(table.get("direction", ""))
+    for row in table.get("rows", []):
+        parent_raw = str(row.get("字段名称", "")).strip()
+        child_raw = str(row.get("字段名称#2", "")).strip()
+        if child_raw and parent_raw:
+            parent_field = _structured_parent_field(row, parent_raw)
+            if parent_field:
+                parsed.append((0, parent_field))
+                current_parent = parent_field
+                child_field = _structured_field(
+                    row,
+                    dimensions_by_section,
+                    evidence,
+                    transaction_code,
+                    direction,
+                    name_override=child_raw,
+                )
+                if child_field:
+                    parent_field.setdefault("subFields", []).append(child_field)
+                continue
+        if child_raw and current_parent is not None:
+            child_field = _structured_field(
+                row,
+                dimensions_by_section,
+                evidence,
+                transaction_code,
+                direction,
+                name_override=child_raw,
+            )
+            if child_field:
+                current_parent.setdefault("subFields", []).append(child_field)
+            continue
+        if not child_raw:
+            current_parent = None
+        name_raw = child_raw or parent_raw
+        inferred_level, clean_name = _field_level_and_name(name_raw)
+        level = _row_level(row)
+        if level is None:
+            level = inferred_level
+        field = _structured_field(
+            row,
+            dimensions_by_section,
+            evidence,
+            transaction_code,
+            direction,
+            name_override=clean_name,
+        )
+        if field:
+            parsed.append((level, field))
+    return _build_field_tree(parsed)
+
+
 def _structured_field_tables(
     evidence: DocumentEvidence,
     transaction_codes: list[str],
@@ -854,22 +1183,54 @@ def _structured_field_tables(
             "requestFields": [],
             "responseFields": [],
         }
+        grouped: dict[str, list[dict[str, Any]]] = {
+            "requestFields": [],
+            "responseFields": [],
+        }
         for table in evidence.field_tables:
             if table.get("transactionCode") != transaction_code:
                 continue
             direction = str(table.get("direction", "")) + "Fields"
-            if direction not in {"requestFields", "responseFields"}:
+            if direction in grouped:
+                grouped[direction].append(table)
+        for direction, tables in grouped.items():
+            if not tables:
                 continue
-            for row in table.get("rows", []):
-                field = _structured_field(
-                    row,
-                    dimensions_by_section,
-                    evidence,
-                    transaction_code,
-                    str(table.get("direction", "")),
+            roots_by_table = [
+                _structured_rows(
+                    table, evidence, transaction_code, dimensions_by_section
                 )
-                if field:
-                    field_table[direction].append(field)
+                for table in tables
+            ]
+            if len(roots_by_table) > 1:
+                base_fields = roots_by_table[0]
+                data_field = next(
+                    (item for item in base_fields if item.get("name") == "data"),
+                    None,
+                )
+                reference = (
+                    " ".join(
+                        str(data_field.get(key, ""))
+                        for key in ("description", "note")
+                    )
+                    if data_field
+                    else ""
+                )
+                if data_field and re.search(r"见\s*\d+(?:\.\d+)+", reference):
+                    nested = [
+                        item
+                        for roots in roots_by_table[1:]
+                        for item in roots
+                    ]
+                    if nested:
+                        data_field["subFields"] = nested
+                        data_field["type"] = {
+                            "documentType": "文档未明确",
+                            "targetType": "OBJECT",
+                        }
+                        roots_by_table = roots_by_table[:1]
+            for roots in roots_by_table:
+                field_table[direction].extend(roots)
         if field_table["requestFields"] or field_table["responseFields"]:
             result.append(field_table)
     return result
@@ -948,6 +1309,63 @@ def _ground_transactions(value: list[dict[str, Any]], evidence: DocumentEvidence
     return errors
 
 
+def _ground_nested_fields(
+    item: dict[str, Any], path: str, evidence: DocumentEvidence
+) -> list[str]:
+    """Ground subFields against the same document rows, recursively."""
+    errors: list[str] = []
+    for index, child in enumerate(item.get("subFields") or []):
+        child_path = f"{path}.subFields[{index}]"
+        for value in (
+            child["name"],
+            child["description"],
+            child["type"]["documentType"],
+            child.get("note"),
+            child.get("codeDimension"),
+            child.get("formatHint"),
+        ):
+            if value in {"文档未明确", "未明确"}:
+                continue
+            if value and not _evidence_contains(evidence, value):
+                errors.append(f"{child_path} 的值 {value!r} 在文档中找不到证据")
+        matched_rows: list[str] = []
+        for table in evidence.field_tables:
+            for row in table.get("rows", []):
+                row_names = (
+                    str(row.get("字段名称", "")),
+                    str(row.get("字段名称#2", "")),
+                )
+                if any(
+                    normalize_for_evidence(name).endswith(
+                        normalize_for_evidence(child["name"])
+                    )
+                    for name in row_names
+                    if name
+                ):
+                    matched_rows.append(
+                        " | ".join(str(part) for part in row.values())
+                    )
+        if not matched_rows:
+            errors.append(f"{child_path} 无法关联到文档字段行")
+        else:
+            row_text = normalize_for_evidence(" ".join(matched_rows))
+            for associated in (
+                child["name"],
+                child["description"],
+                child["type"]["documentType"],
+            ):
+                if (
+                    associated not in {"文档未明确", "未明确"}
+                    and row_text
+                    and normalize_for_evidence(associated) not in row_text
+                ):
+                    errors.append(
+                        f"{child_path} 的字段事实未出现在同一文档行: {associated!r}"
+                    )
+        errors.extend(_ground_nested_fields(child, child_path, evidence))
+    return errors
+
+
 def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> list[str]:
     errors: list[str] = []
     if not _evidence_contains(evidence, value["transactionCode"]):
@@ -977,7 +1395,11 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
                 if source_table.get("direction") + "Fields" != direction:
                     continue
                 for row in source_table.get("rows", []):
-                    source_name = row.get("字段名称", "")
+                    source_name = re.sub(
+                        r"[（(][^）)]*[）)]",
+                        "",
+                        str(row.get("字段名称", "")),
+                    ).strip()
                     if normalize_for_evidence(source_name).endswith(
                         normalize_for_evidence(item["name"])
                     ):
@@ -1045,6 +1467,9 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
                 errors.append(
                     f"{direction}[{index}].required 与文档字段行不一致"
                 )
+            errors.extend(
+                _ground_nested_fields(item, f"{direction}[{index}]", evidence)
+            )
     return errors
 
 
@@ -1180,9 +1605,20 @@ class NarrowTaskRunner:
         ground_evidence: DocumentEvidence | None = None,
     ) -> tuple[Any | None, list[str]]:
         previous_errors: list[str] = []
+        attempts_used = 0
         for attempt in range(1, self.max_attempts + 1):
+            attempts_used = attempt
+            provider_failure = False
             errors: list[str] = []
             response_sha256 = None
+            started = time.perf_counter()
+            LOGGER.info(
+                "提取任务开始 task=%s attempt=%d/%d previousErrors=%d",
+                task_id,
+                attempt,
+                self.max_attempts,
+                len(previous_errors),
+            )
             try:
                 response = _as_llm_response(
                     self.llm_callable(
@@ -1216,7 +1652,13 @@ class NarrowTaskRunner:
                         validate_group(schema_group, schema_value, self.schema_path)
                     )
                     errors.extend(ground(transformed, ground_evidence or self.evidence))
-            except Exception as error:  # noqa: BLE001 - retries normalize provider/schema failures
+            except LLMRequestError as error:
+                # 网关/超时类失败不重试：SDK 内部重试已关闭，再用多轮 attempt 放大
+                # 只会把一次 120s 的超时拖成几分钟的"无响应"
+                errors.append(str(error))
+                transformed = None
+                provider_failure = True
+            except Exception as error:  # noqa: BLE001 - retries normalize payload/schema failures
                 errors.append(str(error))
                 transformed = None
 
@@ -1229,9 +1671,42 @@ class NarrowTaskRunner:
                     response_sha256=response_sha256,
                 )
             )
+            duration_ms = (time.perf_counter() - started) * 1000
             if not errors:
+                LOGGER.info(
+                    "提取任务通过 task=%s attempt=%d/%d durationMs=%.1f responseSha256=%s",
+                    task_id,
+                    attempt,
+                    self.max_attempts,
+                    duration_ms,
+                    (response_sha256 or "-")[:16],
+                )
                 return transformed, []
+            LOGGER.warning(
+                "提取任务失败 task=%s attempt=%d/%d durationMs=%.1f errors=%s",
+                task_id,
+                attempt,
+                self.max_attempts,
+                duration_ms,
+                format_payload(errors, max_chars=2000),
+            )
             previous_errors = errors
+            if provider_failure:
+                LOGGER.error(
+                    "提取任务调用失败，跳过剩余重试 task=%s attempt=%d/%d durationMs=%.1f error=%s",
+                    task_id,
+                    attempt,
+                    self.max_attempts,
+                    duration_ms,
+                    format_payload(errors, max_chars=2000),
+                )
+                break
+        LOGGER.error(
+            "提取任务重试耗尽 task=%s attempts=%d finalErrors=%s",
+            task_id,
+            attempts_used,
+            format_payload(previous_errors, max_chars=2000),
+        )
         return None, previous_errors
 
 
@@ -1246,6 +1721,16 @@ def extract_document_to_ir(
 ) -> dict[str, Any]:
     evidence = load_document_evidence(document_path)
     source_sha256 = hashlib.sha256(Path(document_path).resolve().read_bytes()).hexdigest()
+    document_file = Path(document_path).resolve()
+    LOGGER.info(
+        "节点①提取开始 document=%s sizeBytes=%s maxAttempts=%d scanSemanticConsistency=%s resume=%s",
+        document_file,
+        document_file.stat().st_size if document_file.is_file() else "-",
+        max_attempts,
+        scan_semantic_consistency,
+        bool(resume_artifact),
+    )
+    started = time.perf_counter()
     if not _has_interface_evidence(evidence):
         reason = (
             "文档中未发现可用于接口规范提取的交易码、字段表、请求/响应报文或服务端点；"
@@ -1265,6 +1750,12 @@ def extract_document_to_ir(
             "cryptography": {},
             "communications": [],
         }
+        LOGGER.warning(
+            "节点①未发现接口证据 document=%s durationMs=%.1f reason=%s",
+            document_file,
+            (time.perf_counter() - started) * 1000,
+            reason,
+        )
         return {
             "artifactVersion": __version__,
             "stage": "NODE_1_EXTRACTION",
@@ -1394,6 +1885,17 @@ def extract_document_to_ir(
             evidence, transaction_codes, dimensions_by_section
         )
     }
+    enum_code_tables = _structured_enum_code_tables(
+        list(structured_fields_by_transaction.values()), evidence
+    )
+    if enum_code_tables:
+        existing_ids = {item["codeSetId"] for item in structured_code_tables}
+        structured_code_tables.extend(
+            item
+            for item in enum_code_tables
+            if item["codeSetId"] not in existing_ids
+        )
+        structured_mode["codeTables"] = bool(structured_code_tables)
     field_modes = {
         transaction_code: transaction_code in structured_fields_by_transaction
         for transaction_code in transaction_codes
@@ -1631,6 +2133,19 @@ def extract_document_to_ir(
         )
         consistency_findings.extend(semantic_findings)
 
+    LOGGER.info(
+        "节点①提取完成 document=%s complete=%s transactions=%d fieldTables=%d "
+        "codeTables=%d pending=%d consistencyFindings=%d taskTraces=%d durationMs=%.1f",
+        document_file,
+        not pending,
+        len(transactions),
+        len(field_tables),
+        len(code_tables),
+        len(pending),
+        len(consistency_findings),
+        len(runner.traces),
+        (time.perf_counter() - started) * 1000,
+    )
     return {
         "artifactVersion": __version__,
         "stage": "NODE_1_EXTRACTION",

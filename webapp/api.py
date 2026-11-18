@@ -8,8 +8,13 @@ implementations remain in their original modules.
 from __future__ import annotations
 
 import copy
+import ctypes
+import gc
+import hashlib
 import io
 import json
+import logging
+import os
 import re
 import shutil
 import sys
@@ -37,6 +42,12 @@ from pydantic import BaseModel
 
 from core.config import load_project_env
 from core.llm import get_llm_settings
+from core.logging_setup import (
+    configure_logging,
+    request_id_var,
+    reset_request_id,
+    set_request_id,
+)
 from ir_agent.workflow import (
     WorkflowServices,
     WorkflowSession,
@@ -54,9 +65,18 @@ from ir_pipeline.confirmation import (
     reconcile_pending_confirmations,
     validate_confirmed_ir,
 )
+from ir_pipeline.document_format import (
+    describe_document_format,
+    sniff_document_format,
+)
 from ir_pipeline.validation import validate_group
 from project_distiller import DistillationError, analyze_project_archive
 from webapp.analysis_cache import CachedDistillation, DistillationCache, sha256_path
+from webapp.auth import (
+    SESSION_COOKIE,
+    LoginRateLimitError,
+    PasswordAuth,
+)
 from webapp.confirmation_evidence import NO_EVIDENCE_TEXT, build_confirmation_evidence
 from webapp.confirmation_forms import (
     DEFAULT_HTTP_ENDPOINT_TEMPLATE,
@@ -86,12 +106,11 @@ from webapp.integration_mode import (
     confirm_integration_placements,
     register_cached_integration_archive,
 )
-from webapp.auth import (
-    SESSION_COOKIE,
-    LoginRateLimitError,
-    PasswordAuth,
-)
+from webapp.request_logging import install_request_logging
+
 from webapp.task_store import GenerationTaskStore, TaskArtifact
+
+LOGGER = logging.getLogger(__name__)
 
 UPLOAD_ROOT = PROJECT_ROOT / "generated" / "react-uploads"
 RUN_ROOT = PROJECT_ROOT / "generated" / "web-runs"
@@ -123,6 +142,9 @@ class AgentRecord:
     pending: list[dict[str, Any]]
     document_path: Path
     task_mode: str
+    document_sha256: str = ""
+    created_at: float = field(default_factory=time.monotonic)
+    last_used_at: float = field(default_factory=time.monotonic)
     confirmation_previews: dict[str, dict[str, Any]] = field(default_factory=dict)
     confirmed_communication_codes: set[str] = field(default_factory=set)
 
@@ -147,6 +169,7 @@ class AnalysisJob:
     events: list[dict[str, Any]]
     result: dict[str, Any] | None = None
     error: str | None = None
+    request_id: str = "-"
 
 
 _CACHED_REPLAY_TIMELINE = (
@@ -196,10 +219,124 @@ _DOWNLOADS: dict[str, DownloadRecord] = {}
 _LOCK = threading.Lock()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _release_sessions_for_document(document_sha256: str, task_mode: str) -> list[str]:
+    """Release unfinished sessions of the same document so a re-upload regenerates."""
+    with _LOCK:
+        stale = [
+            session_id
+            for session_id, record in _AGENT_SESSIONS.items()
+            if record.document_sha256 == document_sha256
+            and record.task_mode == task_mode
+        ]
+        for session_id in stale:
+            _AGENT_SESSIONS.pop(session_id, None)
+    for session_id in stale:
+        LOGGER.info(
+            "重复上传同一文档，已释放旧会话 sessionId=%s documentSha256=%s taskMode=%s",
+            session_id,
+            document_sha256[:12],
+            task_mode,
+        )
+    if stale:
+        _reclaim_memory()
+    return stale
+
+
+SESSION_JANITOR_INTERVAL_SECONDS = 60.0
+DEFAULT_AGENT_SESSION_TTL_SECONDS = 7200.0
+DEFAULT_ANALYSIS_JOB_TTL_SECONDS = 3600.0
+
+
+def _ttl_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(value, 0.0)
+
+
+def _reclaim_memory() -> None:
+    """Return freed Python heap pages to the OS so RSS does not stay at peak."""
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        return
+
+
+def _session_id_from_agent_path(path: str) -> str | None:
+    parts = path.split("/")
+    if len(parts) >= 4 and parts[1] == "api" and parts[2] == "agent":
+        session_id = parts[3]
+        if not session_id or session_id == "start":
+            return None
+        return session_id
+    return None
+
+
+def _touch_session_by_path(path: str) -> None:
+    """Refresh last-used time for any API operation on the session (TTL renews)."""
+    session_id = _session_id_from_agent_path(path)
+    if not session_id:
+        return
+    with _LOCK:
+        record = _AGENT_SESSIONS.get(session_id)
+    if record is not None:
+        record.last_used_at = time.monotonic()
+
+
+def _purge_expired_sessions(ttl_seconds: float | None = None) -> list[str]:
+    """Release sessions idle past the TTL (not a concurrency cap)."""
+    ttl = (
+        _ttl_seconds("AGENT_SESSION_TTL_SECONDS", DEFAULT_AGENT_SESSION_TTL_SECONDS)
+        if ttl_seconds is None
+        else ttl_seconds
+    )
+    if ttl <= 0:
+        return []
+    now = time.monotonic()
+    with _LOCK:
+        expired = [
+            session_id
+            for session_id, record in _AGENT_SESSIONS.items()
+            if now - record.last_used_at > ttl
+        ]
+        for session_id in expired:
+            _AGENT_SESSIONS.pop(session_id, None)
+    for session_id in expired:
+        LOGGER.warning(
+            "Agent 会话超时未使用，已自动释放 sessionId=%s ttlSeconds=%.0f",
+            session_id,
+            ttl,
+        )
+    if expired:
+        _reclaim_memory()
+    return expired
+
+
 def _http_error(error: Exception, *, status_code: int = 400) -> HTTPException:
     detail: dict[str, Any] = {"message": str(error)}
     if isinstance(error, PlacementValidationError):
         detail["issues"] = list(error.issues)
+    LOGGER.warning(
+        "请求处理失败 status=%s errorType=%s error=%s",
+        status_code,
+        type(error).__name__,
+        error,
+    )
     return HTTPException(status_code=status_code, detail=detail)
 
 
@@ -217,7 +354,32 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
     target = target_dir / original_name
     with target.open("wb") as output:
         shutil.copyfileobj(upload.file, output)
-    return target.resolve()
+    resolved = target.resolve()
+    if suffix in {".doc", ".docx"}:
+        kind = sniff_document_format(resolved)
+        invalid = (suffix == ".docx" and kind != "docx") or (
+            suffix == ".doc" and kind not in {"doc", "docx"}
+        )
+        if invalid:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            LOGGER.warning(
+                "上传文件格式与后缀不符 filename=%s suffix=%s actualKind=%s",
+                original_name,
+                suffix,
+                kind,
+            )
+            raise HTTPException(
+                status_code=415,
+                detail={"message": describe_document_format(kind)},
+            )
+    LOGGER.info(
+        "上传文件已保存 filename=%s suffix=%s sizeBytes=%d target=%s",
+        original_name,
+        suffix,
+        resolved.stat().st_size,
+        resolved,
+    )
+    return resolved
 
 
 def _register_download(path_value: str | Path | None, filename: str | None = None) -> str | None:
@@ -229,6 +391,12 @@ def _register_download(path_value: str | Path | None, filename: str | None = Non
     token = uuid4().hex
     with _LOCK:
         _DOWNLOADS[token] = DownloadRecord(path=path, filename=filename or path.name)
+    LOGGER.debug(
+        "下载令牌已登记 token=%s filename=%s sizeBytes=%d",
+        token,
+        filename or path.name,
+        path.stat().st_size,
+    )
     return f"/api/downloads/{token}"
 
 
@@ -2059,6 +2227,9 @@ def create_app(
 ) -> FastAPI:
     if demo_replay_seconds < 0:
         raise ValueError("demo_replay_seconds 不能小于 0。")
+    if load_auth_from_environment:
+        load_project_env()
+    logging_options = configure_logging()
     task_store = GenerationTaskStore(task_database or TASK_DATABASE)
     distiller_cache = DistillationCache(
         distiller_cache_root or DISTILLER_CACHE_ROOT
@@ -2066,8 +2237,7 @@ def create_app(
     analysis_jobs: dict[str, AnalysisJob] = {}
     analysis_locks: dict[str, threading.Lock] = {}
     analysis_jobs_lock = threading.Lock()
-    if load_auth_from_environment:
-        load_project_env()
+
     auth = (
         PasswordAuth.from_environment()
         if password_auth is None and load_auth_from_environment
@@ -2076,8 +2246,63 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if validate_llm_configuration:
-            get_llm_settings()
-        yield
+            settings = get_llm_settings()
+            LOGGER.info(
+                "AgentBridge 服务启动 LLM model=%s baseUrl=%s timeout=%.1fs "
+                "logLevel=%s logFile=%s",
+                settings.model,
+                settings.base_url,
+                settings.timeout,
+                logging.getLevelName(logging_options.level),
+                logging_options.log_file if logging_options.file_enabled else "-",
+            )
+        else:
+            LOGGER.info("AgentBridge 服务启动（已跳过 LLM 配置校验）")
+
+        def purge_expired_analysis_jobs() -> None:
+            ttl = _ttl_seconds(
+                "ANALYSIS_JOB_TTL_SECONDS", DEFAULT_ANALYSIS_JOB_TTL_SECONDS
+            )
+            if ttl <= 0:
+                return
+            now = time.monotonic()
+            with analysis_jobs_lock:
+                expired = [
+                    job_id
+                    for job_id, job in analysis_jobs.items()
+                    if now - job.started_at > ttl
+                ]
+                for job_id in expired:
+                    analysis_jobs.pop(job_id, None)
+            for job_id in expired:
+                LOGGER.warning(
+                    "工程分析任务超时，已自动释放 jobId=%s ttlSeconds=%.0f",
+                    job_id,
+                    ttl,
+                )
+            if expired:
+                _reclaim_memory()
+
+        stop_event = threading.Event()
+
+        def session_janitor() -> None:
+            while not stop_event.wait(SESSION_JANITOR_INTERVAL_SECONDS):
+                try:
+                    _purge_expired_sessions()
+                    purge_expired_analysis_jobs()
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception("会话清理任务异常")
+
+        threading.Thread(
+            target=session_janitor,
+            name="agentbridge-session-janitor",
+            daemon=True,
+        ).start()
+        try:
+            yield
+        finally:
+            stop_event.set()
+        LOGGER.info("AgentBridge 服务关闭")
 
     app = FastAPI(
         title="AgentBridge React API",
@@ -2261,45 +2486,76 @@ def create_app(
                 )
             job.progress = normalized
             job.message = message
+        LOGGER.debug(
+            "后台分析作业进度 jobId=%s progress=%.2f message=%s",
+            job.job_id,
+            normalized,
+            message,
+        )
 
     def run_analysis_job(job: AnalysisJob) -> None:
+        token = set_request_id(job.request_id)
+        started = time.perf_counter()
+        LOGGER.info(
+            "后台分析作业开始 jobId=%s kind=%s archive=%s sha256=%s",
+            job.job_id,
+            job.kind,
+            job.archive_path,
+            job.archive_sha256,
+        )
         try:
-            entry, cache_hit = load_or_analyze(
-                job.archive_path,
-                lambda value, description: record_job_progress(
-                    job, value, description
-                ),
-            )
-            result = result_for_kind(
-                job.kind,
-                entry,
-                job.archive_path,
-                cache_hit=cache_hit,
-            )
-        except Exception as error:  # noqa: BLE001 - surfaced through polling
+            try:
+                entry, cache_hit = load_or_analyze(
+                    job.archive_path,
+                    lambda value, description: record_job_progress(
+                        job, value, description
+                    ),
+                )
+                result = result_for_kind(
+                    job.kind,
+                    entry,
+                    job.archive_path,
+                    cache_hit=cache_hit,
+                )
+            except Exception as error:  # noqa: BLE001 - surfaced through polling
+                with analysis_jobs_lock:
+                    if job.events:
+                        job.events[-1]["status"] = "error"
+                    job.status = "error"
+                    job.error = str(error)
+                    job.message = str(error)
+                LOGGER.exception(
+                    "后台分析作业失败 jobId=%s kind=%s durationMs=%.1f",
+                    job.job_id,
+                    job.kind,
+                    (time.perf_counter() - started) * 1000,
+                )
+                return
             with analysis_jobs_lock:
                 if job.events:
-                    job.events[-1]["status"] = "error"
-                job.status = "error"
-                job.error = str(error)
-                job.message = str(error)
-            return
-        with analysis_jobs_lock:
-            if job.events:
-                job.events[-1]["status"] = "complete"
-            job.events.append(
-                {
-                    "seq": len(job.events) + 1,
-                    "progress": 1.0,
-                    "message": "分析完成",
-                    "status": "complete",
-                }
+                    job.events[-1]["status"] = "complete"
+                job.events.append(
+                    {
+                        "seq": len(job.events) + 1,
+                        "progress": 1.0,
+                        "message": "分析完成",
+                        "status": "complete",
+                    }
+                )
+                job.cache_hit = cache_hit
+                job.status = "complete"
+                job.progress = 1.0
+                job.message = "分析完成"
+                job.result = result
+            LOGGER.info(
+                "后台分析作业完成 jobId=%s kind=%s cacheHit=%s durationMs=%.1f",
+                job.job_id,
+                job.kind,
+                cache_hit,
+                (time.perf_counter() - started) * 1000,
             )
-            job.cache_hit = cache_hit
-            job.status = "complete"
-            job.progress = 1.0
-            job.message = "分析完成"
-            job.result = result
+        finally:
+            reset_request_id(token)
 
     def job_payload(job: AnalysisJob) -> dict[str, Any]:
         if job.cache_hit and job.result is not None:
@@ -2346,6 +2602,15 @@ def create_app(
             progress=0.0,
             message="已接收 ZIP，准备开始分析",
             events=[],
+            request_id=request_id_var.get(),
+        )
+        LOGGER.info(
+            "后台分析作业已创建 jobId=%s kind=%s archive=%s sha256=%s cacheHit=%s",
+            job.job_id,
+            job.kind,
+            archive_path,
+            archive_sha256,
+            job.cache_hit,
         )
         if cached is not None:
             job.result = result_for_kind(
@@ -2366,6 +2631,13 @@ def create_app(
         return job_payload(job)
 
     public_api_paths = {"/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+    @app.middleware("http")
+    async def refresh_agent_session_activity(
+        request: Request, call_next: Any
+    ) -> Response:
+        _touch_session_by_path(request.url.path)
+        return await call_next(request)
 
     @app.middleware("http")
     async def require_authenticated_api(request: Request, call_next: Any) -> Response:
@@ -2389,6 +2661,8 @@ def create_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
+
+    install_request_logging(app, options=logging_options)
 
     @app.get("/api/auth/status")
     def auth_status(request: Request, response: Response) -> dict[str, bool]:
@@ -2457,13 +2731,22 @@ def create_app(
         archive_path = _save_upload(archive, ALLOWED_ARCHIVE_SUFFIXES)
         try:
             entry, cache_hit = load_or_analyze(archive_path)
-            return integration_result(
+            result = integration_result(
                 entry,
                 archive_path,
                 cache_hit=cache_hit,
             )
         except Exception as error:  # noqa: BLE001 - API must return actionable detail
             raise _http_error(error) from error
+        LOGGER.info(
+            "扩展模式分析完成 archive=%s cacheHit=%s contextId=%s rows=%d status=%s",
+            archive_path.name,
+            cache_hit,
+            result.get("contextId", "-"),
+            len(result.get("rows", [])),
+            result.get("status", "-"),
+        )
+        return result
 
     @app.post("/api/integration/jobs", status_code=202)
     def start_integration_analysis_job(
@@ -2488,6 +2771,7 @@ def create_app(
         with analysis_jobs_lock:
             job = analysis_jobs.get(job_id)
         if job is None:
+            LOGGER.warning("查询分析作业不存在 jobId=%s", job_id)
             raise HTTPException(
                 status_code=404,
                 detail={"message": "分析作业不存在或已失效。"},
@@ -2514,8 +2798,15 @@ def create_app(
         integration_context_id: str = Form(""),
     ) -> dict[str, Any]:
         document_path = _save_upload(document, ALLOWED_DOCUMENT_SUFFIXES)
+        LOGGER.info(
+            "Agent 会话创建开始 taskMode=%s document=%s integrationContextId=%s",
+            task_mode,
+            document_path.name,
+            integration_context_id or "-",
+        )
         try:
             document_path = convert_doc_to_docx(document_path)
+            document_sha256 = _sha256_file(document_path)
             load_project_env()
             services = WorkflowServices()
             if task_mode == EXTEND_TASK_MODE:
@@ -2541,19 +2832,54 @@ def create_app(
                 }
             )
             pending = reconcile_pending_confirmations(partial_ir, pending)
+            released_sessions = _release_sessions_for_document(
+                document_sha256, task_mode
+            )
         except Exception as error:  # noqa: BLE001
+            LOGGER.exception(
+                "Agent 会话创建失败 taskMode=%s document=%s errorType=%s",
+                task_mode,
+                document_path,
+                type(error).__name__,
+            )
             raise _http_error(error) from error
         session_id = uuid4().hex
-        record = AgentRecord(workflow, partial_ir, pending, document_path, task_mode)
+        record = AgentRecord(
+            workflow,
+            partial_ir,
+            pending,
+            document_path,
+            task_mode,
+            document_sha256=document_sha256,
+        )
         with _LOCK:
             _AGENT_SESSIONS[session_id] = record
+        LOGGER.info(
+            "Agent 会话已创建 sessionId=%s taskMode=%s document=%s "
+            "pendingConfirmations=%d replacedSessions=%d runDir=%s",
+            session_id,
+            task_mode,
+            document_path.name,
+            len(pending),
+            len(released_sessions),
+            workflow.run_dir,
+        )
         return _agent_payload(session_id, record)
 
     @app.delete("/api/agent/{session_id}")
     def release_agent_session(session_id: str) -> dict[str, Any]:
         with _LOCK:
             released = _AGENT_SESSIONS.pop(session_id, None) is not None
-        return {"sessionId": session_id, "released": released}
+        if released:
+            _reclaim_memory()
+            LOGGER.info("Agent 会话已释放 sessionId=%s", session_id)
+        else:
+            LOGGER.info("Agent 会话不存在或已释放 sessionId=%s", session_id)
+        return {
+            "sessionId": session_id,
+            "released": released,
+            "alreadyReleased": not released,
+        }
 
     @app.post(
         "/api/agent/{session_id}/confirmations/transactions.entryType/preview"
@@ -2668,6 +2994,12 @@ def create_app(
             record.partial_ir = updated
             record.pending = _clear_entry_type_pending(updated, record.pending)
             record.confirmation_previews.pop("transactions.entryType", None)
+            LOGGER.info(
+                "入口类型确认已提交 sessionId=%s transactions=%d entryType=%s",
+                session_id,
+                len(selected),
+                values["entryType"],
+            )
             return _agent_payload(session_id, record)
 
     @app.post(
@@ -2782,6 +3114,11 @@ def create_app(
                 "cryptography",
             )
             record.confirmation_previews.pop("cryptography.review", None)
+            LOGGER.info(
+                "加解密配置确认已提交 sessionId=%s transactions=%d",
+                session_id,
+                len(expected_codes),
+            )
             return _agent_payload(session_id, record)
 
     @app.post(
@@ -2995,6 +3332,12 @@ def create_app(
                     "communications",
                 )
             record.confirmation_previews.pop("communications.review", None)
+            LOGGER.info(
+                "通讯入口确认已提交 sessionId=%s batchCodes=%d remainingCodes=%d",
+                session_id,
+                len(selected_codes),
+                len(remaining_codes),
+            )
             return _agent_payload(session_id, record)
 
     @app.put("/api/agent/{session_id}/groups/{group_name}")
@@ -3045,6 +3388,12 @@ def create_app(
             record.pending,
             group_name,
         )
+        LOGGER.info(
+            "确认分组已更新 sessionId=%s group=%s remainingPending=%d",
+            session_id,
+            group_name,
+            len(record.pending),
+        )
         return _agent_payload(session_id, record)
 
     @app.post("/api/agent/{session_id}/continue")
@@ -3066,6 +3415,13 @@ def create_app(
                     "message": "请先在入口交易清单中预览并确认 HTTP 或 SOCKET 入口类型。"
                 },
             )
+        LOGGER.info(
+            "Agent 工作流继续开始 sessionId=%s taskMode=%s runDir=%s pending=%d",
+            session_id,
+            record.task_mode,
+            record.workflow.run_dir,
+            len(record.pending),
+        )
         record.pending = reconcile_pending_confirmations(
             record.partial_ir,
             record.pending,
@@ -3127,6 +3483,8 @@ def create_app(
                 else "validation_error",
                 "status": final.get("status", "failed"),
                 "validationPassed": bool(final.get("validationPassed")),
+                "validationStatus": final.get("validationStatus")
+                or ("passed" if final.get("validationPassed") else "failed"),
                 "generationAttempts": final.get("generationAttempts", 0),
                 "events": final.get("events", []),
                 "updates": [next(iter(update), "") for update in updates],
@@ -3145,11 +3503,26 @@ def create_app(
                 metadata=response_payload,
                 artifacts=artifacts,
             )
+            LOGGER.info(
+                "生成任务已落库 taskId=%s sessionId=%s status=%s validationPassed=%s "
+                "generationAttempts=%s artifacts=%d",
+                task_id,
+                session_id,
+                response_payload["status"],
+                response_payload["validationPassed"],
+                response_payload["generationAttempts"],
+                len(artifacts),
+            )
         except Exception as error:  # noqa: BLE001
+            LOGGER.exception("Agent 工作流继续失败 sessionId=%s", session_id)
             raise _http_error(error) from error
-        with _LOCK:
-            _AGENT_SESSIONS.pop(session_id, None)
-        return {
+        finally:
+            # 会话结束（成功或失败）即释放，并把空闲堆页归还给 OS
+            with _LOCK:
+                released = _AGENT_SESSIONS.pop(session_id, None) is not None
+            if released:
+                _reclaim_memory()
+        result = {
             **response_payload,
             "taskId": task_id,
             "downloads": _persistent_downloads(
@@ -3157,6 +3530,18 @@ def create_app(
                 (artifact.kind for artifact in artifacts),
             ),
         }
+        LOGGER.info(
+            "Agent 工作流完成 sessionId=%s taskId=%s status=%s validationPassed=%s "
+            "generationAttempts=%s generatedFiles=%d nodes=%s",
+            session_id,
+            task_id,
+            response_payload["status"],
+            response_payload["validationPassed"],
+            response_payload["generationAttempts"],
+            len(response_payload.get("generatedFiles", [])),
+            response_payload.get("updates", []),
+        )
+        return result
 
     @app.get("/api/tasks")
     def list_generated_tasks(limit: int = 50, offset: int = 0) -> dict[str, Any]:
@@ -3190,6 +3575,13 @@ def create_app(
                 detail={"message": "生成任务附件不存在。"},
             )
         filename = quote(artifact.filename)
+        LOGGER.info(
+            "任务附件下载 taskId=%s kind=%s filename=%s sizeBytes=%d",
+            task_id,
+            kind,
+            artifact.filename,
+            len(artifact.content),
+        )
         return Response(
             artifact.content,
             media_type=artifact.media_type,
@@ -3215,17 +3607,34 @@ def create_app(
             raise _http_error(error) from error
         except Exception as error:  # noqa: BLE001
             raise _http_error(error) from error
-        return distiller_result(entry, cache_hit=cache_hit)
+        result = distiller_result(entry, cache_hit=cache_hit)
+        LOGGER.info(
+            "工程骨架分析完成 archive=%s cacheHit=%s project=%s classes=%s",
+            archive_path.name,
+            cache_hit,
+            result.get("projectName", "-"),
+            result.get("summary", {}).get("totalClasses")
+            if isinstance(result.get("summary"), dict)
+            else None,
+        )
+        return result
 
     @app.get("/api/downloads/{token}")
     def download(token: str) -> FileResponse:
         with _LOCK:
             record = _DOWNLOADS.get(token)
         if record is None or not record.path.is_file():
+            LOGGER.warning("下载令牌不存在或文件已失效 token=%s", token)
             raise HTTPException(
                 status_code=404,
                 detail={"message": "下载文件不存在或已失效。"},
             )
+        LOGGER.info(
+            "文件下载 token=%s filename=%s sizeBytes=%d",
+            token,
+            record.filename,
+            record.path.stat().st_size,
+        )
         return FileResponse(record.path, filename=record.filename)
 
     app.mount(
@@ -3246,4 +3655,11 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
+    LOGGER.info("以开发模式启动 FastAPI 服务 host=127.0.0.1 port=8000")
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=8000,
+        reload=False,
+        access_log=False,
+    )

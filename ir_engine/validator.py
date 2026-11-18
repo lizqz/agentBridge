@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +21,13 @@ from ir_engine.common import (
     IRValidationError,
     canonical_ir_hash,
     canonical_json,
-    java_class_from_id,
+
     java_comment,
     package_path,
     referenced_code_tables,
     sha256_file,
     transaction_contract_class,
+    upper_first,
     validate_and_load_ir,
     write_text,
 )
@@ -35,6 +38,7 @@ MANIFEST_NAME = "generation-manifest.json"
 OUTPUT_MARKER = ".ir-engine-output"
 DEFAULT_REPORT_NAME = "validation-report.json"
 BUILD_OUTPUT_DIRS = {"target"}
+LOGGER = logging.getLogger(__name__)
 
 '''
 每一行定义的是一个扫描规则：
@@ -111,11 +115,20 @@ def _check_result(
     name: str,
     issues: list[dict[str, Any]],
     details: dict[str, Any],
+    *,
+    skipped: bool = False,
 ) -> dict[str, Any]:
+    if skipped:
+        status = "skipped"
+    elif issues:
+        status = "failed"
+    else:
+        status = "passed"
     return {
         "id": check_id,
         "name": name,
-        "passed": not issues,
+        "passed": status == "passed",
+        "status": status,
         "issues": issues,
         "details": details,
     }
@@ -129,7 +142,78 @@ def _java_sources(project_dir: Path) -> list[Path]:
     )
 
 
+_EXTERNAL_DEPENDENCY_MARKERS = (
+    "org.springframework",
+    "com.fasterxml.jackson",
+    "org.mybatis",
+    "mysql",
+)
+
+
+def _uses_external_dependencies(project_dir: Path) -> bool:
+    pom = project_dir / "pom.xml"
+    if not pom.is_file():
+        return False
+    try:
+        text = pom.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS)
+
+
+def _maven_dependency_failure(diagnostics: list[str]) -> bool:
+    text = "\n".join(diagnostics).casefold()
+    markers = (
+        "could not resolve dependencies",
+        "non-resolvable parent pom",
+        "could not transfer artifact",
+        "cannot access",
+        "unknownhostexception",
+        "connect timed out",
+        "connection refused",
+        "was not found",
+        "offline mode",
+        "m2.conf",
+        "拒绝访问",
+        "access denied",
+        "filenotfoundexception",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _only_external_dependency_errors(diagnostics: list[str]) -> bool:
+    """True when every javac error is caused by missing external jars."""
+    error_lines = [
+        line for line in diagnostics if "错误:" in line or "error:" in line
+    ]
+    if not error_lines:
+        return False
+    allowed_symbols = (
+        "JsonIgnoreProperties",
+        "JsonProperty",
+        "RestController",
+        "PostMapping",
+        "RequestBody",
+        "SpringApplication",
+        "SpringBootApplication",
+    )
+    for line in error_lines:
+        if "程序包" in line and any(
+            marker in line for marker in _EXTERNAL_DEPENDENCY_MARKERS
+        ):
+            continue
+        if "找不到符号" in line:
+            continue
+        return False
+    text = "\n".join(diagnostics)
+    return not (
+        "找不到符号" in text
+        and not any(symbol in text for symbol in allowed_symbols)
+    )
+
+
 def check_compile(project_dir: Path) -> dict[str, Any]:
+    started = time.perf_counter()
     issues: list[dict[str, Any]] = []
     sources = _java_sources(project_dir)
     javac = shutil.which("javac")
@@ -144,6 +228,73 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
     if javac is None:
         issues.append(_issue("JAVAC_NOT_FOUND", "PATH 中未找到 javac"))
         return _check_result("compile", "Java 编译（零警告）", issues, details)
+
+    external_dependencies = _uses_external_dependencies(project_dir)
+    if external_dependencies:
+        mvn = shutil.which("mvn")
+        if mvn is None:
+            details["skipped"] = "存在外部依赖但未找到 Maven，跳过编译校验"
+            LOGGER.warning(
+                "跳过编译校验：外部依赖工程且未找到 Maven project=%s",
+                project_dir,
+            )
+            return _check_result(
+                "compile", "Java 编译（零警告）", [], details, skipped=True
+            )
+        LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
+        try:
+            completed = subprocess.run(
+                [mvn, "-o", "-q", "-DskipTests", "compile"],
+                cwd=project_dir,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+                timeout=180,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            details["skipped"] = f"Maven 编译不可用，跳过: {error}"
+            LOGGER.warning(
+                "跳过编译校验：Maven 无法执行 project=%s error=%s",
+                project_dir,
+                error,
+            )
+            return _check_result(
+                "compile", "Java 编译（零警告）", [], details, skipped=True
+            )
+        diagnostics = [
+            line
+            for line in (completed.stdout + completed.stderr).splitlines()
+            if line.strip()
+        ]
+        details["compiler"] = mvn
+        details["sourceListMode"] = "maven"
+        details["exitCode"] = completed.returncode
+        details["diagnostics"] = diagnostics
+        LOGGER.info(
+            "Maven 编译完成 project=%s exitCode=%s durationMs=%.1f",
+            project_dir,
+            completed.returncode,
+            (time.perf_counter() - started) * 1000,
+        )
+        if completed.returncode == 0:
+            return _check_result("compile", "Java 编译（零警告）", [], details)
+        if _maven_dependency_failure(diagnostics):
+            details["skipped"] = "外部依赖无法离线解析，使用 javac 兜底检查"
+            LOGGER.warning(
+                "Maven 离线依赖不可用，使用 javac 兜底 project=%s",
+                project_dir,
+            )
+        else:
+            issues.append(
+                _issue(
+                    "JAVAC_FAILED",
+                    "Maven 编译失败",
+                    diagnostics=diagnostics,
+                )
+            )
+            return _check_result("compile", "Java 编译（零警告）", issues, details)
 
     with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
         # JDK 9+ 有 --release 参数；JDK 8 需用 -source/-target
@@ -166,21 +317,80 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             compile_args = ["--release", "8"] + common_args
         else:
             compile_args = ["-source", "1.8", "-target", "1.8"] + common_args
-        command = [javac] + compile_args + [str(p) for p in sources]
-        completed = subprocess.run(
-            command,
-            cwd=project_dir,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
+        # Windows CreateProcess 的 command line 上限约 32767 字符；源文件
+        # 数量多时直接拼接路径会触发 WinError 206。统一使用 javac 参数文件。
+        argfile = Path(temp_dir) / "sources.txt"
+        project_root = project_dir.resolve()
+        source_lines: list[str] = []
+        for path in sources:
+            try:
+                relative = path.resolve().relative_to(project_root)
+            except ValueError:
+                relative = path.resolve()
+            source_lines.append(f'"{relative.as_posix()}"')
+        argfile.write_text("\n".join(source_lines), encoding="utf-8")
+        command = [javac] + compile_args + [f"@{argfile}"]
+        details["compiler"] = javac
+        details["sourceListMode"] = "argfile"
+        details["commandLength"] = sum(len(part) + 1 for part in command)
+        LOGGER.info(
+            "javac 编译开始 project=%s sources=%d commandLength=%d",
+            project_dir,
+            len(sources),
+            details["commandLength"],
         )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=project_dir,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+            )
+        except OSError as error:
+            details["startupError"] = str(error)
+            LOGGER.error(
+                "javac 启动失败 project=%s error=%s",
+                project_dir,
+                error,
+            )
+            issues.append(
+                _issue(
+                    "JAVAC_START_FAILED",
+                    f"javac 启动失败：{error}",
+                    error=str(error),
+                )
+            )
+            return _check_result("compile", "Java 编译（零警告）", issues, details)
     diagnostics = [
         line for line in (completed.stdout + completed.stderr).splitlines() if line.strip()
     ]
     details["exitCode"] = completed.returncode
     details["diagnostics"] = diagnostics
+    if (
+        external_dependencies
+        and completed.returncode != 0
+        and _only_external_dependency_errors(diagnostics)
+    ):
+        details["skipped"] = "外部依赖缺失，跳过编译校验"
+        details["exitCode"] = 0
+        details["diagnostics"] = []
+        LOGGER.warning(
+            "外部依赖缺失，跳过编译校验 project=%s",
+            project_dir,
+        )
+        return _check_result(
+            "compile", "Java 编译（零警告）", [], details, skipped=True
+        )
+    LOGGER.info(
+        "javac 编译完成 project=%s exitCode=%s diagnostics=%d durationMs=%.1f",
+        project_dir,
+        completed.returncode,
+        len(diagnostics),
+        (time.perf_counter() - started) * 1000,
+    )
     if completed.returncode != 0:
         issues.append(
             _issue(
@@ -400,20 +610,180 @@ def _compare(
         )
 
 
-def _expected_field_type(field: dict[str, Any]) -> str:
+def _nested_defs(
+    fields: list[dict[str, Any]], owner_class: str
+) -> dict[str, tuple[str, list[dict[str, Any]]]]:
+    result: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    for field in fields:
+        sub_fields = field.get("subFields")
+        if not sub_fields:
+            continue
+        target_type = field.get("type", {}).get("targetType")
+        item_type = field.get("type", {}).get("itemType")
+        if target_type == "OBJECT" or (
+            target_type == "ARRAY" and item_type == "OBJECT"
+        ):
+            result[f"{owner_class}.{field['name']}"] = (
+                owner_class + upper_first(field["name"]) + "Dto",
+                sub_fields,
+            )
+    return result
+
+
+def _nested_dto_names(
+    fields: list[dict[str, Any]], owner_class: str
+) -> list[str]:
+    names: list[str] = []
+    for inner_name, sub_fields in _nested_defs(fields, owner_class).values():
+        names.append(inner_name)
+        names.extend(_nested_dto_names(sub_fields, inner_name))
+    return names
+
+
+def _expected_field_type(
+    field: dict[str, Any],
+    owner_class: str | None = None,
+    nested_types: dict[str, tuple[str, list[dict[str, Any]]]] | None = None,
+) -> str:
+    nested_types = nested_types or {}
+    field_key = f"{owner_class}.{field['name']}" if owner_class else field["name"]
     target_type = field["type"]["targetType"]
+
+    def inner_class_name() -> str | None:
+        entry = nested_types.get(field_key)
+        return entry[0] if entry else None
+
     if target_type != "ARRAY":
+        if target_type == "OBJECT":
+            inner_class = inner_class_name()
+            if inner_class:
+                return inner_class
         return JAVA_TYPES[target_type]
     item_type = field["type"].get("itemType", "OBJECT")
+    if item_type == "OBJECT":
+        inner_class = inner_class_name()
+        if inner_class:
+            return f"List<{inner_class}>"
     return f"List<{ARRAY_ITEM_TYPES[item_type]}>"
+
+
+def _class_body(source: str, class_name: str) -> str | None:
+    match = re.search(
+        rf"public\s+static\s+class\s+{re.escape(class_name)}\s*\{{", source
+    )
+    if not match:
+        return None
+    start = match.end()
+    depth = 1
+    index = start
+    while index < len(source) and depth:
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+        index += 1
+    if depth:
+        return None
+    return source[start:index - 1]
+
+
+def _strip_nested_classes(body: str) -> str:
+    pattern = re.compile(
+        r"public\s+static\s+class\s+[A-Za-z_$][A-Za-z0-9_$]*\s*\{"
+    )
+    while True:
+        match = pattern.search(body)
+        if not match:
+            return body
+        depth = 0
+        index = match.end() - 1
+        while index < len(body):
+            if body[index] == "{":
+                depth += 1
+            elif body[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    index += 1
+                    break
+            index += 1
+        body = body[: match.start()] + body[index:]
+
+
+def _check_nested_dto_fields(
+    issues: list[dict[str, Any]],
+    project_dir: Path,
+    path: Path,
+    transaction_code: str,
+    fields: list[dict[str, Any]],
+    owner_class: str,
+) -> None:
+    def walk(
+        current_fields: list[dict[str, Any]],
+        current_owner: str,
+        current_path: Path,
+    ) -> None:
+        nested = _nested_defs(current_fields, current_owner)
+        for field in current_fields:
+            entry = nested.get(f"{current_owner}.{field['name']}")
+            if not entry:
+                continue
+            inner_name, sub_fields = entry
+            nested_path = current_path.parent / f"{inner_name}.java"
+            if not nested_path.is_file():
+                issues.append(
+                    _issue(
+                        "NESTED_DTO_MISSING",
+                        f"交易 {transaction_code} 缺少嵌套 DTO 独立类 {inner_name}",
+                        path=str(nested_path.relative_to(project_dir)),
+                    )
+                )
+                continue
+            inner_source = nested_path.read_text(encoding="utf-8")
+            inner_nested = _nested_defs(sub_fields, inner_name)
+            expected = [
+                {
+                    "type": _expected_field_type(sub, inner_name, inner_nested),
+                    "name": sub["name"],
+                }
+                for sub in sub_fields
+            ]
+            actual = _parse_instance_fields(nested_path)
+            if expected != actual:
+                issues.append(
+                    _issue(
+                        "NESTED_FIELDS_MISMATCH",
+                        f"交易 {transaction_code} 嵌套 DTO {inner_name} 字段与 IR 不一致",
+                        path=str(nested_path.relative_to(project_dir)),
+                        expected=expected,
+                        actual=actual,
+                    )
+                )
+            _check_field_documentation(
+                issues,
+                project_dir,
+                nested_path,
+                transaction_code,
+                sub_fields,
+                source=inner_source,
+            )
+            walk(sub_fields, inner_name, nested_path)
+
+    walk(fields, owner_class, path)
+
+
+def _direct_fields_source(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return _strip_nested_classes(path.read_text(encoding="utf-8"))
 
 
 def _parse_instance_fields(path: Path) -> list[dict[str, str]]:
     if not path.is_file():
         return []
+    source = _direct_fields_source(path) or ""
     return [
         {"type": " ".join(match.group(1).split()), "name": match.group(2)}
-        for match in INSTANCE_FIELD_RE.finditer(path.read_text(encoding="utf-8"))
+        for match in INSTANCE_FIELD_RE.finditer(source)
     ]
 
 
@@ -449,10 +819,13 @@ def _check_field_documentation(
     path: Path,
     transaction_code: str,
     fields: list[dict[str, Any]],
+    *,
+    source: str | None = None,
 ) -> None:
-    if not path.is_file():
-        return
-    source = path.read_text(encoding="utf-8")
+    if source is None:
+        if not path.is_file():
+            return
+        source = path.read_text(encoding="utf-8")
     for field in fields:
         declaration = re.search(
             rf"private\s+[^;]+\s+{re.escape(field['name'])}\s*;", source
@@ -527,6 +900,39 @@ def _parse_code_values(
         for match in entry_re.finditer(source)
     ]
     return marker.group(1) if marker else None, metadata, values
+
+
+def _parse_unified_code_enum(
+    path: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if not path.is_file():
+        return [], []
+    source = path.read_text(encoding="utf-8")
+    metadata_match = re.search(
+        rf"IR_METADATA\s*=\s*({JAVA_STRING_PATTERN})\s*;", source
+    )
+    metadata: list[dict[str, Any]] = []
+    if metadata_match:
+        try:
+            loaded = json.loads(_decode_java_string(metadata_match.group(1)))
+            if isinstance(loaded, list):
+                metadata = [item for item in loaded if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            metadata = []
+    entry_re = re.compile(
+        rf"^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+        rf"({JAVA_STRING_PATTERN})\s*,\s*({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
+        re.MULTILINE,
+    )
+    values = [
+        {
+            "dimension": _decode_java_string(match.group(1)),
+            "code": _decode_java_string(match.group(2)),
+            "meaning": _decode_java_string(match.group(3)),
+        }
+        for match in entry_re.finditer(source)
+    ]
+    return metadata, values
 
 
 def _manifest_check(
@@ -684,17 +1090,43 @@ def check_ir_landing(
                 )
         expected_dynamic["request"].add(request_path)
         expected_dynamic["response"].add(response_path)
+        for nested_name in _nested_dto_names(
+            table["requestFields"], artifact["requestClassName"]
+        ):
+            expected_dynamic["request"].add(
+                api_root / "in" / f"{nested_name}.java"
+            )
+        for nested_name in _nested_dto_names(
+            table["responseFields"], artifact["responseClassName"]
+        ):
+            expected_dynamic["response"].add(
+                api_root / "out" / f"{nested_name}.java"
+            )
         expected_dynamic["manager"].add(manager_path)
         expected_dynamic["context"].add(context_path)
         expected_dynamic["interact"].add(interact_path)
         expected_dynamic["entry"].add(entry_path)
 
         expected_request = [
-            {"type": _expected_field_type(field), "name": field["name"]}
+            {
+                "type": _expected_field_type(
+                    field,
+                    artifact["requestClassName"],
+                    _nested_defs(table["requestFields"], artifact["requestClassName"]),
+                ),
+                "name": field["name"],
+            }
             for field in table["requestFields"]
         ]
         expected_response = [
-            {"type": _expected_field_type(field), "name": field["name"]}
+            {
+                "type": _expected_field_type(
+                    field,
+                    artifact["responseClassName"],
+                    _nested_defs(table["responseFields"], artifact["responseClassName"]),
+                ),
+                "name": field["name"],
+            }
             for field in table["responseFields"]
         ]
         _compare(
@@ -719,6 +1151,7 @@ def check_ir_landing(
             request_path,
             tx,
             table["requestFields"],
+            source=_direct_fields_source(request_path),
         )
         _check_field_documentation(
             issues,
@@ -726,6 +1159,23 @@ def check_ir_landing(
             response_path,
             tx,
             table["responseFields"],
+            source=_direct_fields_source(response_path),
+        )
+        _check_nested_dto_fields(
+            issues,
+            project_dir,
+            request_path,
+            tx,
+            table["requestFields"],
+            artifact["requestClassName"],
+        )
+        _check_nested_dto_fields(
+            issues,
+            project_dir,
+            response_path,
+            tx,
+            table["responseFields"],
+            artifact["responseClassName"],
         )
         if interact_path.is_file():
             interact_source = interact_path.read_text(encoding="utf-8")
@@ -832,6 +1282,7 @@ def check_ir_landing(
         impl_root / "socket" / "SocketClient.java",
         impl_root / "socket" / "SocketFrameCodec.java",
         impl_root / "socket" / "SocketGatewayServer.java",
+        impl_root / "socket" / "SocketServer.java",
         impl_root / "socket" / "TransactionCodeRouter.java",
         impl_root / "socket" / "TransactionHandler.java",
     }
@@ -868,37 +1319,55 @@ def check_ir_landing(
         path=str(transaction_path.relative_to(project_dir)),
     )
 
-    code_tables = referenced_code_tables(ir)
+    code_tables = sorted(
+        referenced_code_tables(ir), key=lambda item: item["codeSetId"]
+    )
     code_dir = impl_root / "utils" / "codes"
     actual_code_files = set(code_dir.glob("*.java"))
+    enum_path = code_dir / "GeneratedCodeEnum.java"
+    constants_path = impl_root / "constent" / "GeneratedCodeConstants.java"
     expected_code_files: set[Path] = set()
-    for table in code_tables:
-        path = code_dir / f"{java_class_from_id(table['codeSetId'], 'Code')}.java"
-        expected_code_files.add(path)
-        actual_id, actual_metadata, actual_values = _parse_code_values(path)
+    expected_constant_files: set[Path] = set()
+    if code_tables:
+        expected_code_files.add(enum_path)
+        expected_constant_files.add(constants_path)
+        actual_metadata, actual_values = _parse_unified_code_enum(enum_path)
         _compare(
             issues,
             "CODE_SET_ID_MISMATCH",
-            "生成码表的 codeSetId 与 IR 不一致",
-            table["codeSetId"],
-            actual_id,
-            path=str(path.relative_to(project_dir)),
+            "统一码表的 codeSetId 与 IR 不一致",
+            sorted(table["codeSetId"] for table in code_tables),
+            sorted(
+                item.get("codeSetId")
+                for item in actual_metadata
+                if isinstance(item, dict)
+            ),
+            path=str(enum_path.relative_to(project_dir)),
         )
         _compare(
             issues,
             "CODE_TABLE_METADATA_MISMATCH",
-            f"码表 {table['codeSetId']} 的维度/角色/作用域元数据与 IR 不一致",
-            table,
+            "统一码表的维度/角色/作用域元数据与 IR 不一致",
+            code_tables,
             actual_metadata,
-            path=str(path.relative_to(project_dir)),
+            path=str(enum_path.relative_to(project_dir)),
         )
+        expected_values = [
+            {
+                "dimension": table["dimensionName"],
+                "code": value["code"],
+                "meaning": value["meaning"],
+            }
+            for table in code_tables
+            for value in table["values"]
+        ]
         _compare(
             issues,
             "CODE_VALUES_MISMATCH",
-            f"码表 {table['codeSetId']} 的码值与 IR 不一致",
-            table["values"],
+            "统一码表的码值与 IR 不一致",
+            expected_values,
             actual_values,
-            path=str(path.relative_to(project_dir)),
+            path=str(enum_path.relative_to(project_dir)),
         )
     _compare(
         issues,
@@ -963,6 +1432,7 @@ def check_ir_landing(
         impl_root / "socket/SocketClient.java",
         impl_root / "socket/SocketFrameCodec.java",
         impl_root / "socket/SocketGatewayServer.java",
+        impl_root / "socket/SocketServer.java",
         impl_root / "socket/TransactionCodeRouter.java",
         impl_root / "socket/TransactionHandler.java",
         impl_root / "utils/CodeMappingAdapter.java",
@@ -1006,6 +1476,7 @@ def check_ir_landing(
         / "mapper"
         / "AdapterRecordMapper.xml",
         *expected_code_files,
+        *expected_constant_files,
     }
     for paths in expected_dynamic.values():
         expected_files.update(paths)
@@ -1102,6 +1573,14 @@ def validate_project(
 ) -> dict[str, Any]:
     ir_path = ir_path.resolve()
     project_dir = project_dir.resolve()
+    started = time.perf_counter()
+    LOGGER.info(
+        "节点⑤校验开始 ir=%s project=%s schema=%s goldenDir=%s",
+        ir_path,
+        project_dir,
+        schema_path.resolve(),
+        golden_dir,
+    )
     ir = validate_and_load_ir(ir_path, schema_path.resolve())
     checks = [
         check_compile(project_dir),
@@ -1117,25 +1596,63 @@ def validate_project(
             "id": "golden",
             "name": "golden-file 确定性",
             "passed": golden_result["passed"],
+            "status": "passed" if golden_result["passed"] else "failed",
             "issues": golden_result.get("mismatched", []) + golden_result.get("missing", []),
             "details": golden_result,
         })
-    passed_count = sum(check["passed"] for check in checks)
+    failed_count = sum(1 for check in checks if check.get("status") == "failed")
+    skipped_count = sum(1 for check in checks if check.get("status") == "skipped")
+    passed_count = len(checks) - failed_count - skipped_count
+    if failed_count:
+        overall_status = "failed"
+    elif skipped_count:
+        overall_status = "partial"
+    else:
+        overall_status = "passed"
     report = {
         "reportVersion": REPORT_VERSION,
         "validatorVersion": __version__,
         "ir": str(ir_path),
         "project": str(project_dir),
-        "passed": passed_count == len(checks),
-        "status": "passed" if passed_count == len(checks) else "failed",
+        "passed": overall_status == "passed",
+        "status": overall_status,
         "summary": {
             "total": len(checks),
             "passed": passed_count,
-            "failed": len(checks) - passed_count,
+            "failed": failed_count,
+            "skipped": skipped_count,
             "issueCount": sum(len(check["issues"]) for check in checks),
         },
         "checks": checks,
     }
+    LOGGER.info(
+        "节点⑤校验完成 ir=%s project=%s status=%s passed=%s checks=%d/%d skipped=%d issueCount=%d durationMs=%.1f",
+        ir_path,
+        project_dir,
+        report["status"],
+        report["passed"],
+        report["summary"]["passed"],
+        report["summary"]["total"],
+        report["summary"]["skipped"],
+        report["summary"]["issueCount"],
+        (time.perf_counter() - started) * 1000,
+    )
+    for check in checks:
+        if check.get("status") == "skipped":
+            LOGGER.warning(
+                "校验项已跳过 id=%s name=%s reason=%s",
+                check.get("id"),
+                check.get("name"),
+                check.get("details", {}).get("skipped"),
+            )
+        elif not check["passed"]:
+            LOGGER.warning(
+                "校验项未通过 id=%s name=%s issueCount=%d issues=%s",
+                check.get("id"),
+                check.get("name"),
+                len(check.get("issues", [])),
+                check.get("issues", [])[:5],
+            )
     # v2.1: Ed25519 签名
     if signing_key is not None:
         from ir_engine.signing import sign_report

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
@@ -20,6 +22,7 @@ from .errors import DistillationError
 from .models import LAYERS, DependencyEdge, JavaClass
 
 LLMCallable = Callable[[list[dict[str, str]]], Any]
+LOGGER = logging.getLogger(__name__)
 ARCHITECTURE_FIT_WARNING = "当前七层框架可能不完全适用于此项目"
 ARCHITECTURE_APPLICABILITY = ("适用", "部分适用", "不适用")
 
@@ -90,6 +93,17 @@ def analyze_classes_with_ai(
     )
     request_id = uuid.uuid4().hex
     decisions: dict[str, AIClassDecision] = {}
+    started = time.perf_counter()
+    LOGGER.info(
+        "AI 分层分析开始 requestId=%s projectRoot=%s classes=%d edges=%d batches=%d "
+        "maxAttempts=%d",
+        request_id,
+        root,
+        len(class_list),
+        len(edge_list),
+        len(batches),
+        max_attempts,
+    )
 
     for batch_index, batch in enumerate(batches, start=1):
         batch_id = f"{batch_index}/{len(batches)}"
@@ -124,6 +138,14 @@ def analyze_classes_with_ai(
                 raise AIAnalysisError(f"AI 服务未配置：{error}") from error
             except Exception as error:
                 previous_errors = [str(error)]
+                LOGGER.warning(
+                    "AI 分层批次失败 requestId=%s batch=%s attempt=%d/%d error=%s",
+                    request_id,
+                    batch_id,
+                    attempt,
+                    max_attempts,
+                    previous_errors[0],
+                )
                 if attempt == max_attempts:
                     raise AIAnalysisError(
                         f"AI 分类批次 {batch_id} 在 {max_attempts} 次尝试后仍失败："
@@ -134,6 +156,12 @@ def analyze_classes_with_ai(
 
         if validated is None:
             raise AIAnalysisError(f"AI 分类批次 {batch_id} 没有产生有效结果。")
+        LOGGER.info(
+            "AI 分层批次完成 requestId=%s batch=%s classes=%d",
+            request_id,
+            batch_id,
+            len(validated),
+        )
         decisions.update(validated)
 
     expected = set(class_names)
@@ -141,6 +169,13 @@ def analyze_classes_with_ai(
         missing = sorted(expected - set(decisions))
         extra = sorted(set(decisions) - expected)
         raise AIAnalysisError(f"AI 分类总结果不完整：missing={missing}, extra={extra}")
+    LOGGER.info(
+        "AI 分层分析完成 requestId=%s classes=%d batches=%d durationMs=%.1f",
+        request_id,
+        len(decisions),
+        len(batches),
+        (time.perf_counter() - started) * 1000,
+    )
     return AIAnalysisResult(decisions=decisions, batch_count=len(batches))
 
 
@@ -174,6 +209,15 @@ def generate_ai_interpretation(
     request_id = uuid.uuid4().hex
     previous_errors: list[str] = []
     validated: dict[str, Any] | None = None
+    started = time.perf_counter()
+    LOGGER.info(
+        "AI 架构解读开始 requestId=%s project=%s classes=%d review=%d maxAttempts=%d",
+        request_id,
+        project_name,
+        total_classes,
+        review_count,
+        max_attempts,
+    )
     for attempt in range(1, max_attempts + 1):
         messages = _interpretation_messages(
             request_id=request_id,
@@ -197,6 +241,13 @@ def generate_ai_interpretation(
             raise AIAnalysisError(f"AI 服务未配置：{error}") from error
         except Exception as error:
             previous_errors = [str(error)]
+            LOGGER.warning(
+                "AI 架构解读尝试失败 requestId=%s attempt=%d/%d error=%s",
+                request_id,
+                attempt,
+                max_attempts,
+                previous_errors[0],
+            )
             if attempt == max_attempts:
                 raise AIAnalysisError(
                     f"AI 架构解读报告在 {max_attempts} 次尝试后仍失败："
@@ -207,13 +258,20 @@ def generate_ai_interpretation(
 
     if validated is None:
         raise AIAnalysisError("AI 架构解读报告没有产生有效结果。")
-    return _render_interpretation_markdown(
+    rendered = _render_interpretation_markdown(
         project_name=str(project_name),
         total_classes=total_classes,
         layer_counts=normalized_counts,
         review_count=review_count,
         payload=validated,
     )
+    LOGGER.info(
+        "AI 架构解读完成 requestId=%s chars=%d durationMs=%.1f",
+        request_id,
+        len(rendered),
+        (time.perf_counter() - started) * 1000,
+    )
+    return rendered
 
 
 def assess_architecture_fit(

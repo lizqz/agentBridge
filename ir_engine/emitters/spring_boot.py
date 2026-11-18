@@ -13,6 +13,8 @@ from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
 
 JACKSON_VERSION = "2.17.2"
 SPRING_WEB_VERSION = "5.3.39"
+# Spring Boot 2.7.x is the last Java 8 compatible train.
+SPRING_BOOT_VERSION = "2.7.18"
 
 
 class SpringBootProfile(EmitterProfile):
@@ -43,6 +45,13 @@ class SpringBootProfile(EmitterProfile):
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>{SPRING_BOOT_VERSION}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
         </dependencies>
     </dependencyManagement>"""
 
@@ -65,6 +74,10 @@ class SpringBootProfile(EmitterProfile):
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
                 "            <artifactId>jackson-databind</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter</artifactId>\n"
                 "        </dependency>"
             )
         return ""

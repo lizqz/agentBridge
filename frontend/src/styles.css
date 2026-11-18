@@ -3672,6 +3672,7 @@ td input:focus { border-color: var(--accent); background: var(--surface); outlin
 }
 
 .results-status.passed { color: var(--success); }
+.results-status.partial { color: var(--warning); }
 .results-status.failed { color: var(--error); }
 
 .results-status > div {
@@ -4080,6 +4081,7 @@ td input:focus { border-color: var(--accent); background: var(--surface); outlin
 }
 
 .validation-list > div.pass { color: var(--success); }
+.validation-list > div.skip { color: var(--warning); }
 .validation-list > div.fail { color: var(--error); }
 .validation-list > div > div { display: flex; min-width: 0; flex: 1; flex-direction: column; color: var(--text); }
 .validation-list strong { font-size: 13px; }

@@ -249,17 +249,21 @@ class ReactApiTests(unittest.TestCase):
         unknown = self.client.delete("/api/agent/unknown-session")
 
         self.assertEqual(
-            {"sessionId": session_id, "released": True},
+            {"sessionId": session_id, "released": True, "alreadyReleased": False},
             first.json(),
         )
         self.assertEqual(200, first.status_code)
         self.assertEqual(
-            {"sessionId": session_id, "released": False},
+            {"sessionId": session_id, "released": False, "alreadyReleased": True},
             second.json(),
         )
         self.assertEqual(200, second.status_code)
         self.assertEqual(
-            {"sessionId": "unknown-session", "released": False},
+            {
+                "sessionId": "unknown-session",
+                "released": False,
+                "alreadyReleased": True,
+            },
             unknown.json(),
         )
         self.assertEqual(200, unknown.status_code)
@@ -1985,7 +1989,7 @@ class ReactApiTests(unittest.TestCase):
         released_after_generation = self.client.delete(f"/api/agent/{session_id}")
         self.assertEqual(200, released_after_generation.status_code)
         self.assertEqual(
-            {"sessionId": session_id, "released": False},
+            {"sessionId": session_id, "released": False, "alreadyReleased": True},
             released_after_generation.json(),
         )
 

@@ -82,14 +82,22 @@ def canonical_ir_hash(ir: dict[str, Any]) -> str:
     return sha256_bytes(canonical_json(ir).encode("utf-8"))
 
 
+def _field_dimensions(fields: list[dict[str, Any]]) -> list[str]:
+    dimensions: list[str] = []
+    for field in fields:
+        if "codeDimension" in field:
+            dimensions.append(field["codeDimension"])
+        dimensions.extend(_field_dimensions(field.get("subFields") or []))
+    return dimensions
+
+
 def referenced_code_tables(ir: dict[str, Any]) -> list[dict[str, Any]]:
     """Return every code table whose dimension is referenced by an IR field."""
     referenced_dimensions = {
-        field["codeDimension"]
+        dimension
         for table in ir["fieldTables"]
         for direction in ("requestFields", "responseFields")
-        for field in table[direction]
-        if "codeDimension" in field
+        for dimension in _field_dimensions(table[direction])
     }
     return [
         table

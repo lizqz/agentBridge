@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -27,6 +29,7 @@ from .reporting import write_reports
 from .template_extractor import extract_skeleton_template
 
 ProgressCallback = Callable[[float, str], None]
+LOGGER = logging.getLogger(__name__)
 
 
 class ProjectDistiller:
@@ -59,6 +62,14 @@ class ProjectDistiller:
         graph_dir = run_dir / "depends-output"
         report_dir = run_dir / "report"
         run_dir.mkdir(parents=True, exist_ok=False)
+        started = time.perf_counter()
+        LOGGER.info(
+            "工程蒸馏开始 archive=%s archiveSizeBytes=%s runDir=%s model=%s",
+            archive,
+            archive.stat().st_size if archive.is_file() else "-",
+            run_dir,
+            get_configured_model(),
+        )
 
         try:
             _emit_progress(
@@ -219,6 +230,12 @@ class ProjectDistiller:
                 "骨架解读已生成，正在写入报告与模板契约",
             )
         except Exception:
+            LOGGER.exception(
+                "工程蒸馏失败阶段=依赖图或AI分析 archive=%s runDir=%s durationMs=%.1f",
+                archive,
+                run_dir,
+                (time.perf_counter() - started) * 1000,
+            )
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
         warnings = []
@@ -261,11 +278,25 @@ class ProjectDistiller:
                 output_path=report_dir / "skeleton-template.v1.json",
             )
         except Exception:
+            LOGGER.exception(
+                "工程蒸馏失败阶段=依赖图或AI分析 archive=%s runDir=%s durationMs=%.1f",
+                archive,
+                run_dir,
+                (time.perf_counter() - started) * 1000,
+            )
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
         report.markdown_path = str(markdown_path)
         report.json_path = str(json_path)
         report.template_path = str(template_path)
+        LOGGER.info(
+            "工程蒸馏完成 project=%s classes=%d warnings=%d durationMs=%.1f report=%s",
+            report.project_name,
+            len(merged_results),
+            len(warnings),
+            (time.perf_counter() - started) * 1000,
+            json_path,
+        )
         _emit_progress(
             progress_callback,
             0.98,

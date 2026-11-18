@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +78,12 @@ def _duplicates(values: list[str]) -> list[str]:
     return sorted(value for value, count in Counter(values).items() if count > 1)
 
 
+def _walk_fields(fields: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    for field in fields:
+        yield field
+        yield from _walk_fields(field.get("subFields") or [])
+
+
 def validate_predecision_ir(partial_ir: dict[str, Any]) -> list[str]:
     """Validate the official first five groups without inventing decisions."""
     failures: list[str] = []
@@ -144,7 +150,9 @@ def validate_predecision_ir(partial_ir: dict[str, Any]) -> list[str]:
     if duplicates:
         failures.append("codeTables.codeSetId 重复: " + ", ".join(duplicates))
     for table in partial_ir["fieldTables"]:
-        for field in [*table["requestFields"], *table["responseFields"]]:
+        for field in _walk_fields(
+            [*table["requestFields"], *table["responseFields"]]
+        ):
             dimension = field.get("codeDimension")
             if dimension and dimension not in dimensions:
                 failures.append(

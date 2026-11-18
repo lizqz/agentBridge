@@ -12,6 +12,10 @@
     <packaging>jar</packaging>
     <description>MyBatis Mapper、XML 和数据库实体</description>
     <dependencies>
-        <!-- TODO(接入): MyBatis、DB2/MySQL 驱动及行内数据源依赖。 -->
+        <dependency>
+            <groupId>org.mybatis</groupId>
+            <artifactId>mybatis</artifactId>
+        </dependency>
+        <!-- TODO(接入): DB2/MySQL 驱动及行内数据源依赖。 -->
     </dependencies>
 </project>

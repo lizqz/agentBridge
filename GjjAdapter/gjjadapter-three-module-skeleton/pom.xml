@@ -20,19 +20,35 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>1.8</maven.compiler.source>
         <maven.compiler.target>1.8</maven.compiler.target>
+        <!-- Spring Boot 2.7.x 是兼容 Java 8 的最后主线；接入时替换为行内批准版本。 -->
+        <spring-boot.version>2.7.18</spring-boot.version>
+        <!-- MyBatis 3.5.x 兼容 Java 8；版本集中在此管理。 -->
+        <mybatis.version>3.5.13</mybatis.version>
     </properties>
 
     <!--
       技术栈依赖占位，接入时使用行内制品库批准的坐标和版本：
-      Dubbo / 行内父框架 / Apollo 或其他配置中心 / 分布式任务框架 / MyBatis /
+      Dubbo / 行内父框架 / Apollo 或其他配置中心 / 分布式任务框架 /
       DB2 或 MySQL 驱动 / CXF / Sentinel 或其他限流组件 / Redis /
       Hutool Crypto 或 Bouncy Castle 国密实现。
-      本模板源码只依赖 JDK 8，保持脱离行内仓库也可 javac 编译。
     -->
 
     <dependencyManagement>
         <dependencies>
-            <!-- TODO(接入): 在这里统一管理上述技术栈版本。 -->
+            <!-- Spring Boot 统一版本基线；行内父框架接入后可替换为其 BOM。 -->
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.mybatis</groupId>
+                <artifactId>mybatis</artifactId>
+                <version>${mybatis.version}</version>
+            </dependency>
+            <!-- TODO(接入): 在这里统一管理上述其余技术栈版本。 -->
         </dependencies>
     </dependencyManagement>
 </project>

@@ -35,6 +35,7 @@ SECRET_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{48,}={0,2}(?![A-Za-z0-9+/])"),
 )
+MAX_FIELD_NESTING_DEPTH = 6
 
 
 def load_json(path: Path) -> Any:
@@ -76,6 +77,54 @@ def exact_coverage(
 
 def reference_key(reference: dict[str, str]) -> tuple[str, str]:
     return reference["referenceType"], reference["referenceName"]
+
+
+def _field_names(fields: Sequence[dict[str, Any]]) -> Iterable[str]:
+    for field in fields:
+        yield field["name"]
+        sub_fields = field.get("subFields")
+        if isinstance(sub_fields, list):
+            yield from _field_names(sub_fields)
+
+
+def _field_dimensions(fields: Sequence[dict[str, Any]]) -> Iterable[str]:
+    for field in fields:
+        if "codeDimension" in field:
+            yield field["codeDimension"]
+        sub_fields = field.get("subFields")
+        if isinstance(sub_fields, list):
+            yield from _field_dimensions(sub_fields)
+
+
+def _check_field_tree(
+    fields: Sequence[dict[str, Any]],
+    path: str,
+    errors: list[str],
+    depth: int = 0,
+) -> None:
+    names = [field.get("name") for field in fields if isinstance(field.get("name"), str)]
+    add_duplicates(errors, f"{path}.name", names)
+    for index, field in enumerate(fields):
+        field_path = f"{path}[{index}]"
+        sub_fields = field.get("subFields")
+        if not sub_fields:
+            continue
+        if depth >= MAX_FIELD_NESTING_DEPTH:
+            errors.append(
+                f"{field_path}.subFields 嵌套层级超过上限 {MAX_FIELD_NESTING_DEPTH}"
+            )
+            continue
+        target_type = field.get("type", {}).get("targetType")
+        item_type = field.get("type", {}).get("itemType")
+        if not (
+            target_type == "OBJECT"
+            or (target_type == "ARRAY" and item_type == "OBJECT")
+        ):
+            errors.append(
+                f"{field_path} 声明了 subFields，但类型不是 OBJECT 或 ARRAY[OBJECT]"
+            )
+            continue
+        _check_field_tree(sub_fields, f"{field_path}.subFields", errors, depth + 1)
 
 
 def check_crypto_literals(value: Any, path: str, errors: list[str]) -> None:
@@ -123,14 +172,13 @@ def semantic_errors(ir: dict[str, Any]) -> list[str]:
             add_duplicates(
                 errors, f"fieldTables[{transaction_code}].{direction}Fields", names
             )
+            _check_field_tree(
+                fields, f"fieldTables[{transaction_code}].{direction}Fields", errors
+            )
             internal_fields[transaction_code].update(
-                f"{direction}.{name}" for name in names
+                f"{direction}.{name}" for name in _field_names(fields)
             )
-            dimensions_used.update(
-                field["codeDimension"]
-                for field in fields
-                if "codeDimension" in field
-            )
+            dimensions_used.update(_field_dimensions(fields))
 
     code_tables = ir["codeTables"]
     code_set_ids = [item["codeSetId"] for item in code_tables]

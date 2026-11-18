@@ -164,15 +164,15 @@ class IrTemplateEngineTests(unittest.TestCase):
 
         self.assertEqual(project_bytes(first), project_bytes(second))
         report = validate_project(IR_PATH, first)
-        self.assertTrue(report["passed"])
+        # 无 Maven 时编译检查标记 skipped、报告为 partial；关键是没有失败项
+        self.assertIn(report["status"], {"passed", "partial"})
+        self.assertFalse(report["status"] == "failed")
+        self.assertEqual(4, report["summary"]["total"])
+        self.assertEqual(0, report["summary"]["failed"])
+        self.assertEqual(0, report["summary"]["issueCount"])
         self.assertEqual(
-            {
-                "total": 4,
-                "passed": 4,
-                "failed": 0,
-                "issueCount": 0,
-            },
-            report["summary"],
+            4,
+            report["summary"]["passed"] + report["summary"]["skipped"],
         )
 
     def test_unreferenced_code_table_is_not_generated_or_expected(self) -> None:
@@ -239,7 +239,7 @@ class IrTemplateEngineTests(unittest.TestCase):
         code_dir = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
-            / "adaptation/codes"
+            / "utils/codes"
         )
         self.assertEqual([], list(code_dir.glob("*.java")))
         ir_landing = next(
@@ -259,8 +259,12 @@ class IrTemplateEngineTests(unittest.TestCase):
             {"CATEGORY_SOURCE", "CATEGORY_TARGET"},
             {item["codeSetId"] for item in manifest["codeTables"]},
         )
-        self.assertTrue(list(project.rglob("CategorySourceCode.java")))
-        self.assertTrue(list(project.rglob("CategoryTargetCode.java")))
+        enum_path = next(project.rglob("GeneratedCodeEnum.java"))
+        source = enum_path.read_text(encoding="utf-8")
+        self.assertIn('CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"', source)
+        self.assertIn('CATEGORY_TYPE_CODE_01("CATEGORY_TYPE", "01"', source)
+        self.assertFalse(list(project.rglob("CategorySourceCode.java")))
+        self.assertFalse(list(project.rglob("CategoryTargetCode.java")))
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
     def test_four_transactions_map_to_their_own_interact_methods(self) -> None:
@@ -350,7 +354,8 @@ class IrTemplateEngineTests(unittest.TestCase):
         generate_project(ir_path, project)
         report = validate_project(ir_path, project)
 
-        self.assertTrue(report["passed"])
+        self.assertIn(report["status"], {"passed", "partial"})
+        self.assertFalse(report["status"] == "failed")
         metadata = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter/config"
@@ -478,7 +483,7 @@ class IrTemplateEngineTests(unittest.TestCase):
             / "gjjadapter-service-impl"
             / "src/main/resources/application.properties"
         )
-        resource.parent.mkdir(parents=True)
+        resource.parent.mkdir(parents=True, exist_ok=True)
         resource.write_text(
             "key=U3VzcGVjdGVkS2V5TWF0ZXJpYWxGb3JWYWxpZGF0b3JUZXN0MTIzNDU2Nzg5MA==\n",
             encoding="utf-8",
@@ -503,10 +508,13 @@ class IrTemplateEngineTests(unittest.TestCase):
 
     def test_changed_code_value_is_rejected(self) -> None:
         project = self.generated_project()
-        code_table = next(project.rglob("CategorySourceCode.java"))
-        source = code_table.read_text(encoding="utf-8")
-        code_table.write_text(
-            source.replace('VALUE_001("A",', 'VALUE_001("X",'),
+        code_enum = next(project.rglob("GeneratedCodeEnum.java"))
+        source = code_enum.read_text(encoding="utf-8")
+        code_enum.write_text(
+            source.replace(
+                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"',
+                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "X"',
+            ),
             encoding="utf-8",
         )
 

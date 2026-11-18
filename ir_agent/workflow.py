@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import operator
 import shutil
 import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 from uuid import uuid4
@@ -18,6 +21,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from core.llm import call_chat_completion
+from core.logging_setup import configure_logging, format_payload
 from ir_agent import __version__
 from ir_engine.common import DEFAULT_SCHEMA, write_text
 from ir_engine.generator import generate_project
@@ -33,6 +37,14 @@ from ir_pipeline.quality_gate import run_quality_gate
 
 RUN_MARKER = ".ir-agent-run"
 WORKFLOW_REPORT = "workflow-report.json"
+GATE_SECTION_LABELS = {
+    "communication": "通信方式",
+    "message_format": "报文格式",
+    "transaction_list": "交易清单",
+    "field_table": "字段表",
+}
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AdapterWorkflowState(TypedDict, total=False):
@@ -60,6 +72,7 @@ class AdapterWorkflowState(TypedDict, total=False):
     validationReport: dict[str, Any]
     validationReportPath: str
     validationPassed: bool
+    validationStatus: str
     status: str
     failureDetails: list[dict[str, Any]]
     events: Annotated[list[dict[str, Any]], operator.add]
@@ -110,7 +123,8 @@ def _validation_failures(report: dict[str, Any]) -> list[dict[str, Any]]:
             "issues": check.get("issues", []),
         }
         for check in report.get("checks", [])
-        if not check.get("passed")
+        if check.get("status") == "failed"
+        or (check.get("status") is None and not check.get("passed"))
     ]
 
 
@@ -119,6 +133,53 @@ def build_workflow(
 ) -> StateGraph:
     """Build nodes 0-5 and the node-5-to-node-4 bounded retry route."""
     services = services or WorkflowServices()
+
+    def logged(
+        node_name: str,
+        node_fn: Callable[[AdapterWorkflowState], dict[str, Any]],
+    ) -> Callable[[AdapterWorkflowState], dict[str, Any]]:
+        """Record enter/exit timing and a compact result for one graph node."""
+
+        @wraps(node_fn)
+        def wrapper(state: AdapterWorkflowState) -> dict[str, Any]:
+            started = time.perf_counter()
+            LOGGER.info(
+                "工作流节点开始 node=%s threadId=%s runDir=%s attempt=%s",
+                node_name,
+                state.get("threadId", "-"),
+                state.get("runDir", "-"),
+                state.get("generationAttempts", 0),
+            )
+            try:
+                result = node_fn(state)
+            except Exception as error:
+                duration_ms = (time.perf_counter() - started) * 1000
+                if type(error).__name__ in {"GraphInterrupt", "NodeInterrupt"}:
+                    LOGGER.info(
+                        "工作流节点暂停等待人工确认 node=%s threadId=%s durationMs=%.1f",
+                        node_name,
+                        state.get("threadId", "-"),
+                        duration_ms,
+                    )
+                else:
+                    LOGGER.exception(
+                        "工作流节点异常 node=%s threadId=%s durationMs=%.1f",
+                        node_name,
+                        state.get("threadId", "-"),
+                        duration_ms,
+                    )
+                raise
+            LOGGER.info(
+                "工作流节点完成 node=%s threadId=%s durationMs=%.1f status=%s events=%s",
+                node_name,
+                state.get("threadId", "-"),
+                (time.perf_counter() - started) * 1000,
+                result.get("status", "-"),
+                format_payload(result.get("events", []), max_chars=1200),
+            )
+            return result
+
+        return wrapper
 
     def normalize_node(state: AdapterWorkflowState) -> dict[str, Any]:
         """阶段 ⓪：Normalizer 预处理（纯规则引擎，不调用 LLM）。"""
@@ -147,6 +208,7 @@ def build_workflow(
         report = services.run_gate(evidence)
         path = Path(state["runDir"]) / "node0.5-gate.json"
         gate_dict = report.to_dict() if hasattr(report, "to_dict") else report
+        completeness = gate_dict.get("completeness", {}) if isinstance(gate_dict, dict) else {}
         return {
             "gateReport": gate_dict,
             "gateReportPath": _json_file(path, gate_dict),
@@ -154,7 +216,10 @@ def build_workflow(
             "events": _event(
                 "node0.5_quality_gate",
                 gate_dict.get("action", "accept"),
-                completeness=gate_dict.get("completeness", {}).get("canProceed", True),
+                completeness=completeness.get("canProceed", True),
+                missingRequired=completeness.get("missingRequired", []),
+                missingOptional=completeness.get("missingOptional", []),
+                reason=completeness.get("reason"),
             ),
         }
 
@@ -205,7 +270,9 @@ def build_workflow(
 
     def decision_node(state: AdapterWorkflowState) -> dict[str, Any]:
         result = services.decide(
-            state["confirmedIr"], schema_path=Path(state["schemaPath"])
+            state["confirmedIr"],
+            schema_path=Path(state["schemaPath"]),
+            llm_callable=services.llm_callable,
         )
         complete_path = Path(state["runDir"]) / "complete-ir.json"
         report_path = Path(state["runDir"]) / "node3-decision-report.json"
@@ -259,17 +326,25 @@ def build_workflow(
         final_path = run_dir / "validation-report.json"
         _json_file(attempt_path, report)
         failures = _validation_failures(report)
+        overall_status = str(
+            report.get("status") or ("passed" if report.get("passed") else "failed")
+        )
+        # partial 表示没有失败项、但有检查被跳过（例如未找到 Maven 无法编译），
+        # 不应触发重新生成，交由前端展示“部分检查已跳过”。
+        succeeded = overall_status in {"passed", "partial"}
         return {
             "validationReport": report,
             "validationReportPath": _json_file(final_path, report),
-            "validationPassed": bool(report.get("passed")),
+            "validationPassed": succeeded,
+            "validationStatus": overall_status,
             "failureDetails": failures,
-            "status": "validated" if report.get("passed") else "retry_pending",
+            "status": "validated" if succeeded else "retry_pending",
             "events": _event(
                 "node5_validate",
-                "passed" if report.get("passed") else "failed",
+                overall_status,
                 generationAttempt=attempt,
                 issueCount=report.get("summary", {}).get("issueCount", 0),
+                skippedCount=report.get("summary", {}).get("skipped", 0),
             ),
         }
 
@@ -280,12 +355,23 @@ def build_workflow(
         }
 
     def failure_node(state: AdapterWorkflowState) -> dict[str, Any]:
+        gate_report = state.get("gateReport", {}) or {}
+        completeness = (
+            gate_report.get("completeness", {})
+            if isinstance(gate_report, dict)
+            else {}
+        )
         return {
             "status": "failed",
             "events": _event(
                 "workflow",
                 "failed",
                 generationAttempts=state["generationAttempts"],
+                gateAction=(
+                    gate_report.get("action") if isinstance(gate_report, dict) else None
+                ),
+                missingRequired=completeness.get("missingRequired", []),
+                gateReason=completeness.get("reason"),
                 failureDetails=state.get("failureDetails", []),
             ),
         }
@@ -298,15 +384,15 @@ def build_workflow(
         return "failure"
 
     builder = StateGraph(AdapterWorkflowState)
-    builder.add_node("normalize", normalize_node)
-    builder.add_node("quality_gate", quality_gate_node)
-    builder.add_node("extract", extract_node)
-    builder.add_node("confirm", confirm_node)
-    builder.add_node("decide", decision_node)
-    builder.add_node("generate", generate_node)
-    builder.add_node("validate", validate_node)
-    builder.add_node("success", success_node)
-    builder.add_node("failure", failure_node)
+    builder.add_node("normalize", logged("node0_normalize", normalize_node))
+    builder.add_node("quality_gate", logged("node0.5_quality_gate", quality_gate_node))
+    builder.add_node("extract", logged("node1_extract", extract_node))
+    builder.add_node("confirm", logged("node2_confirm", confirm_node))
+    builder.add_node("decide", logged("node3_decide", decision_node))
+    builder.add_node("generate", logged("node4_generate", generate_node))
+    builder.add_node("validate", logged("node5_validate", validate_node))
+    builder.add_node("success", logged("workflow_success", success_node))
+    builder.add_node("failure", logged("workflow_failure", failure_node))
     builder.add_edge(START, "normalize")
     builder.add_edge("normalize", "quality_gate")
 
@@ -431,6 +517,16 @@ def start_agent_workflow_session(
         raise FileNotFoundError(f"接口文档不存在: {document}")
     resolved_run_dir = _prepare_run_dir(run_dir, clean)
     resolved_thread_id = thread_id or uuid4().hex
+    LOGGER.info(
+        "工作流会话启动 document=%s runDir=%s threadId=%s maxExtractionAttempts=%d "
+        "maxGenerationAttempts=%d scanSemanticConsistency=%s",
+        document,
+        resolved_run_dir,
+        resolved_thread_id,
+        max_extraction_attempts,
+        max_generation_attempts,
+        services.scan_semantic_consistency,
+    )
     config = {"configurable": {"thread_id": resolved_thread_id}}
     graph = build_workflow(services).compile(checkpointer=MemorySaver())
     initial: AdapterWorkflowState = {
@@ -447,9 +543,47 @@ def start_agent_workflow_session(
     paused = graph.invoke(initial, config=config)
     payload = _interrupt_payload(paused, graph.get_state(config).tasks)
     if payload is None:
+        final_state = dict(graph.get_state(config).values)
+        gate_report = final_state.get("gateReport", {}) or {}
+        completeness = (
+            gate_report.get("completeness", {})
+            if isinstance(gate_report, dict)
+            else {}
+        )
+        gate_action = gate_report.get("action") if isinstance(gate_report, dict) else None
+        missing_required = completeness.get("missingRequired", [])
+        gate_reason = completeness.get("reason")
+        LOGGER.error(
+            "工作流未在节点②暂停 status=%s gateAction=%s missingRequired=%s "
+            "reason=%s runDir=%s threadId=%s",
+            final_state.get("status", "-"),
+            gate_action,
+            missing_required,
+            gate_reason,
+            resolved_run_dir,
+            resolved_thread_id,
+        )
+        if gate_action == "reject":
+            labels = [
+                GATE_SECTION_LABELS.get(item, str(item)) for item in missing_required
+            ]
+            missing_text = "、".join(labels) if labels else "未知章节"
+            raise ValueError(
+                f"接口文档未通过质量门禁：缺少必填章节（{missing_text}）。"
+                "请上传包含通信方式、报文格式（JSON/XML/定长/分隔符）、"
+                "交易清单与字段表的接口协议原文后重试。"
+            )
         raise RuntimeError("工作流未在节点②按预期暂停")
     paused_report = _workflow_report(paused, interrupt_payload=payload)
     _json_file(resolved_run_dir / WORKFLOW_REPORT, paused_report)
+    LOGGER.info(
+        "工作流会话已暂停等待人工确认 runDir=%s threadId=%s pendingConfirmations=%d "
+        "consistencyFindings=%d",
+        resolved_run_dir,
+        resolved_thread_id,
+        len(payload.get("pendingConfirmations", [])),
+        len(payload.get("consistencyFindings", [])),
+    )
     return WorkflowSession(graph, config, resolved_run_dir, payload)
 
 
@@ -459,13 +593,39 @@ def stream_agent_workflow_session(
 ) -> Iterator[dict[str, Any]]:
     """Resume a paused graph and yield each node update for a web progress view."""
     confirmed = validate_confirmed_ir(confirmed_ir)
-    yield from session.graph.stream(
+    thread_id = session.config.get("configurable", {}).get("thread_id", "-")
+    started = time.perf_counter()
+    LOGGER.info(
+        "工作流恢复开始 threadId=%s runDir=%s confirmedGroups=%s",
+        thread_id,
+        session.run_dir,
+        sorted(confirmed) if isinstance(confirmed, dict) else type(confirmed).__name__,
+    )
+    node_count = 0
+    for update in session.graph.stream(
         Command(resume=confirmed),
         config=session.config,
         stream_mode="updates",
-    )
+    ):
+        node_count += 1
+        LOGGER.debug(
+            "工作流节点更新 threadId=%s node=%s",
+            thread_id,
+            next(iter(update), "") if isinstance(update, dict) else "-",
+        )
+        yield update
     final = workflow_session_state(session)
     _json_file(session.run_dir / WORKFLOW_REPORT, _workflow_report(final))
+    LOGGER.info(
+        "工作流恢复结束 threadId=%s status=%s validationPassed=%s generationAttempts=%s "
+        "nodes=%d durationMs=%.1f",
+        thread_id,
+        final.get("status", "-"),
+        bool(final.get("validationPassed")),
+        final.get("generationAttempts", 0),
+        node_count,
+        (time.perf_counter() - started) * 1000,
+    )
 
 
 def resume_agent_workflow_session(
@@ -501,6 +661,10 @@ def run_agent_workflow(
         services=services,
     )
     payload = session.interrupt_payload
+    LOGGER.info(
+        "节点②等待人工确认 extractionArtifactPath=%s",
+        payload.get("extractionArtifactPath", "-"),
+    )
     print(
         f"节点②等待人工确认: {payload['extractionArtifactPath']}",
         flush=True,
@@ -517,6 +681,7 @@ def run_agent_workflow(
         except (OSError, ValueError, json.JSONDecodeError) as error:
             if supplied is not None:
                 raise
+            LOGGER.warning("确认 IR 不可用 path=%s error=%s", confirmation_source, error)
             print(f"确认 IR 不可用: {error}", file=sys.stderr, flush=True)
 
     return resume_agent_workflow_session(session, confirmed)
@@ -541,6 +706,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    configure_logging()
     args = parse_args()
     try:
         result = run_agent_workflow(
