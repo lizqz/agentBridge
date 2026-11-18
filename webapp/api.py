@@ -8,6 +8,7 @@ implementations remain in their original modules.
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -138,6 +139,7 @@ class AgentRecord:
     pending: list[dict[str, Any]]
     document_path: Path
     task_mode: str
+    document_sha256: str = ""
     confirmation_previews: dict[str, dict[str, Any]] = field(default_factory=dict)
     confirmed_communication_codes: set[str] = field(default_factory=set)
 
@@ -210,6 +212,35 @@ class LoginRequest(BaseModel):
 _AGENT_SESSIONS: dict[str, AgentRecord] = {}
 _DOWNLOADS: dict[str, DownloadRecord] = {}
 _LOCK = threading.Lock()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _release_sessions_for_document(document_sha256: str, task_mode: str) -> list[str]:
+    """Release unfinished sessions of the same document so a re-upload regenerates."""
+    with _LOCK:
+        stale = [
+            session_id
+            for session_id, record in _AGENT_SESSIONS.items()
+            if record.document_sha256 == document_sha256
+            and record.task_mode == task_mode
+        ]
+        for session_id in stale:
+            _AGENT_SESSIONS.pop(session_id, None)
+    for session_id in stale:
+        LOGGER.info(
+            "重复上传同一文档，已释放旧会话 sessionId=%s documentSha256=%s taskMode=%s",
+            session_id,
+            document_sha256[:12],
+            task_mode,
+        )
+    return stale
 
 
 def _http_error(error: Exception, *, status_code: int = 400) -> HTTPException:
@@ -2641,6 +2672,7 @@ def create_app(
         )
         try:
             document_path = convert_doc_to_docx(document_path)
+            document_sha256 = _sha256_file(document_path)
             load_project_env()
             services = WorkflowServices()
             if task_mode == EXTEND_TASK_MODE:
@@ -2666,6 +2698,9 @@ def create_app(
                 }
             )
             pending = reconcile_pending_confirmations(partial_ir, pending)
+            released_sessions = _release_sessions_for_document(
+                document_sha256, task_mode
+            )
         except Exception as error:  # noqa: BLE001
             LOGGER.exception(
                 "Agent 会话创建失败 taskMode=%s document=%s errorType=%s",
@@ -2675,16 +2710,24 @@ def create_app(
             )
             raise _http_error(error) from error
         session_id = uuid4().hex
-        record = AgentRecord(workflow, partial_ir, pending, document_path, task_mode)
+        record = AgentRecord(
+            workflow,
+            partial_ir,
+            pending,
+            document_path,
+            task_mode,
+            document_sha256=document_sha256,
+        )
         with _LOCK:
             _AGENT_SESSIONS[session_id] = record
         LOGGER.info(
             "Agent 会话已创建 sessionId=%s taskMode=%s document=%s "
-            "pendingConfirmations=%d runDir=%s",
+            "pendingConfirmations=%d replacedSessions=%d runDir=%s",
             session_id,
             task_mode,
             document_path.name,
             len(pending),
+            len(released_sessions),
             workflow.run_dir,
         )
         return _agent_payload(session_id, record)
@@ -3338,8 +3381,10 @@ def create_app(
         except Exception as error:  # noqa: BLE001
             LOGGER.exception("Agent 工作流继续失败 sessionId=%s", session_id)
             raise _http_error(error) from error
-        with _LOCK:
-            _AGENT_SESSIONS.pop(session_id, None)
+        finally:
+            # 会话结束（成功或失败）即释放，避免失败请求把内存会话永久留在进程里
+            with _LOCK:
+                _AGENT_SESSIONS.pop(session_id, None)
         result = {
             **response_payload,
             "taskId": task_id,

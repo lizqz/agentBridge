@@ -15,7 +15,8 @@ used by the FastAPI service, the Gradio debug UI and the CLI nodes:
 ``LOG_HTTP_BODY``             log request/response JSON bodies (default true)
 ``LOG_HTTP_MAX_CAPTURE_BYTES`` max bytes captured per body (default 1 MiB)
 ``LOG_PAYLOAD_MAX_CHARS``     max characters of a body written per log record
-``LOG_LLM_MESSAGES``          log full LLM messages at DEBUG (default false)
+``LOG_LLM_MESSAGES``          log LLM request messages at INFO (default true)
+``LOG_LLM_RESPONSES``         log raw LLM responses at INFO (default true)
 """
 
 from __future__ import annotations
@@ -83,7 +84,8 @@ class LoggingOptions:
     http_body: bool = True
     http_max_capture_bytes: int = DEFAULT_HTTP_MAX_CAPTURE_BYTES
     payload_max_chars: int = DEFAULT_PAYLOAD_MAX_CHARS
-    llm_messages: bool = False
+    llm_messages: bool = True
+    llm_responses: bool = True
 
     @property
     def log_file(self) -> Path:
@@ -109,7 +111,8 @@ class LoggingOptions:
                 DEFAULT_PAYLOAD_MAX_CHARS,
                 minimum=200,
             ),
-            llm_messages=_env_bool("LOG_LLM_MESSAGES", False),
+            llm_messages=_env_bool("LOG_LLM_MESSAGES", True),
+            llm_responses=_env_bool("LOG_LLM_RESPONSES", True),
         )
 
 
@@ -301,11 +304,12 @@ def configure_logging(
 
         _configured = True
         logging.getLogger(__name__).info(
-            "日志系统已初始化 level=%s file=%s httpBody=%s llmMessages=%s",
+            "日志系统已初始化 level=%s file=%s httpBody=%s llmMessages=%s llmResponses=%s",
             logging.getLevelName(resolved.level),
             resolved.log_file if resolved.file_enabled else "<disabled>",
             resolved.http_body,
             resolved.llm_messages,
+            resolved.llm_responses,
         )
         return resolved
 

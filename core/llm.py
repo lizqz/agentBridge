@@ -173,19 +173,24 @@ def parse_llm_content(content: str) -> LLMResponse:
         )
 
 
-def _log_llm_payloads(logger: logging.Logger, messages: list[dict[str, str]]) -> None:
-    from .logging_setup import LoggingOptions
-
-    if not (
-        logger.isEnabledFor(logging.DEBUG)
-        or LoggingOptions.from_environment().llm_messages
-    ):
-        return
+def _log_llm_payloads(
+    logger: logging.Logger,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    max_chars: int,
+) -> None:
+    """Log the full request messages (redacted and size-bounded)."""
     payload = [
         {"role": message.get("role"), "content": message.get("content")}
         for message in messages
     ]
-    logger.debug("LLM 请求消息 payload=%s", format_payload(payload))
+    logger.info(
+        "LLM 请求消息 model=%s messages=%d payload=%s",
+        model,
+        len(messages),
+        format_payload(payload, max_chars=max_chars),
+    )
 
 
 def call_chat_completion(
@@ -195,7 +200,13 @@ def call_chat_completion(
     timeout: float | None = None,
 ) -> LLMResponse:
     """Call an OpenAI-compatible Chat Completions endpoint."""
+    from .logging_setup import LoggingOptions
+
     settings = get_llm_settings(api_key=api_key, timeout=timeout)
+    options = LoggingOptions.from_environment()
+    debug_enabled = LOGGER.isEnabledFor(logging.DEBUG)
+    log_messages = options.llm_messages or debug_enabled
+    log_responses = options.llm_responses or debug_enabled
     request_chars = sum(len(str(message.get("content", ""))) for message in messages)
     LOGGER.info(
         "LLM 请求开始 model=%s baseUrl=%s messages=%d chars=%d timeout=%.1fs maxRetries=%d",
@@ -206,8 +217,15 @@ def call_chat_completion(
         settings.timeout,
         settings.max_retries,
     )
-    _log_llm_payloads(LOGGER, messages)
+    if log_messages:
+        _log_llm_payloads(
+            LOGGER,
+            settings.model,
+            messages,
+            max_chars=options.payload_max_chars,
+        )
     started = time.perf_counter()
+    finish_reason: str | None = None
     try:
         client = OpenAI(
             api_key=settings.api_key,
@@ -220,7 +238,9 @@ def call_chat_completion(
             messages=messages,
             temperature=REQUEST_TEMPERATURE,
         )
-        content = completion.choices[0].message.content
+        choice = completion.choices[0]
+        content = choice.message.content
+        finish_reason = getattr(choice, "finish_reason", None)
     except (
         OpenAIError,
         AttributeError,
@@ -252,6 +272,15 @@ def call_chat_completion(
     if not isinstance(content, str):
         LOGGER.error("LLM 返回内容不是文本 model=%s contentType=%s", settings.model, type(content).__name__)
         raise LLMRequestError("LLM 返回的 message.content 不是文本")
+    if log_responses:
+        LOGGER.info(
+            "LLM 响应原文 model=%s durationMs=%.1f finishReason=%s rawChars=%d content=%s",
+            settings.model,
+            duration_ms,
+            finish_reason or "-",
+            len(content),
+            format_payload(content, max_chars=options.payload_max_chars),
+        )
     response = parse_llm_content(content)
     if response.parse_error:
         LOGGER.warning(

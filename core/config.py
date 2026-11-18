@@ -18,6 +18,7 @@ def load_project_env(env_file: Path | None = None) -> bool:
         "LLM_BASE_URL",
         "LLM_MODEL",
         "LLM_TIMEOUT",
+        "LLM_MAX_RETRIES",
         "DEEPSEEK_API_KEY",
         "LOG_LEVEL",
         "LOG_DIR",
@@ -29,6 +30,7 @@ def load_project_env(env_file: Path | None = None) -> bool:
         "LOG_HTTP_MAX_CAPTURE_BYTES",
         "LOG_PAYLOAD_MAX_CHARS",
         "LOG_LLM_MESSAGES",
+        "LOG_LLM_RESPONSES",
         "LIBREOFFICE_PATH",
     ):
         if name in os.environ and not os.environ[name].strip():
