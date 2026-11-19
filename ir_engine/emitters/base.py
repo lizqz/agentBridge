@@ -64,8 +64,17 @@ class EmitterProfile:
 
     # -- Scaffold resources -------------------------------------------------
 
-    def scaffold_resource_overrides(self) -> dict[str, str | None]:
-        """Override scaffold resources; a ``None`` value removes the default file."""
+    def scaffold_resource_overrides(
+        self,
+        *,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str | None]:
+        """Override scaffold resources; a ``None`` value removes the default file.
+
+        ``ir`` lets a profile render resources such as ``application.yml`` from
+        the confirmed IR instead of hardcoding socket/XML/GBK defaults.
+        """
         return {}
 
     def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:

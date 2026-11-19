@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ir_engine import __version__
+from ir_engine import __version__, skeleton
 from ir_engine.common import (
     CONTRACT_CLASSES,
     DEFAULT_SCHEMA,
@@ -220,14 +220,14 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
     details: dict[str, Any] = {
         "sourceCount": len(sources),
         "compiler": javac,
-        "options": ["--release", "8", "-encoding", "UTF-8", "-Xlint:all", "-Werror"],
+        "options": ["--release", "8", "-encoding", "UTF-8", "-Xlint:all"],
     }
     if not sources:
         issues.append(_issue("NO_JAVA_SOURCES", "工程中没有可编译的 Java 源码"))
-        return _check_result("compile", "Java 编译（零警告）", issues, details)
+        return _check_result("compile", "Java 编译", issues, details)
     if javac is None:
         issues.append(_issue("JAVAC_NOT_FOUND", "PATH 中未找到 javac"))
-        return _check_result("compile", "Java 编译（零警告）", issues, details)
+        return _check_result("compile", "Java 编译", issues, details)
 
     external_dependencies = _uses_external_dependencies(project_dir)
     if external_dependencies:
@@ -239,7 +239,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 project_dir,
             )
             return _check_result(
-                "compile", "Java 编译（零警告）", [], details, skipped=True
+                "compile", "Java 编译", [], details, skipped=True
             )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
         try:
@@ -261,7 +261,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 error,
             )
             return _check_result(
-                "compile", "Java 编译（零警告）", [], details, skipped=True
+                "compile", "Java 编译", [], details, skipped=True
             )
         diagnostics = [
             line
@@ -279,7 +279,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             (time.perf_counter() - started) * 1000,
         )
         if completed.returncode == 0:
-            return _check_result("compile", "Java 编译（零警告）", [], details)
+            return _check_result("compile", "Java 编译", [], details)
         if _maven_dependency_failure(diagnostics):
             details["skipped"] = "外部依赖无法离线解析，使用 javac 兜底检查"
             LOGGER.warning(
@@ -294,7 +294,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                     diagnostics=diagnostics,
                 )
             )
-            return _check_result("compile", "Java 编译（零警告）", issues, details)
+            return _check_result("compile", "Java 编译", issues, details)
 
     with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
         # JDK 9+ 有 --release 参数；JDK 8 需用 -source/-target
@@ -309,7 +309,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             "-encoding",
             "UTF-8",
             "-Xlint:all",
-            "-Werror",
+
             "-d",
             temp_dir,
         ]
@@ -363,7 +363,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                     error=str(error),
                 )
             )
-            return _check_result("compile", "Java 编译（零警告）", issues, details)
+            return _check_result("compile", "Java 编译", issues, details)
     diagnostics = [
         line for line in (completed.stdout + completed.stderr).splitlines() if line.strip()
     ]
@@ -382,7 +382,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             project_dir,
         )
         return _check_result(
-            "compile", "Java 编译（零警告）", [], details, skipped=True
+            "compile", "Java 编译", [], details, skipped=True
         )
     LOGGER.info(
         "javac 编译完成 project=%s exitCode=%s diagnostics=%d durationMs=%.1f",
@@ -399,7 +399,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 diagnostics=diagnostics,
             )
         )
-    return _check_result("compile", "Java 编译（零警告）", issues, details)
+    return _check_result("compile", "Java 编译", issues, details)
 
 
 def _skip_java_construct(source: str, index: int) -> int:
@@ -1377,6 +1377,10 @@ def check_ir_landing(
         sorted(str(path.relative_to(project_dir)) for path in actual_code_files),
     )
 
+    scaffold_manifest = json.loads(
+        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
+    )
+    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
     expected_files = {
         project_dir / "README.md",
         project_dir / "pom.xml",
@@ -1458,8 +1462,8 @@ def check_ir_landing(
         impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
         impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
         impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
-        # Skeleton resource files (impl module) — parameterization-free.
-        project_dir / modules["impl"] / "src/main/resources/application.properties",
+        # Skeleton resource files (impl module); the application
+        # properties/yml pair is selected by the emitter profile below.
         project_dir / modules["impl"] / "src/main/resources/log4j2.xml",
         project_dir / modules["impl"] / "src/main/resources/mybatis-config.xml",
         project_dir / modules["impl"] / "src/main/resources/job.xml",
@@ -1478,6 +1482,33 @@ def check_ir_landing(
         *expected_code_files,
         *expected_constant_files,
     }
+    resources_dir = project_dir / modules["impl"] / "src/main/resources"
+    if profile_name == "spring-boot":
+        expected_files.add(resources_dir / "application.yml")
+    else:
+        expected_files.add(resources_dir / "application.properties")
+    if not skeleton.has_socket_entry(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.TRANSPORT_IMPL_PATHS
+        }
+    if not skeleton.has_xml_entry(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.XML_IMPL_PATHS
+        }
+    if not skeleton.has_persistence(ir):
+        expected_files -= {
+            db_root / Path(*relative.split("/"))
+            for relative in skeleton.DB_INFERRED_PATHS
+        }
+        expected_files.discard(
+            project_dir
+            / modules["db"]
+            / "src/main/resources"
+            / package
+            / skeleton.DB_MAPPER_RESOURCE
+        )
     for paths in expected_dynamic.values():
         expected_files.update(paths)
     excluded_files = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}

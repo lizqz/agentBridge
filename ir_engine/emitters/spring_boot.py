@@ -16,28 +16,77 @@ SPRING_WEB_VERSION = "5.3.39"
 # Spring Boot 2.7.x is the last Java 8 compatible train.
 SPRING_BOOT_VERSION = "2.7.18"
 
-APPLICATION_YML = """server:
-  port: ${ADAPTER_HTTP_PORT:8080}
 
-spring:
-  main:
-    web-application-type: ${ADAPTER_WEB_TYPE:servlet}
+def _application_yaml(ir: dict[str, Any]) -> str:
+    """Render ``application.yml`` from the confirmed IR.
 
-adapter:
-  region-id: ${ADAPTER_REGION_ID:default}
-  charset: ${ADAPTER_CHARSET:GBK}
-  message-format: XML
-  encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:false}
-  socket:
-    enabled: ${ADAPTER_SOCKET_ENABLED:true}
-    port: ${ADAPTER_SOCKET_PORT:9000}
-    node-number: ${ADAPTER_SOCKET_NODE:}
-    timeout-seconds: ${ADAPTER_SOCKET_TIMEOUT:30}
-    # 帧布局由 IR 生成：header(16) + length(4, 大端) + data，短连接。
-    # 长度是否包含 header、节点号等歧义项在生成前通过 IR 确认。
-  downstream:
-    address: ${ADAPTER_DOWNSTREAM_ADDRESS:}
-"""
+    The old constant defaulted to ``socket.enabled=true``, ``message-format:
+    XML`` and ``charset: GBK`` for every project, which contradicted HTTP/JSON
+    documents and produced socket wiring that the document never asked for.
+    """
+    communications = [
+        item
+        for item in (ir.get("communications") or [])
+        if isinstance(item, dict)
+    ]
+    has_socket = any(
+        str(item.get("entryType") or "").upper() == "SOCKET"
+        for item in communications
+    )
+    has_http = any(
+        str(item.get("entryType") or "").upper() == "HTTP"
+        for item in communications
+    )
+    formats = sorted(
+        {
+            str(item.get("messageFormat"))
+            for item in communications
+            if item.get("messageFormat")
+        }
+    )
+    charsets = sorted(
+        {
+            str(item.get("characterEncoding"))
+            for item in communications
+            if item.get("characterEncoding")
+        }
+    )
+    message_format = formats[0] if formats else "JSON"
+    charset = charsets[0] if charsets else "UTF-8"
+    policies = (ir.get("cryptography") or {}).get("policies") or []
+    encryption_enabled = "true" if policies else "false"
+    web_type = "none" if has_socket and not has_http else "servlet"
+
+    lines = [
+        "server:",
+        "  port: ${ADAPTER_HTTP_PORT:8080}",
+        "",
+        "spring:",
+        "  main:",
+        f"    web-application-type: ${{ADAPTER_WEB_TYPE:{web_type}}}",
+        "",
+        "adapter:",
+        "  region-id: ${ADAPTER_REGION_ID:default}",
+        f"  charset: ${{ADAPTER_CHARSET:{charset}}}",
+        f"  message-format: {message_format}",
+        f"  encryption-enabled: ${{ADAPTER_CRYPTO_ENABLED:{encryption_enabled}}}",
+    ]
+    if has_socket:
+        lines += [
+            "  socket:",
+            "    enabled: ${ADAPTER_SOCKET_ENABLED:true}",
+            "    port: ${ADAPTER_SOCKET_PORT:9000}",
+            "    node-number: ${ADAPTER_SOCKET_NODE:}",
+            "    timeout-seconds: ${ADAPTER_SOCKET_TIMEOUT:30}",
+            "    # 帧布局由 IR 生成：header(16) + length(4, 大端) + data，短连接。",
+            "    # 长度是否包含 header、节点号等歧义项在生成前通过 IR 确认。",
+        ]
+    lines += [
+        "  downstream:",
+        "    address: ${ADAPTER_DOWNSTREAM_ADDRESS:}",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 class SpringBootProfile(EmitterProfile):
@@ -116,8 +165,16 @@ class SpringBootProfile(EmitterProfile):
             )
         return ""
 
-    def scaffold_resource_overrides(self) -> dict[str, str | None]:
-        return {"application.properties": None, "application.yml": APPLICATION_YML}
+    def scaffold_resource_overrides(
+        self,
+        *,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str | None]:
+        return {
+            "application.properties": None,
+            "application.yml": _application_yaml(ir or {}),
+        }
 
     def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
         if module_key != "impl":

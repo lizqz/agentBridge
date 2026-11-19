@@ -1008,19 +1008,33 @@ _ENUM_TOKEN_RE = re.compile(
     r"([A-Za-z0-9_.-]{1,32})\s*[-–—:：]\s*(.+?)\s*$"
 )
 _ENUM_SPLIT_RE = re.compile(r"[；;\n]+")
+_ENUM_SPACE_RE = re.compile(r"^([0-9]{1,2})\s+([\u4e00-\u9fff][^，,。;；]{0,60})$")
+_ENUM_MEASURE_PREFIXES = (
+    "位", "个", "条", "次", "天", "年", "月", "日", "页", "笔", "户", "元", "米", "平方米", "万",
+)
 
 
 def _parse_enum_values(text: str) -> list[dict[str, str]]:
     values: list[dict[str, str]] = []
     for part in _ENUM_SPLIT_RE.split(str(text or "")):
+        part = part.strip()
         match = _ENUM_TOKEN_RE.search(part)
-        if not match:
-            continue
-        code = match.group(1).strip()
-        meaning = match.group(2).strip()
+        if match:
+            code = match.group(1).strip()
+            meaning = match.group(2).strip()
+        else:
+            spaced = _ENUM_SPACE_RE.fullmatch(part)
+            if not spaced:
+                continue
+            code = spaced.group(1).strip()
+            meaning = spaced.group(2).strip()
+            if meaning.startswith(_ENUM_MEASURE_PREFIXES):
+                continue
         if not code or not meaning:
             continue
         if re.fullmatch(r"y{2,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2}", code, re.IGNORECASE):
+            continue
+        if any(value["code"] == code for value in values):
             continue
         values.append({"code": code, "meaning": meaning})
     return values if len(values) >= 2 else []
@@ -1120,6 +1134,35 @@ def _structured_enum_code_tables(
 
             walk(table[direction])
     return result
+
+
+_BUSINESS_TYPE_RE = re.compile(
+    r"业务类型\s*[（(]\s*(\d{2,4})\s*[：:]\s*([^)）]+)[)）]"
+)
+
+
+def _business_type_code_table(evidence: DocumentEvidence) -> dict[str, Any] | None:
+    """Collect ``业务类型(50：...)`` declarations that never reach a field note."""
+    values: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for match in _BUSINESS_TYPE_RE.finditer(evidence.text):
+        code = match.group(1).strip()
+        meaning = match.group(2).strip()
+        if not code or not meaning or code in seen:
+            continue
+        seen.add(code)
+        values.append({"code": code, "meaning": meaning})
+    if len(values) < 2:
+        return None
+    return {
+        "codeSetId": "BUSINESS_TYPE",
+        "dimensionName": "BUSINESS_TYPE",
+        "dimensionDescription": "业务类型码表",
+        "codeSetRole": "SOURCE",
+        "scope": "GLOBAL",
+        "transactionCodes": [],
+        "values": values,
+    }
 
 
 def _structured_parent_field(
@@ -1453,6 +1496,126 @@ def _ground_transactions(value: list[dict[str, Any]], evidence: DocumentEvidence
     return errors
 
 
+_CRYPTO_EXPLANATION_CODES = frozenset(
+    {"ECB", "CBC", "GCM", "SM2", "SM3", "SM4", "AES", "RSA", "BASE64", "HEX"}
+)
+_CRYPTO_EXPLANATION_NAME_MARKERS = (
+    "加解密",
+    "加密算法",
+    "解密算法",
+    "分组模式",
+    "数字信封",
+    "对称加密",
+    "非对称加密",
+    "密钥协商",
+)
+_URL_IN_PARAGRAPH_RE = re.compile(r"https?://[^\s，。；;、<>\"']+")
+
+
+def _drop_crypto_explanation_transactions(
+    transactions: list[dict[str, Any]], evidence: DocumentEvidence
+) -> list[dict[str, Any]]:
+    """Drop algorithm-description paragraphs that the model promoted to trades.
+
+    A section such as "接口采用 SM4（ECB）…" is not an interface contract. Only
+    drop when the code looks like an algorithm name, the name reads like an
+    encryption explanation, and there is no field table or sample evidence.
+    """
+    field_codes = {
+        str(table.get("transactionCode") or "").upper()
+        for table in evidence.field_tables
+    }
+    sample_codes = {
+        str(sample.get("interfaceCode") or "").upper()
+        for sample in evidence.samples
+    }
+    kept: list[dict[str, Any]] = []
+    for item in transactions:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("transactionCode") or "").strip().upper()
+        name = str(item.get("transactionName") or "")
+        promoted_algorithm = code in _CRYPTO_EXPLANATION_CODES or bool(
+            re.fullmatch(r"(?:SM|AES|RSA)\d*", code)
+        )
+        if (
+            promoted_algorithm
+            and any(marker in name for marker in _CRYPTO_EXPLANATION_NAME_MARKERS)
+            and code not in field_codes
+            and code not in sample_codes
+        ):
+            LOGGER.warning(
+                "剔除加密算法描述被误识别为交易 transactionCode=%s transactionName=%s",
+                item.get("transactionCode"),
+                name,
+            )
+            continue
+        kept.append(item)
+    return kept
+
+
+def _document_http_endpoints(evidence: DocumentEvidence) -> list[str]:
+    endpoints: list[str] = []
+    seen: set[str] = set()
+    for paragraph in evidence.paragraphs:
+        for match in _URL_IN_PARAGRAPH_RE.finditer(str(paragraph)):
+            url = match.group(0).rstrip("）)]}，。；;、")
+            path = urlparse(url).path
+            if not path or path == "/" or path in seen:
+                continue
+            seen.add(path)
+            endpoints.append(path)
+    return endpoints
+
+
+def _match_document_endpoint(paths: list[str], transaction_code: str) -> str:
+    code = transaction_code.casefold()
+    for path in paths:
+        if path.casefold().endswith("/" + code):
+            return path
+    for path in paths:
+        if code in path.casefold():
+            return path
+    return ""
+
+
+def _backfill_http_endpoints(
+    communications: list[dict[str, Any]], evidence: DocumentEvidence
+) -> list[dict[str, Any]]:
+    """Fill missing ``http.endpointPath`` from document URL lines.
+
+    The confirmation form used to fall back to ``/gjj/{transactionCode}`` even
+    when the document declared ``http://ip:port/cbirc/...``; backfilling here
+    keeps the document path in the IR before anyone edits the form.
+    """
+    paths = _document_http_endpoints(evidence)
+    if not paths:
+        return communications
+    for item in communications:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("entryType") or "").upper() != "HTTP":
+            continue
+        http = item.get("http")
+        if not isinstance(http, dict):
+            http = {}
+        if str(http.get("endpointPath") or "").strip():
+            continue
+        codes = [str(code) for code in item.get("transactionCodes") or [] if code]
+        matches = [
+            endpoint
+            for endpoint in (_match_document_endpoint(paths, code) for code in codes)
+            if endpoint
+        ]
+        if len(codes) != 1 or len(matches) != 1:
+            continue
+        updated = dict(http)
+        updated["endpointPath"] = matches[0]
+        updated.setdefault("method", "POST")
+        item["http"] = updated
+    return communications
+
+
 def _ground_nested_fields(
     item: dict[str, Any], path: str, evidence: DocumentEvidence
 ) -> list[str]:
@@ -1623,8 +1786,7 @@ def _ground_code_tables(value: list[dict[str, Any]], evidence: DocumentEvidence)
     ignored = {"SOURCE", "TARGET", "GLOBAL", "TRANSACTION"}
     for table_index, table in enumerate(value):
         candidates = [
-            table["codeSetId"],
-            table["dimensionName"],
+
             table["dimensionDescription"],
             *table["transactionCodes"],
         ]
@@ -2017,6 +2179,8 @@ def extract_document_to_ir(
         pending.append(
             PendingConfirmation("$.transactions", "transactions", "; ".join(errors), max_attempts)
         )
+    else:
+        transactions = _drop_crypto_explanation_transactions(transactions, evidence)
 
     transaction_codes = [
         item["transactionCode"]
@@ -2170,6 +2334,14 @@ def extract_document_to_ir(
             PendingConfirmation("$.codeTables", "codeTables", "; ".join(errors), max_attempts)
         )
 
+    business_type_table = _business_type_code_table(evidence)
+    if business_type_table and business_type_table["codeSetId"] not in {
+        str(table.get("codeSetId"))
+        for table in code_tables
+        if isinstance(table, dict)
+    }:
+        code_tables.append(business_type_table)
+
     cryptography = seed.get("cryptography")
     if reusable("cryptography", "cryptography", cryptography, _ground_crypto):
         errors = []
@@ -2237,6 +2409,8 @@ def extract_document_to_ir(
         pending.append(
             PendingConfirmation("$.communications", "communications", "; ".join(errors), max_attempts)
         )
+    else:
+        communications = _backfill_http_endpoints(communications, evidence)
 
     partial_ir = {
         "irVersion": "1.0.0",

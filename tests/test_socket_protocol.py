@@ -64,10 +64,37 @@ class SocketProtocolTemplateTests(unittest.TestCase):
         self.assertIn("handleOne", rendered)
         self.assertNotIn("while (true)", rendered)
 
-    def test_generated_plain_project_contains_protocol_defaults(self) -> None:
+    def test_generated_socket_project_contains_protocol_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
+            ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
+            ir["transactions"][0]["entryType"] = "SOCKET"
+            communication = ir["communications"][0]
+            communication["entryType"] = "SOCKET"
+            communication["routingStrategy"] = "TRANSACTION_CODE"
+            communication["messageFormat"] = "XML"
+            communication["characterEncoding"] = "UTF-8"
+            communication.pop("http", None)
+            communication["socket"] = {
+                "framing": "LENGTH_PREFIXED",
+                "headerBytes": 16,
+                "lengthHeaderBytes": 4,
+                "byteOrder": "BIG_ENDIAN",
+                "lengthIncludesHeader": False,
+                "connectionMode": "SHORT",
+                "timeoutSeconds": 30,
+                "nodeNumberBytes": 6,
+                "transactionTypeBytes": 1,
+                "transactionCodeBytes": 7,
+                "reservedBytes": 2,
+                "signOnTransactionCodes": ["BDC001"],
+                "transactionCodeField": "TxCode",
+            }
+            ir_path = Path(directory) / "socket-ir.json"
+            ir_path.write_text(
+                json.dumps(ir, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
             project = Path(directory) / "project"
-            generate_project(IR_PATH, project, profile="plain-java")
+            generate_project(ir_path, project, profile="plain-java")
 
             scaffold = json.loads(
                 (project / "scaffold-manifest.json").read_text(encoding="utf-8")

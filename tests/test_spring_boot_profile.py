@@ -44,16 +44,8 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             self.assertIn("@Bean", application_construct)
             self.assertIn("adapter.charset", application_construct)
 
-            socket_construct = (java_root / "config/SocketConstruct.java").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("ApplicationContext", socket_construct)
-
-            socket_server = (java_root / "socket/SocketServer.java").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("SmartLifecycle", socket_server)
-            self.assertIn("@Component", socket_server)
+            self.assertFalse((java_root / "config/SocketConstruct.java").exists())
+            self.assertFalse((java_root / "socket").exists())
 
             manager_files = sorted(
                 path
@@ -73,6 +65,12 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
 
             self.assertTrue((resources / "application.yml").is_file())
             self.assertFalse((resources / "application.properties").exists())
+            application_yaml = (resources / "application.yml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("message-format: JSON", application_yaml)
+            self.assertIn("charset: ${ADAPTER_CHARSET:UTF-8}", application_yaml)
+            self.assertNotIn("socket:", application_yaml)
 
             module_pom = (project / impl_module / "pom.xml").read_text(encoding="utf-8")
             self.assertIn("spring-boot-maven-plugin", module_pom)

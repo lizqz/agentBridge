@@ -596,13 +596,36 @@ def apply_crypto_form(
     return updated
 
 
+def _existing_http_paths(partial_ir: dict[str, Any]) -> dict[str, str]:
+    """Collect endpointPath already extracted from the document, by trade code."""
+    paths: dict[str, str] = {}
+    for item in partial_ir.get("communications") or []:
+        if not isinstance(item, dict):
+            continue
+        http = item.get("http")
+        if not isinstance(http, dict):
+            continue
+        endpoint = str(http.get("endpointPath") or "").strip()
+        if not endpoint:
+            continue
+        for code in item.get("transactionCodes") or []:
+            paths[str(code)] = endpoint
+    return paths
+
+
 def _endpoint(
     template: str,
     transaction_code: str,
     target_count: int,
     routing_strategy: str,
+    existing_endpoint: str = "",
 ) -> str:
-    value = str(template or "").strip() or DEFAULT_HTTP_ENDPOINT_TEMPLATE
+    explicit = str(template or "").strip()
+    if existing_endpoint and (
+        not explicit or explicit == DEFAULT_HTTP_ENDPOINT_TEMPLATE
+    ):
+        return existing_endpoint
+    value = explicit or DEFAULT_HTTP_ENDPOINT_TEMPLATE
     if (
         routing_strategy == "METHOD_LEVEL"
         and target_count > 1
@@ -651,6 +674,7 @@ def apply_communication_form(
             raise ConfirmationFormError("请选择 Socket 分帧方式")
 
     updated = copy.deepcopy(partial_ir)
+    existing_paths = _existing_http_paths(partial_ir)
     selected_set = set(targets)
     retained: list[dict[str, Any]] = []
     for item in updated.get("communications", []):
@@ -680,6 +704,7 @@ def apply_communication_form(
                     code,
                     len(targets),
                     routing_strategy,
+                    existing_paths.get(code, ""),
                 ),
                 "contentType": content_type,
             }

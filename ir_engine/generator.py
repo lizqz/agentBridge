@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from ir_engine import __version__
+from ir_engine import __version__, skeleton
 from ir_engine.common import (
     CONTRACT_CLASSES,
     DEFAULT_SCHEMA,
@@ -1122,71 +1122,10 @@ _DB_GENERATOR_CONFIG_CONTENT = """\
 </generatorConfiguration>
 """
 
-#: (template_name, relative_posix_path_within_java_root, package_suffix) for
-#: the impl-module skeleton Java files. ``package_suffix`` is the sub-package
-#: below ``basePackage`` (e.g. ``"utils.crypto"``).
-_SKELETON_IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
-    ("skeleton/boot_Application.java.tpl", "boot/Application.java", "boot"),
-    ("skeleton/config_ApplicationConstruct.java.tpl", "config/ApplicationConstruct.java", "config"),
-    ("skeleton/config_BusinessConstruct.java.tpl", "config/BusinessConstruct.java", "config"),
-    ("skeleton/config_DownstreamConstruct.java.tpl", "config/DownstreamConstruct.java", "config"),
-    ("skeleton/config_FilterConfig.java.tpl", "config/FilterConfig.java", "config"),
-    ("skeleton/config_InMemoryRegionProfileRegistry.java.tpl", "config/InMemoryRegionProfileRegistry.java", "config"),
-    ("skeleton/config_RegionProfile.java.tpl", "config/RegionProfile.java", "config"),
-    ("skeleton/config_RegionProfileRegistry.java.tpl", "config/RegionProfileRegistry.java", "config"),
-    ("skeleton/config_SocketConstruct.java.tpl", "config/SocketConstruct.java", "config"),
-    ("skeleton/constent_Const.java.tpl", "constent/Const.java", "constent"),
-    ("skeleton/controller_MethodLevelRouter.java.tpl", "controller/MethodLevelRouter.java", "controller"),
-    ("skeleton/controller_TransportRequest.java.tpl", "controller/TransportRequest.java", "controller"),
-    ("skeleton/controller_TransportResponse.java.tpl", "controller/TransportResponse.java", "controller"),
-    ("skeleton/esb_EsbClient.java.tpl", "esb/EsbClient.java", "esb"),
-    ("skeleton/esb_MockBackend.java.tpl", "esb/MockBackend.java", "esb"),
-    ("skeleton/excep_BusinessException.java.tpl", "excep/BusinessException.java", "excep"),
-    ("skeleton/excep_ErrorCode.java.tpl", "excep/ErrorCode.java", "excep"),
-    ("skeleton/filter_RequestFilter.java.tpl", "filter/RequestFilter.java", "filter"),
-    ("skeleton/filter_TraceRequestFilter.java.tpl", "filter/TraceRequestFilter.java", "filter"),
-    ("skeleton/impl_AbstractInteractTemplate.java.tpl", "impl/AbstractInteractTemplate.java", "impl"),
-    ("skeleton/job_ExampleJob.java.tpl", "job/ExampleJob.java", "job"),
-    ("skeleton/manager_AbstractBizManager.java.tpl", "manager/AbstractBizManager.java", "manager"),
-    ("skeleton/manager_BizProcessor.java.tpl", "manager/BizProcessor.java", "manager"),
-    ("skeleton/manager_DownstreamClient.java.tpl", "manager/DownstreamClient.java", "manager"),
-    ("skeleton/manager_LocalSerialNoGenerator.java.tpl", "manager/LocalSerialNoGenerator.java", "manager"),
-    ("skeleton/manager_RedisSerialNoGenerator.java.tpl", "manager/RedisSerialNoGenerator.java", "manager"),
-    ("skeleton/manager_SerialNoGenerator.java.tpl", "manager/SerialNoGenerator.java", "manager"),
-    ("skeleton/socket_SocketClient.java.tpl", "socket/SocketClient.java", "socket"),
-    ("skeleton/socket_SocketFrameCodec.java.tpl", "socket/SocketFrameCodec.java", "socket"),
-    ("skeleton/socket_SocketGatewayServer.java.tpl", "socket/SocketGatewayServer.java", "socket"),
-    ("skeleton/socket_SocketServer.java.tpl", "socket/SocketServer.java", "socket"),
-    ("skeleton/socket_TransactionCodeRouter.java.tpl", "socket/TransactionCodeRouter.java", "socket"),
-    ("skeleton/socket_TransactionHandler.java.tpl", "socket/TransactionHandler.java", "socket"),
-    ("skeleton/utils_CodeMappingAdapter.java.tpl", "utils/CodeMappingAdapter.java", "utils"),
-    ("skeleton/utils_CommonUtil.java.tpl", "utils/CommonUtil.java", "utils"),
-    ("skeleton/utils_ConfiguredCodeMappingAdapter.java.tpl", "utils/ConfiguredCodeMappingAdapter.java", "utils"),
-    ("skeleton/utils_ConfiguredFieldMappingAdapter.java.tpl", "utils/ConfiguredFieldMappingAdapter.java", "utils"),
-    ("skeleton/utils_DefaultFormatAdapter.java.tpl", "utils/DefaultFormatAdapter.java", "utils"),
-    ("skeleton/utils_FieldMappingAdapter.java.tpl", "utils/FieldMappingAdapter.java", "utils"),
-    ("skeleton/utils_FormatAdapter.java.tpl", "utils/FormatAdapter.java", "utils"),
-    ("skeleton/utils_JsonMessageCodec.java.tpl", "utils/JsonMessageCodec.java", "utils"),
-    ("skeleton/utils_MessageCodec.java.tpl", "utils/MessageCodec.java", "utils"),
-    ("skeleton/utils_MessageCodecRegistry.java.tpl", "utils/MessageCodecRegistry.java", "utils"),
-    ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
-    ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
-    ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoConfig.java.tpl", "utils/crypto/CryptoConfig.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoPrimitives.java.tpl", "utils/crypto/CryptoPrimitives.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
-    ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
-    ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
-    ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
-    ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
-)
-
-#: (template_name, relative_posix_path_within_db_java_root, package_suffix) for
-#: the db-module skeleton Java files.
-_SKELETON_DB_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
-    ("skeleton/db_AdapterRecordMapper.java.tpl", "db2/mapper/AdapterRecordMapper.java", "db2.mapper"),
-    ("skeleton/db_AdapterRecord.java.tpl", "db2/model/AdapterRecord.java", "db2.model"),
-)
+#: Skeleton inventory and IR-driven trimming are defined in
+#: :mod:`ir_engine.skeleton` so generation and validation share one source.
+_SKELETON_IMPL_JAVA_FILES = skeleton.IMPL_JAVA_FILES
+_SKELETON_DB_JAVA_FILES = skeleton.DB_JAVA_FILES
 
 
 def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
@@ -1299,19 +1238,22 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         java_string(str(code)) for code in sign_on_codes
     ) + ")"
 
+    first = communications[0] if communications else {}
+    message_format = str(first.get("messageFormat") or "JSON")
+    charset = str(first.get("characterEncoding") or "UTF-8")
+    base_start_lines = [
+        "        RegionProfile profile = new RegionProfile();",
+        f"        profile.setRegionId({java_string('default')});",
+        f"        profile.setCharset({java_string(charset)});",
+        f"        profile.setMessageFormat({java_string(message_format)});",
+        '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
+        "        GeneratedCryptoBootstrap.initialize(profile);",
+        "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
+    ]
     if communications:
-        first = communications[0]
-        message_format = str(first.get("messageFormat") or "XML")
-        charset = str(first.get("characterEncoding") or "GBK")
         start_block = "\n".join(
-            [
-                "        RegionProfile profile = new RegionProfile();",
-                f"        profile.setRegionId({java_string('default')});",
-                f"        profile.setCharset({java_string(charset)});",
-                f"        profile.setMessageFormat({java_string(message_format)});",
-                '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
-                "        GeneratedCryptoBootstrap.initialize(profile);",
-                "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
+            base_start_lines
+            + [
                 "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
                 "                .register(new JsonMessageCodec())",
                 "                .register(new XmlMessageCodec());",
@@ -1324,8 +1266,54 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 "        new SocketServer(gateway, port).start();",
             ]
         )
+        base_package = ctx.project["basePackage"]
+        socket_config_imports = "\n".join(
+            [
+                f"import {base_package}.socket.SocketGatewayServer;",
+                f"import {base_package}.socket.SocketServer;",
+                f"import {base_package}.utils.JsonMessageCodec;",
+                f"import {base_package}.utils.MessageCodecRegistry;",
+                f"import {base_package}.utils.XmlMessageCodec;",
+            ]
+        ) + "\n"
+        socket_config_imports_spring = "\n".join(
+            [
+                f"import {base_package}.socket.SocketGatewayServer;",
+                f"import {base_package}.utils.JsonMessageCodec;",
+                f"import {base_package}.utils.MessageCodec;",
+                f"import {base_package}.utils.MessageCodecRegistry;",
+                f"import {base_package}.utils.XmlMessageCodec;",
+                "import org.springframework.context.ApplicationContext;",
+            ]
+        ) + "\n"
+        socket_config_beans = """
+    @Bean
+    public MessageCodec envelopeCodec(RegionProfile profile) {
+        MessageCodecRegistry codecs = new MessageCodecRegistry()
+                .register(new JsonMessageCodec())
+                .register(new XmlMessageCodec());
+        return codecs.resolve(profile.getMessageFormat());
+    }
+
+    @Bean
+    public SocketGatewayServer socketGatewayServer(
+            RegionProfile profile,
+            RegionProfileRegistry registry,
+            MessageCodec envelopeCodec,
+            ApplicationContext applicationContext,
+            @Value("${adapter.socket.node-number:}") String nodeNumber) {
+        return new SocketConstruct().gateway(
+                profile.getRegionId(), registry, envelopeCodec,
+                applicationContext, nodeNumber);
+    }
+"""
     else:
-        start_block = "        // 当前 IR 未声明 SOCKET 入口。"
+        start_block = "\n".join(
+            base_start_lines + ["        // 当前 IR 未声明 SOCKET 入口。"]
+        )
+        socket_config_imports = ""
+        socket_config_imports_spring = ""
+        socket_config_beans = ""
 
     return {
         "fixed_length_bytes": str(length_bytes),
@@ -1346,6 +1334,9 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         "socket_imports": "\n".join(imports),
         "socket_registrations": "\n".join(registrations),
         "socket_registrations_spring": "\n".join(spring_registrations),
+        "socket_config_imports": socket_config_imports,
+        "socket_config_imports_spring": socket_config_imports_spring,
+        "socket_config_beans": socket_config_beans,
         "socket_start_block": start_block,
     }
 
@@ -1376,6 +1367,8 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     socket_values = _socket_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
+        if not skeleton.impl_java_file_enabled(relative_posix, ctx.ir):
+            continue
         target = impl_java_root / Path(*relative_posix.split("/"))
         values = {
             "base_package": base_package,
@@ -1392,7 +1385,9 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         "job.xml": _JOB_XML_CONTENT,
         "appCtxProvider-dubbo.xml": _APP_CTX_DUBBO_CONTENT,
     }
-    for name, content in ctx.profile.scaffold_resource_overrides().items():
+    for name, content in ctx.profile.scaffold_resource_overrides(
+        ir=ctx.ir, project=ctx.project
+    ).items():
         if content is None:
             impl_resource_contents.pop(name, None)
         else:
@@ -1403,6 +1398,8 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         written.append(target.relative_to(ctx.output_dir).as_posix())
 
     for template_name, relative_posix, package_suffix in _SKELETON_DB_JAVA_FILES:
+        if not skeleton.db_java_file_enabled(relative_posix, ctx.ir):
+            continue
         target = db_java_root / Path(*relative_posix.split("/"))
         ctx.writer.write(
             target,
@@ -1420,21 +1417,22 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     ctx.writer.write(generator_config_target, _DB_GENERATOR_CONFIG_CONTENT)
     written.append(generator_config_target.relative_to(ctx.output_dir).as_posix())
 
-    mapper_xml_target = (
-        db_resources_dir
-        / package_path(base_package)
-        / "db2"
-        / "mapper"
-        / "AdapterRecordMapper.xml"
-    )
-    ctx.writer.write(
-        mapper_xml_target,
-        ctx.engine.render(
-            "skeleton/db_AdapterRecordMapper.xml.tpl",
-            {"base_package": base_package},
-        ),
-    )
-    written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
+    if skeleton.db_mapper_resource_enabled(ctx.ir):
+        mapper_xml_target = (
+            db_resources_dir
+            / package_path(base_package)
+            / "db2"
+            / "mapper"
+            / "AdapterRecordMapper.xml"
+        )
+        ctx.writer.write(
+            mapper_xml_target,
+            ctx.engine.render(
+                "skeleton/db_AdapterRecordMapper.xml.tpl",
+                {"base_package": base_package},
+            ),
+        )
+        written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
 
     return written
 
@@ -1512,8 +1510,9 @@ Emitter profile: `{ctx.profile.name}` (template pack `{TEMPLATE_PACK_VERSION}`).
 
 - `{modules['api']}`: API contracts and transaction DTOs.
 - `{modules['db']}`: persistence decisions only; no inferred tables or SQL.
-- `{modules['impl']}`: controller, socket, impl, manager, utils, esb, and
-  configuration layers.
+- `{modules['impl']}`: controller, impl, manager, utils, esb, and configuration
+  layers. SOCKET transport classes are generated only when the IR declares a
+  SOCKET entry.
 
 Business methods declared by `businessStubs` contain only `TODO(人工业务)`
 inside a managed anchor region (`ir-engine:managed:start/end`); code outside
@@ -1531,7 +1530,8 @@ java -jar {modules['impl']}/target/{modules['impl']}-1.0.0-SNAPSHOT.jar
 ```
 
 Configuration: `{modules['impl']}/src/main/resources/application.yml` (`adapter.*`).
-Set `spring.main.web-application-type=none` when the adapter only serves SOCKET.
+`spring.main.web-application-type` follows the IR entry types (`none` for a
+SOCKET-only adapter, `servlet` otherwise).
 
 Pending integration: `CryptoPrimitives` implementation, the downstream ESB client,
 and every `TODO(人工业务)` stub.

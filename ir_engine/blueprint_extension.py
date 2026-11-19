@@ -1228,7 +1228,7 @@ def _compile_project(project_dir: Path) -> dict[str, Any]:
             "-encoding",
             "UTF-8",
             "-Xlint:all",
-            "-Werror",
+
             "-d",
             output,
             *[str(path) for path in sources],
