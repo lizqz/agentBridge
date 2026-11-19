@@ -1192,47 +1192,7 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                     "package": f"{base_package}.utils.codes",
                     "class_name": "GeneratedCodeEnum",
                     "entries": "\n".join(enum_entries),
-                    "metadata": java_string(canonical_json(code_tables)),
-                },
-            ),
-        )
-        constants_lines: list[str] = []
-        constant_names: set[str] = set()
-        for table in code_tables:
-            metadata_name = _unique_constant(
-                f"{table['dimensionName']}_METADATA", constant_names
-            )
-            constants_lines.append(
-                f"    /** {java_comment(table['dimensionDescription'])} 码表元数据。 */"
-            )
-            constants_lines.append(
-                f"    public static final String {metadata_name} = "
-                f"{java_string(canonical_json(table))};"
-            )
-            for value in table["values"]:
-                enum_name = code_constant(
-                    table["dimensionName"], value["code"], value["meaning"]
-                )
-                constant_name = _unique_constant(
-                    enum_name, constant_names
-                )
-                constants_lines.append(
-                    f"    /** {java_comment(value['meaning'])} */"
-                )
-                constants_lines.append(
-                    f"    public static final String {constant_name} = "
-                    f"{java_string(value['code'])};"
-                )
-        constants_path = java_root / "constent" / "GeneratedCodeConstants.java"
-        ctx.writer.write(
-            constants_path,
-            ctx.engine.render(
-                ctx.profile.template("constants"),
-                {
-                    "package": f"{base_package}.constent",
-                    "description": "IR 码表统一常量。",
-                    "class_name": "GeneratedCodeConstants",
-                    "constants": "\n".join(constants_lines),
+
                 },
             ),
         )
@@ -1242,9 +1202,6 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                     "codeSetId": table["codeSetId"],
                     "className": "GeneratedCodeEnum",
                     "source": str(enum_path.relative_to(ctx.output_dir)),
-                    "constantsSource": str(
-                        constants_path.relative_to(ctx.output_dir)
-                    ),
                     "table": table,
                 }
             )

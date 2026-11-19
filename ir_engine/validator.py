@@ -1359,33 +1359,10 @@ def check_ir_landing(
     code_dir = impl_root / "utils" / "codes"
     actual_code_files = set(code_dir.glob("*.java"))
     enum_path = code_dir / "GeneratedCodeEnum.java"
-    constants_path = impl_root / "constent" / "GeneratedCodeConstants.java"
     expected_code_files: set[Path] = set()
-    expected_constant_files: set[Path] = set()
     if code_tables:
         expected_code_files.add(enum_path)
-        expected_constant_files.add(constants_path)
-        actual_metadata, actual_values = _parse_unified_code_enum(enum_path)
-        _compare(
-            issues,
-            "CODE_SET_ID_MISMATCH",
-            "统一码表的 codeSetId 与 IR 不一致",
-            sorted(table["codeSetId"] for table in code_tables),
-            sorted(
-                item.get("codeSetId")
-                for item in actual_metadata
-                if isinstance(item, dict)
-            ),
-            path=str(enum_path.relative_to(project_dir)),
-        )
-        _compare(
-            issues,
-            "CODE_TABLE_METADATA_MISMATCH",
-            "统一码表的维度/角色/作用域元数据与 IR 不一致",
-            code_tables,
-            actual_metadata,
-            path=str(enum_path.relative_to(project_dir)),
-        )
+        _, actual_values = _parse_unified_code_enum(enum_path)
         expected_values = [
             {
                 "dimension": table["dimensionName"],
@@ -1514,7 +1491,7 @@ def check_ir_landing(
         / "mapper"
         / "AdapterRecordMapper.xml",
         *expected_code_files,
-        *expected_constant_files,
+
     }
     if layered:
         for artifact in decisions["artifactNames"]:
