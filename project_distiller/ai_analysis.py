@@ -62,6 +62,7 @@ def analyze_classes_with_ai(
     llm_callable: LLMCallable = call_chat_completion,
     max_batch_classes: int = 20,
     max_batch_chars: int = 30_000,
+    max_single_class_chars: int = 200_000,
     max_attempts: int = 2,
     progress_callback: Callable[[int, int, int, int, int], None] | None = None,
 ) -> AIAnalysisResult:
@@ -69,6 +70,7 @@ def analyze_classes_with_ai(
 
     _validate_positive_limit("max_batch_classes", max_batch_classes)
     _validate_positive_limit("max_batch_chars", max_batch_chars)
+    _validate_positive_limit("max_single_class_chars", max_single_class_chars)
     _validate_positive_limit("max_attempts", max_attempts)
 
     root = Path(project_root).expanduser().resolve()
@@ -86,12 +88,14 @@ def analyze_classes_with_ai(
     evidence_items = [
         _build_class_evidence(root, java_class, edge_list) for java_class in class_list
     ]
+    request_id = uuid.uuid4().hex
     batches = _pack_batches(
         evidence_items,
         max_batch_classes=max_batch_classes,
         max_batch_chars=max_batch_chars,
+        max_single_class_chars=max_single_class_chars,
+        request_id=request_id,
     )
-    request_id = uuid.uuid4().hex
     decisions: dict[str, AIClassDecision] = {}
     started = time.perf_counter()
     LOGGER.info(
@@ -432,6 +436,8 @@ def _pack_batches(
     *,
     max_batch_classes: int,
     max_batch_chars: int,
+    max_single_class_chars: int,
+    request_id: str,
 ) -> list[list[dict[str, Any]]]:
     batches: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
@@ -439,11 +445,28 @@ def _pack_batches(
     for item in items:
         item_chars = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
         class_name = str(item["className"])
-        if item_chars > max_batch_chars:
+        if item_chars > max_single_class_chars:
             raise AIAnalysisError(
                 f"类 {class_name} 的完整源码与依赖证据过大（{item_chars} 字符），"
-                f"超过单批限制 {max_batch_chars}；为避免静默截断，已停止 AI 分析。"
+                f"超过单类硬上限 {max_single_class_chars}；为避免静默截断，"
+                f"已停止 AI 分析。"
             )
+        if item_chars > max_batch_chars:
+            LOGGER.warning(
+                "AI 分析遇到超大单类 requestId=%s className=%s evidenceChars=%d "
+                "softBatchLimit=%d hardClassLimit=%d，已独占一批完整发送",
+                request_id,
+                class_name,
+                item_chars,
+                max_batch_chars,
+                max_single_class_chars,
+            )
+            if current:
+                batches.append(current)
+                current = []
+                current_chars = 0
+            batches.append([item])
+            continue
         would_exceed_count = len(current) >= max_batch_classes
         would_exceed_chars = current and current_chars + item_chars > max_batch_chars
         if would_exceed_count or would_exceed_chars:

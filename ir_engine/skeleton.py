@@ -21,7 +21,7 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/config_RegionProfile.java.tpl", "config/RegionProfile.java", "config"),
     ("skeleton/config_RegionProfileRegistry.java.tpl", "config/RegionProfileRegistry.java", "config"),
     ("skeleton/config_SocketConstruct.java.tpl", "config/SocketConstruct.java", "config"),
-    ("skeleton/constent_Const.java.tpl", "constent/Const.java", "constent"),
+    ("skeleton/constant_Const.java.tpl", "constant/Const.java", "constant"),
     ("skeleton/controller_MethodLevelRouter.java.tpl", "controller/MethodLevelRouter.java", "controller"),
     ("skeleton/controller_TransportRequest.java.tpl", "controller/TransportRequest.java", "controller"),
     ("skeleton/controller_TransportResponse.java.tpl", "controller/TransportResponse.java", "controller"),

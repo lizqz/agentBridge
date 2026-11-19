@@ -236,12 +236,12 @@ class IrTemplateEngineTests(unittest.TestCase):
         report = validate_project(ir_path, project)
 
         self.assertEqual([], manifest["codeTables"])
-        code_dir = (
+        enum_path = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
-            / "utils/codes"
+            / "constant/GeneratedCodeEnum.java"
         )
-        self.assertEqual([], list(code_dir.glob("*.java")))
+        self.assertFalse(enum_path.exists())
         ir_landing = next(
             item for item in report["checks"] if item["id"] == "ir_landing"
         )

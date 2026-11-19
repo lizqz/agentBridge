@@ -1128,11 +1128,11 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
             f"{java_string(tx['transactionCode'])};"
         )
     ctx.writer.write(
-        java_root / "constent" / "TransactionCodes.java",
+        java_root / "constant" / "TransactionCodes.java",
         ctx.engine.render(
             ctx.profile.template("constants"),
             {
-                "package": f"{base_package}.constent",
+                "package": f"{base_package}.constant",
                 "description": "IR 交易码清单。",
                 "class_name": "TransactionCodes",
                 "constants": "\n".join(tx_lines),
@@ -1140,11 +1140,11 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         ),
     )
     ctx.writer.write(
-        java_root / "constent" / "GeneratedTransactions.java",
+        java_root / "constant" / "GeneratedTransactions.java",
         ctx.engine.render(
             ctx.profile.template("constants"),
             {
-                "package": f"{base_package}.constent",
+                "package": f"{base_package}.constant",
                 "description": "IR 交易清单元数据，包含交易码、交易名称和入口类型。",
                 "class_name": "GeneratedTransactions",
                 "constants": _constant_lines(ctx.ir["transactions"], "transactionCode"),
@@ -1183,13 +1183,13 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                     f"{java_string(value['code'])}, "
                     f"{java_string(value['meaning'])}){suffix}"
                 )
-        enum_path = java_root / "utils" / "codes" / "GeneratedCodeEnum.java"
+        enum_path = java_root / "constant" / "GeneratedCodeEnum.java"
         ctx.writer.write(
             enum_path,
             ctx.engine.render(
                 "code-enum.java.tpl",
                 {
-                    "package": f"{base_package}.utils.codes",
+                    "package": f"{base_package}.constant",
                     "class_name": "GeneratedCodeEnum",
                     "entries": "\n".join(enum_entries),
 

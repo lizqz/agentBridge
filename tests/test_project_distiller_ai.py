@@ -190,22 +190,162 @@ class ProjectDistillerAIClassificationTests(unittest.TestCase):
                 )
         self.assertEqual(2, calls)
 
-    def test_oversized_single_class_is_not_truncated_or_sent(self):
+    def test_oversized_single_class_is_sent_alone_without_truncation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = "class Large {\n" + ("int value;\n" * 100) + "}\n"
+            (root / "Large.java").write_text(source, encoding="utf-8")
+            captured = []
+
+            def echo(messages):
+                payload = json.loads(messages[1]["content"])
+                captured.extend(payload["classes"])
+                return {
+                    "requestId": payload["requestId"],
+                    "batchId": payload["batchId"],
+                    "results": [
+                        {
+                            "className": item["className"],
+                            "layer": "config",
+                            "rationale": "超大配置类按包名与字段职责判断",
+                        }
+                        for item in payload["classes"]
+                    ],
+                }
+
+            result = analyze_classes_with_ai(
+                root,
+                [JavaClass("Large", "Large", "", "Large.java")],
+                [],
+                llm_callable=echo,
+                max_batch_chars=100,
+                max_single_class_chars=50_000,
+            )
+
+        self.assertEqual(1, result.batch_count)
+        self.assertEqual(source, captured[0]["sourceCode"])
+
+    def test_oversized_class_is_isolated_between_neighbor_batches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = {
+                "demo.A": "class A {}\n",
+                "demo.BLarge": "class BLarge {\n" + ("int value;\n" * 1800) + "}\n",
+                "demo.C": "class C {}\n",
+            }
+            classes = []
+            for qualified_name, source in sources.items():
+                simple_name = qualified_name.rsplit(".", 1)[-1]
+                (root / f"{simple_name}.java").write_text(source, encoding="utf-8")
+                classes.append(
+                    JavaClass(
+                        qualified_name=qualified_name,
+                        simple_name=simple_name,
+                        package_name="demo",
+                        source_file=f"{simple_name}.java",
+                    )
+                )
+            batch_sizes = []
+
+            def echo(messages):
+                payload = json.loads(messages[1]["content"])
+                batch_sizes.append(len(payload["classes"]))
+                return {
+                    "requestId": payload["requestId"],
+                    "batchId": payload["batchId"],
+                    "results": [
+                        {
+                            "className": item["className"],
+                            "layer": "config",
+                            "rationale": "依据包名与源码职责进行分层判断",
+                        }
+                        for item in payload["classes"]
+                    ],
+                }
+
+            result = analyze_classes_with_ai(
+                root,
+                classes,
+                [],
+                llm_callable=echo,
+                max_batch_chars=10_000,
+                max_single_class_chars=50_000,
+            )
+
+        self.assertEqual(3, result.batch_count)
+        self.assertEqual([1, 1, 1], batch_sizes)
+
+    def test_production_sized_config_class_is_sent_in_one_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = (
+                "package demo.config;\n"
+                "public class GeneratedRegionProfileItems {\n"
+                + "".join(
+                    f'    private String item{index} = "value-{index}";\n'
+                    for index in range(800)
+                )
+                + "}\n"
+            )
+            self.assertGreater(len(source), 30_000)
+            (root / "GeneratedRegionProfileItems.java").write_text(
+                source, encoding="utf-8"
+            )
+            captured = []
+
+            def echo(messages):
+                payload = json.loads(messages[1]["content"])
+                captured.extend(payload["classes"])
+                return {
+                    "requestId": payload["requestId"],
+                    "batchId": payload["batchId"],
+                    "results": [
+                        {
+                            "className": item["className"],
+                            "layer": "config",
+                            "rationale": "生成配置项容器，按包名与字段职责判断",
+                        }
+                        for item in payload["classes"]
+                    ],
+                }
+
+            result = analyze_classes_with_ai(
+                root,
+                [
+                    JavaClass(
+                        "demo.config.GeneratedRegionProfileItems",
+                        "GeneratedRegionProfileItems",
+                        "demo.config",
+                        "GeneratedRegionProfileItems.java",
+                    )
+                ],
+                [],
+                llm_callable=echo,
+            )
+
+        self.assertEqual(1, result.batch_count)
+        self.assertEqual(
+            {"demo.config.GeneratedRegionProfileItems"}, set(result.decisions)
+        )
+        self.assertEqual(source, captured[0]["sourceCode"])
+
+    def test_class_beyond_hard_limit_is_not_sent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = "class Large {\n" + ("int value;\n" * 100) + "}\n"
             (root / "Large.java").write_text(source, encoding="utf-8")
 
             def must_not_call(_messages):
-                raise AssertionError("oversized source must not be sent")
+                raise AssertionError("class beyond hard limit must not be sent")
 
-            with self.assertRaisesRegex(AIAnalysisError, "避免静默截断"):
+            with self.assertRaisesRegex(AIAnalysisError, "单类硬上限"):
                 analyze_classes_with_ai(
                     root,
                     [JavaClass("Large", "Large", "", "Large.java")],
                     [],
                     llm_callable=must_not_call,
                     max_batch_chars=100,
+                    max_single_class_chars=100,
                 )
 
     def test_source_path_cannot_escape_project_root(self):

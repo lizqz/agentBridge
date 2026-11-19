@@ -157,6 +157,8 @@ class CodeEnumTests(unittest.TestCase):
         generate_project(ir_path, project)
         enum_path = next(project.rglob("GeneratedCodeEnum.java"))
         enum_source = enum_path.read_text(encoding="utf-8")
+        self.assertIn("/constant/GeneratedCodeEnum.java", enum_path.as_posix())
+        self.assertFalse(list(project.rglob("utils/codes/*.java")))
         self.assertIn('QUERY_STATUS_SUCCESS("QUERY_STATUS", "0"', enum_source)
         self.assertIn('QUERY_STATUS_FAILED("QUERY_STATUS", "1"', enum_source)
         self.assertIn("public String getCode()", enum_source)

@@ -1343,7 +1343,7 @@ def check_ir_landing(
             path=str(base_path.relative_to(project_dir)),
         )
 
-    transaction_path = impl_root / "constent" / "TransactionCodes.java"
+    transaction_path = impl_root / "constant" / "TransactionCodes.java"
     _compare(
         issues,
         "TRANSACTION_CODES_MISMATCH",
@@ -1356,9 +1356,7 @@ def check_ir_landing(
     code_tables = sorted(
         referenced_code_tables(ir), key=lambda item: item["codeSetId"]
     )
-    code_dir = impl_root / "utils" / "codes"
-    actual_code_files = set(code_dir.glob("*.java"))
-    enum_path = code_dir / "GeneratedCodeEnum.java"
+    enum_path = impl_root / "constant" / "GeneratedCodeEnum.java"
     expected_code_files: set[Path] = set()
     if code_tables:
         expected_code_files.add(enum_path)
@@ -1380,6 +1378,7 @@ def check_ir_landing(
             actual_values,
             path=str(enum_path.relative_to(project_dir)),
         )
+    actual_code_files = {enum_path} if enum_path.is_file() else set()
     _compare(
         issues,
         "CODE_TABLE_ARTIFACTS_MISMATCH",
@@ -1407,8 +1406,8 @@ def check_ir_landing(
         api_root / "api/OperateApi.java",
         impl_root / "utils/GeneratedAdaptationSeams.java",
         impl_root / "config/GeneratedRegionProfileItems.java",
-        impl_root / "constent/TransactionCodes.java",
-        impl_root / "constent/GeneratedTransactions.java",
+        impl_root / "constant/TransactionCodes.java",
+        impl_root / "constant/GeneratedTransactions.java",
         impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
         impl_root / "esb/DownstreamClient.java",
         db_root / "db/PersistencePlans.java",
@@ -1424,8 +1423,8 @@ def check_ir_landing(
         impl_root / "config/RegionProfile.java",
         impl_root / "config/RegionProfileRegistry.java",
         impl_root / "config/SocketConstruct.java",
-        impl_root / "constent/Const.java",
-        impl_root / "constent/TransactionCodes.java",
+        impl_root / "constant/Const.java",
+        impl_root / "constant/TransactionCodes.java",
         impl_root / "controller/MethodLevelRouter.java",
         impl_root / "controller/TransportRequest.java",
         impl_root / "controller/TransportResponse.java",
@@ -1587,7 +1586,7 @@ def check_ir_landing(
 
     metadata_checks = [
         (
-            impl_root / "constent" / "GeneratedTransactions.java",
+            impl_root / "constant" / "GeneratedTransactions.java",
             ir["transactions"],
             "TRANSACTION_METADATA_MISMATCH",
             "交易名称/入口类型元数据与 IR 不一致",
