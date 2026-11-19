@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.llm import LLMConfigurationError
+from core.llm import LLMConfigurationError, LLMRequestError, LLMResponse
 from project_distiller.ai_analysis import (
     ARCHITECTURE_FIT_WARNING,
     AIAnalysisError,
@@ -347,6 +347,155 @@ class ProjectDistillerAIClassificationTests(unittest.TestCase):
                     max_batch_chars=100,
                     max_single_class_chars=100,
                 )
+
+    def test_fenced_json_response_is_accepted_without_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "A.java").write_text("class A {}", encoding="utf-8")
+            calls = 0
+
+            def fenced(messages):
+                nonlocal calls
+                calls += 1
+                payload = json.loads(messages[1]["content"])
+                body = {
+                    "requestId": payload["requestId"],
+                    "batchId": payload["batchId"],
+                    "results": [
+                        {
+                            "className": item["className"],
+                            "layer": "entry",
+                            "rationale": "依据源码与依赖进行分层判断",
+                        }
+                        for item in payload["classes"]
+                    ],
+                }
+                return "```json\n" + json.dumps(body, ensure_ascii=False) + "\n```"
+
+            result = analyze_classes_with_ai(
+                root,
+                [JavaClass("A", "A", "", "A.java")],
+                [],
+                llm_callable=fenced,
+            )
+
+        self.assertEqual(1, calls)
+        self.assertEqual({"A"}, set(result.decisions))
+
+    def test_structured_llm_response_data_is_used_before_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "A.java").write_text("class A {}", encoding="utf-8")
+            calls = 0
+
+            def structured(messages):
+                nonlocal calls
+                calls += 1
+                payload = json.loads(messages[1]["content"])
+                return LLMResponse(
+                    raw_content="原始响应",
+                    content="not-json",
+                    data={
+                        "requestId": payload["requestId"],
+                        "batchId": payload["batchId"],
+                        "results": [
+                            {
+                                "className": item["className"],
+                                "layer": "entry",
+                                "rationale": "依据结构化数据直接采用分层结论",
+                            }
+                            for item in payload["classes"]
+                        ],
+                    },
+                )
+
+            result = analyze_classes_with_ai(
+                root,
+                [JavaClass("A", "A", "", "A.java")],
+                [],
+                llm_callable=structured,
+            )
+
+        self.assertEqual(1, calls)
+        self.assertEqual({"A"}, set(result.decisions))
+
+    def test_timeout_splits_batch_and_completes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_by_name = {
+                "demo.A": "class A {}\n",
+                "demo.B": "class B {}\n",
+                "demo.C": "class C {}\n",
+            }
+            classes = []
+            for qualified_name, source in source_by_name.items():
+                simple_name = qualified_name.rsplit(".", 1)[-1]
+                (root / f"{simple_name}.java").write_text(source, encoding="utf-8")
+                classes.append(
+                    JavaClass(
+                        qualified_name=qualified_name,
+                        simple_name=simple_name,
+                        package_name="demo",
+                        source_file=f"{simple_name}.java",
+                    )
+                )
+            batches_sent: list[list[str]] = []
+
+            def flaky(messages):
+                payload = json.loads(messages[1]["content"])
+                names = [item["className"] for item in payload["classes"]]
+                batches_sent.append(names)
+                if len(names) > 1 and len(batches_sent) == 1:
+                    raise LLMRequestError("LLM 请求失败：Request timed out.")
+                return {
+                    "requestId": payload["requestId"],
+                    "batchId": payload["batchId"],
+                    "results": [
+                        {
+                            "className": item["className"],
+                            "layer": "business",
+                            "rationale": "根据源码职责进行分层判断",
+                        }
+                        for item in payload["classes"]
+                    ],
+                }
+
+            result = analyze_classes_with_ai(
+                root,
+                classes,
+                [],
+                llm_callable=flaky,
+            )
+
+        self.assertEqual(
+            [["demo.A", "demo.B", "demo.C"], ["demo.A"], ["demo.B", "demo.C"]],
+            batches_sent,
+        )
+        self.assertEqual(set(source_by_name), set(result.decisions))
+        self.assertEqual({}, result.failed_classes)
+
+    def test_single_class_timeout_is_reported_as_failed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "A.java").write_text("class A {}", encoding="utf-8")
+            calls = 0
+
+            def timeout(_messages):
+                nonlocal calls
+                calls += 1
+                raise LLMRequestError("LLM 请求失败：Request timed out.")
+
+            result = analyze_classes_with_ai(
+                root,
+                [JavaClass("A", "A", "", "A.java")],
+                [],
+                llm_callable=timeout,
+            )
+
+        self.assertEqual(2, calls)
+        self.assertEqual({}, result.decisions)
+        self.assertEqual({"A"}, set(result.failed_classes))
+        self.assertIn("timed out", result.failed_classes["A"])
 
     def test_source_path_cannot_escape_project_root(self):
         with tempfile.TemporaryDirectory() as temporary:

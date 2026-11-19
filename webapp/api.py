@@ -2604,6 +2604,38 @@ def create_app(
             events=[],
             request_id=request_id_var.get(),
         )
+        if cached is not None:
+            job.result = result_for_kind(
+                kind,
+                cached,
+                archive_path,
+                cache_hit=True,
+            )
+        reused_job: AnalysisJob | None = None
+        with analysis_jobs_lock:
+            if cached is None:
+                for existing in analysis_jobs.values():
+                    if (
+                        existing.kind == kind
+                        and existing.archive_sha256 == archive_sha256
+                        and existing.status == "running"
+                    ):
+                        reused_job = existing
+                        break
+            if reused_job is None:
+                analysis_jobs[job.job_id] = job
+        if reused_job is not None:
+            shutil.rmtree(archive_path.parent, ignore_errors=True)
+            LOGGER.info(
+                "后台分析作业复用运行中作业 jobId=%s kind=%s archive=%s sha256=%s "
+                "discardedUpload=%s",
+                reused_job.job_id,
+                reused_job.kind,
+                reused_job.archive_path,
+                archive_sha256,
+                archive_path,
+            )
+            return job_payload(reused_job)
         LOGGER.info(
             "后台分析作业已创建 jobId=%s kind=%s archive=%s sha256=%s cacheHit=%s",
             job.job_id,
@@ -2612,15 +2644,6 @@ def create_app(
             archive_sha256,
             job.cache_hit,
         )
-        if cached is not None:
-            job.result = result_for_kind(
-                kind,
-                cached,
-                archive_path,
-                cache_hit=True,
-            )
-        with analysis_jobs_lock:
-            analysis_jobs[job.job_id] = job
         if cached is None:
             threading.Thread(
                 target=run_analysis_job,

@@ -15,6 +15,7 @@ from pathlib import Path
 from core.llm import call_chat_completion, get_configured_model
 
 from .ai_analysis import (
+    AIAnalysisResult,
     LLMCallable,
     analyze_classes_with_ai,
     generate_ai_interpretation,
@@ -24,7 +25,7 @@ from .classifier import classify_classes
 from .contract_io import SKELETON_TEMPLATE_SCHEMA, sha256_file, write_contract
 from .depends_runner import DependsRunner
 from .ground_truth import HumanLayerMapping
-from .models import LAYERS, DistillationReport, DistillationSummary
+from .models import LAYERS, ClassResult, DistillationReport, DistillationSummary
 from .reporting import write_reports
 from .template_extractor import extract_skeleton_template
 
@@ -169,22 +170,7 @@ class ProjectDistiller:
                 0.85,
                 "AI 逐类分析完成，正在与规则结果交叉核验",
             )
-            merged_results = []
-            for rule_result in rule_results:
-                ai_decision = ai_analysis.decisions[rule_result.class_name]
-                verification_status = (
-                    "高置信度"
-                    if rule_result.layer == ai_decision.layer
-                    else "存在分歧，建议人工复核"
-                )
-                merged_results.append(
-                    replace(
-                        rule_result,
-                        ai_layer=ai_decision.layer,
-                        ai_rationale=ai_decision.rationale,
-                        verification_status=verification_status,
-                    )
-                )
+            merged_results = _merge_layer_results(rule_results, ai_analysis)
 
             layer_counts = {layer: 0 for layer in LAYERS}
             for item in merged_results:
@@ -239,6 +225,15 @@ class ProjectDistiller:
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
         warnings = []
+        if ai_analysis.failed_classes:
+            failed_names = sorted(ai_analysis.failed_classes)
+            preview = "、".join(failed_names[:20])
+            if len(failed_names) > 20:
+                preview += f" 等 {len(failed_names)} 个"
+            warnings.append(
+                f"{len(failed_names)} 个类未获得 AI 结论，"
+                f"已采用规则核验层级兜底：{preview}。"
+            )
         if not human_mapping.source_name:
             warnings.append("项目内未找到 LOGICAL_LAYER_MAPPING.md，人工标注对照列显示为“未提供”。")
         report = DistillationReport(
@@ -343,6 +338,55 @@ def analyze_project_zip(
         llm_callable=llm_callable,
         progress_callback=progress_callback,
     )
+
+
+def _merge_layer_results(
+    rule_results: list[ClassResult],
+    ai_analysis: AIAnalysisResult,
+) -> list[ClassResult]:
+    merged_results: list[ClassResult] = []
+    for rule_result in rule_results:
+        ai_decision = ai_analysis.decisions.get(rule_result.class_name)
+        if ai_decision is None:
+            failure = ai_analysis.failed_classes.get(
+                rule_result.class_name, "AI 未返回结论"
+            )
+            lowered = failure.lower()
+            verification_status = (
+                "AI 未分析（超时）"
+                if "timed out" in lowered or "timeout" in lowered
+                else "AI 未分析"
+            )
+            merged_results.append(
+                replace(
+                    rule_result,
+                    ai_layer=rule_result.layer,
+                    ai_rationale=(
+                        f"AI 未分析（{failure}），已采用规则核验层级"
+                        + (
+                            f"：{rule_result.rationale}"
+                            if rule_result.rationale
+                            else ""
+                        )
+                    ),
+                    verification_status=verification_status,
+                )
+            )
+            continue
+        verification_status = (
+            "高置信度"
+            if rule_result.layer == ai_decision.layer
+            else "存在分歧，建议人工复核"
+        )
+        merged_results.append(
+            replace(
+                rule_result,
+                ai_layer=ai_decision.layer,
+                ai_rationale=ai_decision.rationale,
+                verification_status=verification_status,
+            )
+        )
+    return merged_results
 
 
 def _emit_progress(
