@@ -1215,6 +1215,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
 
     imports: list[str] = []
     registrations: list[str] = []
+    spring_registrations: list[str] = []
     for communication in communications:
         raw_codes = communication.get("transactionCodes")
         if isinstance(raw_codes, list):
@@ -1248,42 +1249,60 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                     f"import {base_package}.socket.{entry_class};",
                 ]
             )
-            registrations.extend(
-                [
-                    f"        final {entry_class} {variable} = new {entry_class}(",
-                    f"                new {interact_class}(new {manager_class}()));",
-                    f"        router.register({java_string(transaction_code)}, new TransactionHandler() {{",
-                    "            @Override",
-                    "            public TransportResponse handle(TransportRequest request) {",
-                    f"                {request_class} body = envelopeCodec.decode(request.getBody(), {request_class}.class);",
-                    f"                {response_class} response = {variable}.{api_method}(body);",
-                    '                return new TransportResponse(null, "<response><JYDM>"',
-                    f"                        + {java_string(transaction_code)}",
-                    '                        + "</JYDM>" + envelopeCodec.encode(response)',
-                    '                        + "</response>");',
-                    "            }",
-                    "        });",
-                ]
+            registration_lines = [
+                f"        final {entry_class} {variable} = new {entry_class}(",
+                f"                new {interact_class}(new {manager_class}()));",
+                f"        router.register({java_string(transaction_code)}, new TransactionHandler() {{",
+                "            @Override",
+                "            public TransportResponse handle(TransportRequest request) {",
+                f"                {request_class} body = envelopeCodec.decode(request.getBody(), {request_class}.class);",
+                f"                {response_class} response = {variable}.{api_method}(body);",
+                f"                return new TransportResponse(null, envelopeCodec.encode(response, {java_string(transaction_code)}));",
+                "            }",
+                "        });",
+            ]
+            registrations.extend(registration_lines)
+            spring_registration_lines = list(registration_lines)
+            spring_registration_lines[1] = (
+                f"                applicationContext.getBean({interact_class}.class));"
             )
+            spring_registrations.extend(spring_registration_lines)
 
-    fixed_length_bytes = 4
-    if communications:
-        socket = communications[0].get("socket") or {}
-        framing = socket.get("framing")
-        raw_length = socket.get("fixedLengthBytes")
-        if raw_length is None:
-            raw_length = socket.get("lengthHeaderBytes")
-        if raw_length is None:
-            raw_length = 8 if framing == "FIXED_LENGTH" else 4
+    socket = communications[0].get("socket") if communications else {}
+    if not isinstance(socket, dict):
+        socket = {}
+
+    def _as_int(value: Any, default: int) -> int:
         try:
-            fixed_length_bytes = max(1, int(raw_length))
+            return int(value)
         except (TypeError, ValueError):
-            fixed_length_bytes = 4
+            return default
+
+    header_bytes = _as_int(socket.get("headerBytes"), 16)
+    length_bytes = _as_int(
+        socket.get("lengthHeaderBytes") or socket.get("lengthBytes"), 4
+    )
+    byte_order = str(socket.get("byteOrder") or "BIG_ENDIAN")
+    length_includes_header = bool(socket.get("lengthIncludesHeader"))
+    connection_mode = str(socket.get("connectionMode") or "SHORT")
+    timeout_seconds = _as_int(socket.get("timeoutSeconds"), 30)
+    node_number = str(socket.get("nodeNumber") or "")
+    node_number_bytes = _as_int(socket.get("nodeNumberBytes"), 6)
+    transaction_type_bytes = _as_int(socket.get("transactionTypeBytes"), 1)
+    transaction_code_bytes = _as_int(socket.get("transactionCodeBytes"), 7)
+    reserved_bytes = _as_int(socket.get("reservedBytes"), 2)
+    max_frame_bytes = _as_int(socket.get("maxFrameBytes"), 16 * 1024 * 1024)
+    sign_on_codes = socket.get("signOnTransactionCodes") or ["BDC001"]
+    if not isinstance(sign_on_codes, list):
+        sign_on_codes = ["BDC001"]
+    sign_on_codes_java = "java.util.Arrays.asList(" + ", ".join(
+        java_string(str(code)) for code in sign_on_codes
+    ) + ")"
 
     if communications:
         first = communications[0]
         message_format = str(first.get("messageFormat") or "XML")
-        charset = str(first.get("characterEncoding") or "UTF-8")
+        charset = str(first.get("characterEncoding") or "GBK")
         start_block = "\n".join(
             [
                 "        RegionProfile profile = new RegionProfile();",
@@ -1298,19 +1317,35 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 "                .register(new XmlMessageCodec());",
                 "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
                 f"                {java_string('default')}, registry,",
-                "                codecs.resolve(profile.getMessageFormat()));",
+                "                codecs.resolve(profile.getMessageFormat()),",
+                '                System.getProperty("adapter.socket.node-number", ""));',
                 "        int port = Integer.parseInt(",
                 '                System.getProperty("adapter.socket.port", "9000"));',
-                "        new SocketServer(port).start(gateway);",
+                "        new SocketServer(gateway, port).start();",
             ]
         )
     else:
         start_block = "        // 当前 IR 未声明 SOCKET 入口。"
 
     return {
-        "fixed_length_bytes": str(fixed_length_bytes),
+        "fixed_length_bytes": str(length_bytes),
+        "header_bytes": str(header_bytes),
+        "length_bytes": str(length_bytes),
+        "frame_prefix_bytes": str(header_bytes + length_bytes),
+        "byte_order_big": "true" if byte_order == "BIG_ENDIAN" else "false",
+        "length_includes_header": "true" if length_includes_header else "false",
+        "connection_mode": connection_mode,
+        "timeout_seconds": str(timeout_seconds),
+        "node_number": java_string(node_number),
+        "node_number_bytes": str(node_number_bytes),
+        "transaction_type_bytes": str(transaction_type_bytes),
+        "transaction_code_bytes": str(transaction_code_bytes),
+        "reserved_bytes": str(reserved_bytes),
+        "max_frame_bytes": str(max_frame_bytes),
+        "sign_on_codes_java": sign_on_codes_java,
         "socket_imports": "\n".join(imports),
         "socket_registrations": "\n".join(registrations),
+        "socket_registrations_spring": "\n".join(spring_registrations),
         "socket_start_block": start_block,
     }
 
@@ -1357,6 +1392,11 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         "job.xml": _JOB_XML_CONTENT,
         "appCtxProvider-dubbo.xml": _APP_CTX_DUBBO_CONTENT,
     }
+    for name, content in ctx.profile.scaffold_resource_overrides().items():
+        if content is None:
+            impl_resource_contents.pop(name, None)
+        else:
+            impl_resource_contents[name] = content
     for name, content in impl_resource_contents.items():
         target = impl_resources / name
         ctx.writer.write(target, content)
@@ -1450,6 +1490,7 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
                     "parent_artifact": project["modulePrefix"],
                     "artifact_id": modules[key],
                     "dependencies": dependencies,
+                    "build_plugins": ctx.profile.module_build_xml(key, project),
                 },
             ),
         )
@@ -1479,6 +1520,21 @@ inside a managed anchor region (`ir-engine:managed:start/end`); code outside
 managed regions and files matched by `{IGNORE_FILE}` survive regeneration.
 
 Crypto and regional configuration sources contain reference names only.
+"""
+    if ctx.profile.name == "spring-boot":
+        content += f"""
+## Run (Spring Boot 2.7 / JDK 8)
+
+```bash
+mvn -o clean package
+java -jar {modules['impl']}/target/{modules['impl']}-1.0.0-SNAPSHOT.jar
+```
+
+Configuration: `{modules['impl']}/src/main/resources/application.yml` (`adapter.*`).
+Set `spring.main.web-application-type=none` when the adapter only serves SOCKET.
+
+Pending integration: `CryptoPrimitives` implementation, the downstream ESB client,
+and every `TODO(人工业务)` stub.
 """
     ctx.writer.write(ctx.output_dir / "README.md", content)
 

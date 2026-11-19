@@ -119,6 +119,7 @@ _RESPONSE_DIRECTION_TERMS = (
     "响应体",
     "出参",
     "返回",
+    "输出",
     "应答",
     "response",
 )
@@ -129,6 +130,11 @@ _RESPONSE_SAMPLE_TERMS = (
     "应答示例",
     "响应示例",
     "返回示例",
+)
+_DIRECTION_LABEL_RE = re.compile(
+    r"^(?:输入|输出|请求|响应|应答)\s*"
+    r"(?:格式|报文|报文体|报文头|内容|参数|体|样例|示例)\s*$",
+    re.IGNORECASE,
 )
 _DIRECTION_HEADER_ALIASES = frozenset(
     {"项目", "方向", "报文方向", "报文类型", "参数方向"}
@@ -703,6 +709,12 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
                     if direction:
                         current_direction = direction
                         sample_direction = None
+
+            if _DIRECTION_LABEL_RE.match(text):
+                detected_direction = _direction_from_text(text)
+                if detected_direction:
+                    current_direction = detected_direction
+                    sample_direction = None
 
             detected_sample_direction = _sample_direction_from_text(text)
             if detected_sample_direction:

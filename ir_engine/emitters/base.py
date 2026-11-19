@@ -62,6 +62,16 @@ class EmitterProfile:
         """Extra <dependency> elements (already indented) for a module pom."""
         return ""
 
+    # -- Scaffold resources -------------------------------------------------
+
+    def scaffold_resource_overrides(self) -> dict[str, str | None]:
+        """Override scaffold resources; a ``None`` value removes the default file."""
+        return {}
+
+    def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
+        """Extra <build> block for a module pom (for example packaging plugins)."""
+        return ""
+
     # -- Java annotations --------------------------------------------------
 
     def dto_class_annotations(self) -> tuple[tuple[str, ...], tuple[str, ...]]:

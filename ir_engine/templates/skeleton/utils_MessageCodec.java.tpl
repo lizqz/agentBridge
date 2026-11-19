@@ -4,9 +4,9 @@ package ${package};
 public interface MessageCodec {
     <T> T decode(String text, Class<T> type);
 
-    String encode(Object value);
+    String encode(Object value, String transactionCode);
 
-    /** 从完整报文中提取交易码字段（例如 XML 的 JYDM）。 */
+    /** 从完整报文中提取交易码字段（例如 XML 的 TxCode）。 */
     String transactionCode(String text);
 
     String format();

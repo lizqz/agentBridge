@@ -16,6 +16,29 @@ SPRING_WEB_VERSION = "5.3.39"
 # Spring Boot 2.7.x is the last Java 8 compatible train.
 SPRING_BOOT_VERSION = "2.7.18"
 
+APPLICATION_YML = """server:
+  port: ${ADAPTER_HTTP_PORT:8080}
+
+spring:
+  main:
+    web-application-type: ${ADAPTER_WEB_TYPE:servlet}
+
+adapter:
+  region-id: ${ADAPTER_REGION_ID:default}
+  charset: ${ADAPTER_CHARSET:GBK}
+  message-format: XML
+  encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:false}
+  socket:
+    enabled: ${ADAPTER_SOCKET_ENABLED:true}
+    port: ${ADAPTER_SOCKET_PORT:9000}
+    node-number: ${ADAPTER_SOCKET_NODE:}
+    timeout-seconds: ${ADAPTER_SOCKET_TIMEOUT:30}
+    # 帧布局由 IR 生成：header(16) + length(4, 大端) + data，短连接。
+    # 长度是否包含 header、节点号等歧义项在生成前通过 IR 确认。
+  downstream:
+    address: ${ADAPTER_DOWNSTREAM_ADDRESS:}
+"""
+
 
 class SpringBootProfile(EmitterProfile):
     def __init__(self) -> None:
@@ -23,7 +46,13 @@ class SpringBootProfile(EmitterProfile):
         super().__init__(
             name="spring-boot",
             template_subdir="spring-boot",
-            template_overrides={"dto": "dto.java.tpl.j2", "entry": "entry.java.tpl"},
+            template_overrides={
+                "dto": "dto.java.tpl.j2",
+                "entry": "entry.java.tpl",
+                "manager": "manager.java.tpl",
+                "interact": "interact.java.tpl",
+
+            },
         )
 
     # -- Maven -------------------------------------------------------------
@@ -68,8 +97,12 @@ class SpringBootProfile(EmitterProfile):
         if module_key == "impl":
             return (
                 "        <dependency>\n"
-                "            <groupId>org.springframework</groupId>\n"
-                "            <artifactId>spring-web</artifactId>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter-web</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter-validation</artifactId>\n"
                 "        </dependency>\n"
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
@@ -77,10 +110,32 @@ class SpringBootProfile(EmitterProfile):
                 "        </dependency>\n"
                 "        <dependency>\n"
                 "            <groupId>org.springframework.boot</groupId>\n"
-                "            <artifactId>spring-boot-starter</artifactId>\n"
+                "            <artifactId>spring-boot-starter-test</artifactId>\n"
+                "            <scope>test</scope>\n"
                 "        </dependency>"
             )
         return ""
+
+    def scaffold_resource_overrides(self) -> dict[str, str | None]:
+        return {"application.properties": None, "application.yml": APPLICATION_YML}
+
+    def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
+        if module_key != "impl":
+            return ""
+        main_class = f"{project['basePackage']}.boot.Application"
+        return (
+            "    <build>\n"
+            "        <plugins>\n"
+            "            <plugin>\n"
+            "                <groupId>org.springframework.boot</groupId>\n"
+            "                <artifactId>spring-boot-maven-plugin</artifactId>\n"
+            "                <configuration>\n"
+            f"                    <mainClass>{main_class}</mainClass>\n"
+            "                </configuration>\n"
+            "            </plugin>\n"
+            "        </plugins>\n"
+            "    </build>"
+        )
 
     # -- Java annotations --------------------------------------------------
 

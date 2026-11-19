@@ -52,6 +52,31 @@ _FIELD_HEADING_TRANSACTION_RE = re.compile(
     r"(?![A-Za-z0-9_.-])\s*(?:请求|响应|应答|入参|出参|request|response)",
     re.IGNORECASE,
 )
+_TRANSACTION_HEADING_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9 _\-]{0,40})"
+    r"[（(]\s*([A-Za-z][A-Za-z0-9_.-]{2,31})\s*[）)]",
+)
+_TRANSACTION_HEADING_KEYWORDS = (
+    "交易",
+    "接口",
+    "服务",
+    "通知",
+    "查询",
+    "签到",
+    "签退",
+    "探测",
+    "登记",
+    "变更",
+    "撤销",
+    "冲正",
+    "对账",
+    "申请",
+    "审核",
+    "上传",
+    "下载",
+    "同步",
+    "推送",
+)
 _SERVICE_TRANSACTION_RE = re.compile(
     r"(?:<\s*(?:service|serviceCode|jydm|jkdm|txCode)\s*>|"
     r"[\"'](?:service|serviceCode|jydm|jkdm|txCode)[\"']\s*[:=]\s*[\"'])"
@@ -638,6 +663,19 @@ def _discovered_transaction_codes(evidence: DocumentEvidence) -> list[str]:
                 candidate.upper() == candidate and len(candidate) >= 4
             ):
                 add(candidate)
+        for match in _TRANSACTION_HEADING_RE.finditer(paragraph):
+            name = match.group(1).strip()
+            candidate = match.group(2)
+            if not name or candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
+                continue
+            if not any(keyword in name for keyword in _TRANSACTION_HEADING_KEYWORDS):
+                continue
+            if any(
+                marker in paragraph
+                for marker in ("删除", "修改", "新增", "调整", "版本变更")
+            ):
+                continue
+            add(candidate)
         # Text-only DOCX exports commonly retain XML service tags but lose
         # the surrounding table. Treat a service value as a transaction only
         # when it is also present in a URL/path, avoiding arbitrary XML tags.
@@ -1171,12 +1209,91 @@ def _structured_rows(
     return _build_field_tree(parsed)
 
 
+_SAMPLE_DIRECTION_LABEL_RE = re.compile(
+    r"^(?:输入|输出|请求|响应|应答)\s*(?:格式|报文|报文体|报文头|内容|参数|体)?$"
+)
+_XML_FIELD_RE = re.compile(r'<field\s+name="([^"]+)"', re.IGNORECASE)
+
+
+
+def _body_fields(block: str) -> list[str]:
+    body_match = re.search(r"<body>(.*?)</body>", block, re.IGNORECASE | re.DOTALL)
+    if not body_match:
+        return []
+    names: list[str] = []
+    for match in _XML_FIELD_RE.finditer(body_match.group(1)):
+        name = match.group(1).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _structured_sample_fields(
+    evidence: DocumentEvidence,
+) -> dict[str, dict[str, list[str]]]:
+    """Map XML sample body fields to transaction/direction without guessing types."""
+    result: dict[str, dict[str, list[str]]] = {}
+    current_code: str | None = None
+    current_direction: str | None = None
+    block: list[str] | None = None
+    for text in evidence.paragraphs:
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if block is None and (
+            stripped.startswith("<message") or stripped.startswith("<?xml")
+        ):
+            block = [stripped]
+        elif block is not None:
+            block.append(stripped)
+        if block is not None:
+            if "</message>" in stripped:
+                names = _body_fields("\n".join(block))
+                if current_code and current_direction and names:
+                    bucket = result.setdefault(
+                        current_code, {"request": [], "response": []}
+                    )
+                    for name in names:
+                        if name not in bucket[current_direction]:
+                            bucket[current_direction].append(name)
+                block = None
+            continue
+        heading = _TRANSACTION_HEADING_RE.search(stripped)
+        if heading and any(
+            keyword in heading.group(1) for keyword in _TRANSACTION_HEADING_KEYWORDS
+        ):
+            current_code = heading.group(2)
+            current_direction = None
+            continue
+        if _SAMPLE_DIRECTION_LABEL_RE.match(stripped):
+            if stripped.startswith(("输入", "请求")):
+                current_direction = "request"
+            elif stripped.startswith(("输出", "响应", "应答")):
+                current_direction = "response"
+    return result
+
+
+def _normalize_field_name(value: str) -> str:
+    return str(value).replace("_", "").replace("-", "").casefold()
+
+
+def _sample_field(name: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": "从报文样例提取",
+        "type": {"documentType": "文档样例", "targetType": "STRING"},
+        "required": False,
+        "note": "报文样例中的字段，类型待人工确认",
+    }
+
+
 def _structured_field_tables(
     evidence: DocumentEvidence,
     transaction_codes: list[str],
     dimensions_by_section: dict[str, str],
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    sample_fields = _structured_sample_fields(evidence)
     for transaction_code in transaction_codes:
         field_table = {
             "transactionCode": transaction_code,
@@ -1231,6 +1348,33 @@ def _structured_field_tables(
                         roots_by_table = roots_by_table[:1]
             for roots in roots_by_table:
                 field_table[direction].extend(roots)
+        sample = sample_fields.get(transaction_code, {})
+        existing = {
+            direction: {
+                _normalize_field_name(item["name"])
+                for item in field_table[direction]
+            }
+            for direction in ("requestFields", "responseFields")
+        }
+        for direction, names in sample.items():
+            target = direction + "Fields"
+            for name in names:
+                normalized = _normalize_field_name(name)
+                if normalized in existing[target]:
+                    continue
+                field_table[target].append(_sample_field(name))
+                existing[target].add(normalized)
+        # 样例为响应、且备注表明由对方返回的字段，不应留在请求表
+        response_names = existing["responseFields"]
+        field_table["requestFields"] = [
+            item
+            for item in field_table["requestFields"]
+            if _normalize_field_name(item["name"]) not in response_names
+            or not any(
+                marker in f"{item.get('description', '')}{item.get('note', '')}"
+                for marker in ("返回", "系统生产", "结算应用系统")
+            )
+        ]
         if field_table["requestFields"] or field_table["responseFields"]:
             result.append(field_table)
     return result
