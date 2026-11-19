@@ -310,6 +310,8 @@ def _field_java_type(
     owner_class: str | None = None,
 ) -> tuple[str, set[str]]:
     nested_types = nested_types or {}
+    if field.get("encryptedPayload"):
+        return "String", set()
     target_type = field["type"]["targetType"]
     field_key = _nested_key(owner_class or "", field["name"])
 
@@ -356,6 +358,8 @@ def _field_javadoc(field: dict[str, Any]) -> str:
         details.append(f"格式: {java_comment(field['formatHint'])}")
     if "codeDimension" in field:
         details.append(f"码值维度: {java_comment(field['codeDimension'])}")
+    if field.get("encryptedPayload"):
+        details.append("加密载荷: 传输时为密文字符串，编码见加密策略")
     if field.get("note"):
         details.append(f"备注: {java_comment(field['note'])}")
     lines = ["    /**"] + [f"     * {item}" for item in details] + ["     */"]
@@ -670,6 +674,93 @@ def _write_api_module(ctx: GenerationContext) -> None:
         )
 
 
+_TOKEN_FIELD_NAMES = {"token", "accesstoken", "access_token"}
+_ERROR_STATUS_NAMES = {"status", "code", "retcode", "resultcode", "returncode"}
+_ERROR_MESSAGE_NAMES = {"message", "msg", "retmsg", "errmsg", "errormessage"}
+
+
+def _iter_fields(fields: list[dict[str, Any]]):
+    for field in fields or []:
+        if not isinstance(field, dict):
+            continue
+        yield field
+        yield from _iter_fields(field.get("subFields") or [])
+
+
+def _transaction_fields(
+    ctx: GenerationContext, transaction_code: str, direction: str
+):
+    for table in ctx.ir["fieldTables"]:
+        if table["transactionCode"] != transaction_code:
+            continue
+        yield from _iter_fields(table.get(direction) or [])
+
+
+def _has_token_field(ctx: GenerationContext) -> bool:
+    return any(
+        str(field.get("name") or "").casefold() in _TOKEN_FIELD_NAMES
+        for table in ctx.ir["fieldTables"]
+        for direction in ("requestFields", "responseFields")
+        for field in _iter_fields(table.get(direction) or [])
+    )
+
+
+def _token_request_field(
+    ctx: GenerationContext, transaction_code: str
+) -> str | None:
+    for field in _transaction_fields(ctx, transaction_code, "requestFields"):
+        if str(field.get("name") or "").casefold() in _TOKEN_FIELD_NAMES:
+            return str(field["name"])
+    return None
+
+
+def _error_field_names(ctx: GenerationContext) -> tuple[str, str]:
+    status: str | None = None
+    message: str | None = None
+    for table in ctx.ir["fieldTables"]:
+        for field in _iter_fields(table.get("responseFields") or []):
+            name = str(field.get("name") or "")
+            folded = name.casefold()
+            if status is None and folded in _ERROR_STATUS_NAMES:
+                status = name
+            if message is None and folded in _ERROR_MESSAGE_NAMES:
+                message = name
+    return status or "code", message or "message"
+
+
+def _write_service_infrastructure(
+    ctx: GenerationContext, java_root: Path, base_package: str
+) -> None:
+    if _has_token_field(ctx):
+        ctx.writer.write(
+            java_root / "security" / "InMemoryTokenStore.java",
+            ctx.engine.render(
+                ctx.profile.template("token-store"),
+                {"package": f"{base_package}.security"},
+            ),
+        )
+        ctx.writer.write(
+            java_root / "security" / "TokenService.java",
+            ctx.engine.render(
+                ctx.profile.template("token-service"),
+                {"package": f"{base_package}.security", "base_package": base_package},
+            ),
+        )
+    status_field, message_field = _error_field_names(ctx)
+    ctx.writer.write(
+        java_root / "web" / "GlobalExceptionHandler.java",
+        ctx.engine.render(
+            ctx.profile.template("exception-handler"),
+            {
+                "package": f"{base_package}.web",
+                "base_package": base_package,
+                "status_field_java": java_string(status_field),
+                "message_field_java": java_string(message_field),
+            },
+        ),
+    )
+
+
 def _write_impl_transactions(ctx: GenerationContext) -> None:
     decisions = ctx.ir["generationDecisions"]
     project = ctx.project
@@ -686,6 +777,9 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
     manifest_transactions = {
         item["transactionCode"]: item for item in ctx.manifest["transactions"]
     }
+    layered = ctx.profile.name == "spring-boot"
+    if layered:
+        _write_service_infrastructure(ctx, java_root, base_package)
 
     for artifact in sorted(decisions["artifactNames"], key=lambda item: item["transactionCode"]):
         tx = artifact["transactionCode"]
@@ -694,38 +788,109 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
         communication = communications[tx]
         contract_class = CONTRACT_CLASSES[artifact["apiContract"]]
         transaction_contract = transaction_contract_class(artifact["classBaseName"])
-        context_path = java_root / "manager" / f"{artifact['contextClassName']}.java"
         manager_path = java_root / "manager" / f"{artifact['managerClassName']}.java"
         interact_path = java_root / "impl" / f"{artifact['interactClassName']}.java"
-        ctx.writer.write(
-            context_path,
-            ctx.engine.render(
-                ctx.profile.template("context"),
-                {
-                    "package": f"{base_package}.manager",
-                    "base_package": base_package,
-                    "context_class": artifact["contextClassName"],
-                    "request_class": artifact["requestClassName"],
-                    "response_class": artifact["responseClassName"],
-                },
-            ),
-        )
+        repository_class = artifact["classBaseName"] + "Repository"
+        repository_inmemory_class = "InMemory" + repository_class
+        if layered:
+            repository_path = java_root / "repository" / f"{repository_class}.java"
+            repository_impl_path = (
+                java_root / "repository" / f"{repository_inmemory_class}.java"
+            )
+            ctx.writer.write(
+                repository_path,
+                ctx.engine.render(
+                    ctx.profile.template("repository"),
+                    {
+                        "package": f"{base_package}.repository",
+                        "base_package": base_package,
+                        "repository_class": repository_class,
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+            ctx.writer.write(
+                repository_impl_path,
+                ctx.engine.render(
+                    ctx.profile.template("repository-inmemory"),
+                    {
+                        "package": f"{base_package}.repository",
+                        "base_package": base_package,
+                        "repository_class": repository_class,
+                        "repository_inmemory_class": repository_inmemory_class,
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+        else:
+            context_path = (
+                java_root / "manager" / f"{artifact['contextClassName']}.java"
+            )
+            ctx.writer.write(
+                context_path,
+                ctx.engine.render(
+                    ctx.profile.template("context"),
+                    {
+                        "package": f"{base_package}.manager",
+                        "base_package": base_package,
+                        "context_class": artifact["contextClassName"],
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+        if layered:
+            token_field = _token_request_field(ctx, tx)
+            has_token = _has_token_field(ctx)
+            manager_values = {
+                "package": f"{base_package}.manager",
+                "base_package": base_package,
+                "manager_class": artifact["managerClassName"],
+                "repository_class": repository_class,
+                "request_class": artifact["requestClassName"],
+                "response_class": artifact["responseClassName"],
+                "transaction_code_java": java_string(tx),
+                "token_imports": (
+                    f"\nimport {base_package}.security.TokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_fields": (
+                    "\n    private final TokenService tokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_ctor_params": (
+                    ", TokenService tokenService" if has_token else ""
+                ),
+                "token_ctor_assign": (
+                    "\n        this.tokenService = tokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_guard": (
+                    f"        tokenService.verify(request.get{upper_first(token_field)}());\n"
+                    if token_field
+                    else ""
+                ),
+            }
+        else:
+            manager_values = {
+                "package": f"{base_package}.manager",
+                "base_package": base_package,
+                "manager_class": artifact["managerClassName"],
+                "context_class": artifact["contextClassName"],
+                "request_class": artifact["requestClassName"],
+                "response_class": artifact["responseClassName"],
+                "method_name": stub["methodName"],
+                "responsibility": java_comment(stub["responsibility"]),
+            }
         # Manager files keep user bodies inside managed anchors on re-emit.
         ctx.writer.write(
             manager_path,
-            ctx.engine.render(
-                ctx.profile.template("manager"),
-                {
-                    "package": f"{base_package}.manager",
-                    "base_package": base_package,
-                    "manager_class": artifact["managerClassName"],
-                    "context_class": artifact["contextClassName"],
-                    "request_class": artifact["requestClassName"],
-                    "response_class": artifact["responseClassName"],
-                    "method_name": stub["methodName"],
-                    "responsibility": java_comment(stub["responsibility"]),
-                },
-            ),
+            ctx.engine.render(ctx.profile.template("manager"), manager_values),
             merge=True,
         )
         ctx.writer.write(
@@ -801,22 +966,61 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
             ),
         )
         manifest_item = manifest_transactions[tx]
-        manifest_item.update(
-            {
-                "contextSource": str(context_path.relative_to(ctx.output_dir)),
-                "managerSource": str(manager_path.relative_to(ctx.output_dir)),
-                "interactSource": str(interact_path.relative_to(ctx.output_dir)),
-                "entrySource": str(entry_path.relative_to(ctx.output_dir)),
-                "entryClassName": entry_class,
-            }
-        )
-        ctx.manifest["businessStubs"].append(
-            {
-                **stub,
-                "source": str(manager_path.relative_to(ctx.output_dir)),
-                "contextClassName": artifact["contextClassName"],
-            }
-        )
+        update = {
+            "managerSource": str(manager_path.relative_to(ctx.output_dir)),
+            "interactSource": str(interact_path.relative_to(ctx.output_dir)),
+            "entrySource": str(entry_path.relative_to(ctx.output_dir)),
+            "entryClassName": entry_class,
+        }
+        if layered:
+            update["repositorySource"] = str(
+                repository_path.relative_to(ctx.output_dir)
+            )
+            update["repositoryImplementationSource"] = str(
+                repository_impl_path.relative_to(ctx.output_dir)
+            )
+        else:
+            update["contextSource"] = str(
+                context_path.relative_to(ctx.output_dir)
+            )
+        manifest_item.update(update)
+        if layered and transaction["entryType"] == "HTTP":
+            test_path = (
+                ctx.output_dir
+                / module
+                / "src/test/java"
+                / package_path(base_package)
+                / "controller"
+                / f"{entry_class}Test.java"
+            )
+            ctx.writer.write(
+                test_path,
+                ctx.engine.render(
+                    ctx.profile.template("controller-test"),
+                    {
+                        "package": f"{base_package}.controller",
+                        "entry_class": entry_class,
+                        "endpoint_java": java_string(
+                            communication["http"]["endpointPath"]
+                        ),
+                        "content_type_java": java_string(
+                            communication["http"]["contentType"]
+                        ),
+                    },
+                ),
+            )
+            manifest_item["testSource"] = str(
+                test_path.relative_to(ctx.output_dir)
+            )
+        stub_manifest = {
+            **stub,
+            "source": str(manager_path.relative_to(ctx.output_dir)),
+        }
+        if layered:
+            stub_manifest["methodName"] = "bizProcess"
+        else:
+            stub_manifest["contextClassName"] = artifact["contextClassName"]
+        ctx.manifest["businessStubs"].append(stub_manifest)
 
 
 def _constant_lines(items: list[dict[str, Any]], id_key: str) -> str:
@@ -1470,7 +1674,9 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
                     f"<artifactId>{modules['db']}</artifactId><version>${{project.version}}</version></dependency>",
                 ]
             )
-        profile_dependencies = ctx.profile.module_dependency_xml(key, project)
+        profile_dependencies = ctx.profile.module_dependency_xml(
+            key, project, ir=ctx.ir
+        )
         if profile_dependencies:
             dependency_parts.append(profile_dependencies)
         dependencies = (

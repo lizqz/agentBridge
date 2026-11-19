@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -182,34 +183,33 @@ def _maven_dependency_failure(diagnostics: list[str]) -> bool:
 
 
 def _only_external_dependency_errors(diagnostics: list[str]) -> bool:
-    """True when every javac error is caused by missing external jars."""
+    """True when every javac error is caused by missing external jars.
+
+    javac reports the first missing import as "package ... does not exist" and
+    every later annotation/type as "cannot find symbol". Both are cascades of
+    the same missing jar, so the check is generic instead of whitelisting
+    specific Spring/Jackson symbols.
+    """
     error_lines = [
         line for line in diagnostics if "错误:" in line or "error:" in line
     ]
     if not error_lines:
         return False
-    allowed_symbols = (
-        "JsonIgnoreProperties",
-        "JsonProperty",
-        "RestController",
-        "PostMapping",
-        "RequestBody",
-        "SpringApplication",
-        "SpringBootApplication",
+    has_missing_package = any(
+        ("程序包" in line and "不存在" in line)
+        or ("package " in line and "does not exist" in line)
+        for line in error_lines
     )
-    for line in error_lines:
-        if "程序包" in line and any(
-            marker in line for marker in _EXTERNAL_DEPENDENCY_MARKERS
-        ):
-            continue
-        if "找不到符号" in line:
-            continue
+    if not has_missing_package:
         return False
-    text = "\n".join(diagnostics)
-    return not (
-        "找不到符号" in text
-        and not any(symbol in text for symbol in allowed_symbols)
+    allowed = (
+        "程序包",
+        "找不到符号",
+        "package ",
+        "cannot find symbol",
+        "does not exist",
     )
+    return all(any(marker in line for marker in allowed) for line in error_lines)
 
 
 def check_compile(project_dir: Path) -> dict[str, Any]:
@@ -242,9 +242,17 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 "compile", "Java 编译", [], details, skipped=True
             )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
+        mvn_command = [mvn, "-o", "-q", "-DskipTests", "compile"]
+        local_repo = os.environ.get("AGENTBRIDGE_MAVEN_REPO_LOCAL")
+        if not local_repo:
+            candidate_repo = Path.home() / ".m2" / "repository"
+            if candidate_repo.is_dir():
+                local_repo = str(candidate_repo)
+        if local_repo:
+            mvn_command.insert(1, f"-Dmaven.repo.local={local_repo}")
         try:
             completed = subprocess.run(
-                [mvn, "-o", "-q", "-DskipTests", "compile"],
+                mvn_command,
                 cwd=project_dir,
                 text=True,
                 encoding="utf-8",
@@ -452,6 +460,10 @@ def check_business_stubs(
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     stubs = ir["generationDecisions"]["businessStubs"]
+    layered = (
+        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
+        == "spring-boot"
+    )
     base_package = ir["generationDecisions"]["project"]["basePackage"]
     module = ir["generationDecisions"]["project"]["modules"]["impl"]
     java_root = project_dir / module / "src/main/java" / package_path(base_package)
@@ -469,12 +481,13 @@ def check_business_stubs(
             )
             continue
         source = path.read_text(encoding="utf-8")
-        bodies = _method_bodies(source, stub["methodName"])
+        method_name = "bizProcess" if layered else stub["methodName"]
+        bodies = _method_bodies(source, method_name)
         if len(bodies) != 1:
             issues.append(
                 _issue(
                     "STUB_METHOD_COUNT",
-                    f"业务方法 {stub['methodName']} 应且仅应出现一次",
+                    f"业务方法 {method_name} 应且仅应出现一次",
                     path=relative,
                     expected=1,
                     actual=len(bodies),
@@ -487,7 +500,7 @@ def check_business_stubs(
             issues.append(
                 _issue(
                     "STUB_NOT_EMPTY",
-                    f"业务方法 {stub['methodName']} 含有 TODO 之外的内容",
+                    f"业务方法 {method_name} 含有 TODO 之外的内容",
                     path=relative,
                     policy=stub["bodyPolicy"],
                     actualBody=bodies[0].strip(),
@@ -645,6 +658,8 @@ def _expected_field_type(
     owner_class: str | None = None,
     nested_types: dict[str, tuple[str, list[dict[str, Any]]]] | None = None,
 ) -> str:
+    if field.get("encryptedPayload"):
+        return "String"
     nested_types = nested_types or {}
     field_key = f"{owner_class}.{field['name']}" if owner_class else field["name"]
     target_type = field["type"]["targetType"]
@@ -1059,6 +1074,10 @@ def check_ir_landing(
         path=MANIFEST_NAME,
     )
 
+    layered = (
+        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
+        == "spring-boot"
+    )
     for artifact in decisions["artifactNames"]:
         tx = artifact["transactionCode"]
         table = field_tables[tx]
@@ -1067,19 +1086,33 @@ def check_ir_landing(
         manager_path = impl_root / "manager" / f"{artifact['managerClassName']}.java"
         context_path = impl_root / "manager" / f"{artifact['contextClassName']}.java"
         interact_path = impl_root / "impl" / f"{artifact['interactClassName']}.java"
+        repository_class = artifact["classBaseName"] + "Repository"
+        repository_path = impl_root / "repository" / f"{repository_class}.java"
+        repository_impl_path = (
+            impl_root / "repository" / f"InMemory{repository_class}.java"
+        )
         entry_name = artifact["classBaseName"] + (
             "Controller" if transactions[tx]["entryType"] == "HTTP" else "SocketHandler"
         )
         entry_package = "controller" if transactions[tx]["entryType"] == "HTTP" else "socket"
         entry_path = impl_root / entry_package / f"{entry_name}.java"
-        for label, path in (
+        checks = [
             ("request DTO", request_path),
             ("response DTO", response_path),
             ("manager", manager_path),
-            ("context", context_path),
             ("interact", interact_path),
             ("entry", entry_path),
-        ):
+        ]
+        if layered:
+            checks.extend(
+                [
+                    ("repository", repository_path),
+                    ("repository implementation", repository_impl_path),
+                ]
+            )
+        else:
+            checks.insert(3, ("context", context_path))
+        for label, path in checks:
             if not path.is_file():
                 issues.append(
                     _issue(
@@ -1103,7 +1136,8 @@ def check_ir_landing(
                 api_root / "out" / f"{nested_name}.java"
             )
         expected_dynamic["manager"].add(manager_path)
-        expected_dynamic["context"].add(context_path)
+        if not layered:
+            expected_dynamic["context"].add(context_path)
         expected_dynamic["interact"].add(interact_path)
         expected_dynamic["entry"].add(entry_path)
 
@@ -1482,6 +1516,35 @@ def check_ir_landing(
         *expected_code_files,
         *expected_constant_files,
     }
+    if layered:
+        for artifact in decisions["artifactNames"]:
+            base = artifact["classBaseName"]
+            expected_files.add(
+                impl_root / "repository" / f"{base}Repository.java"
+            )
+            expected_files.add(
+                impl_root / "repository" / f"InMemory{base}Repository.java"
+            )
+            tx = artifact["transactionCode"]
+            if transactions[tx]["entryType"] == "HTTP":
+                expected_files.add(
+                    project_dir
+                    / modules["impl"]
+                    / "src/test/java"
+                    / package
+                    / "controller"
+                    / f"{base}ControllerTest.java"
+                )
+        expected_files.add(impl_root / "web" / "GlobalExceptionHandler.java")
+        if any(
+            str(field.get("name") or "").casefold() == "token"
+            for table in ir["fieldTables"]
+            for direction in ("requestFields", "responseFields")
+            for field in table.get(direction) or []
+            if isinstance(field, dict)
+        ):
+            expected_files.add(impl_root / "security" / "TokenService.java")
+            expected_files.add(impl_root / "security" / "InMemoryTokenStore.java")
     resources_dir = project_dir / modules["impl"] / "src/main/resources"
     if profile_name == "spring-boot":
         expected_files.add(resources_dir / "application.yml")
@@ -1497,6 +1560,17 @@ def check_ir_landing(
             impl_root / Path(*relative.split("/"))
             for relative in skeleton.XML_IMPL_PATHS
         }
+    expected_files -= {
+        impl_root / Path(*relative.split("/"))
+        for relative in skeleton.LEGACY_SKELETON_PATHS
+    }
+    if not skeleton.has_envelope_crypto(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.CRYPTO_PROVIDER_PATHS
+        }
+    if skeleton.has_static_sm4(ir):
+        expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
     if not skeleton.has_persistence(ir):
         expected_files -= {
             db_root / Path(*relative.split("/"))

@@ -80,14 +80,8 @@ class SocketGenerationTests(unittest.TestCase):
         self.assertIn("new SocketServer(gateway, port).start();", application_construct)
         self.assertNotIn("ExampleQuery", application_construct)
 
-        business_construct = (impl / "config/BusinessConstruct.java").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("ExampleQuery", business_construct)
-        method_router = (impl / "controller/MethodLevelRouter.java").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("ExampleQuery", method_router)
+        self.assertFalse((impl / "config/BusinessConstruct.java").exists())
+        self.assertFalse((impl / "controller/MethodLevelRouter.java").exists())
 
         report = validate_project(ir_path, project)
         self.assertTrue(

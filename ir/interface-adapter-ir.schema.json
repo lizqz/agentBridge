@@ -210,6 +210,10 @@
           "type": "string",
           "maxLength": 1000
         },
+        "encryptedPayload": {
+          "type": "boolean",
+          "description": "该字段传输时为密文字符串（加密载荷），生成 DTO 时使用 String。"
+        },
         "codeDimension": {
           "$ref": "#/$defs/Identifier"
         },

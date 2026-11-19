@@ -63,6 +63,7 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_Sm4EcbCodec.java.tpl", "utils/crypto/Sm4EcbCodec.java", "utils.crypto"),
     ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
     ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
 )
@@ -119,6 +120,56 @@ DB_INFERRED_PATHS: frozenset[str] = frozenset(
 
 DB_MAPPER_RESOURCE = "db2/mapper/AdapterRecordMapper.xml"
 
+#: Provider abstractions are only needed for the envelope scheme. A
+#: STATIC_SM4_ECB project uses the Hutool-based ``Sm4EcbCodec`` utility class
+#: instead, so these files are trimmed unless an envelope policy exists.
+CRYPTO_PROVIDER_PATHS: frozenset[str] = frozenset(
+    {
+        "utils/crypto/CipherResult.java",
+        "utils/crypto/CryptoConfig.java",
+        "utils/crypto/CryptoPrimitives.java",
+        "utils/crypto/CryptoProvider.java",
+        "utils/crypto/EnvelopeCryptoProvider.java",
+        "utils/crypto/StaticSm4EcbCryptoProvider.java",
+    }
+)
+SM4_CODEC_PATH = "utils/crypto/Sm4EcbCodec.java"
+
+#: Template noise that no longer matches a maintainable Spring project:
+#: empty business/context scaffolding, the unused method-level router, the
+#: example job, and client-side esb stubs. They stay in the inventory only so
+#: the validator can subtract them through the same single source of truth.
+LEGACY_SKELETON_PATHS: frozenset[str] = frozenset(
+    {
+        "config/BusinessConstruct.java",
+        "config/DownstreamConstruct.java",
+        "controller/MethodLevelRouter.java",
+        "esb/EsbClient.java",
+        "esb/MockBackend.java",
+        "impl/AbstractInteractTemplate.java",
+        "job/ExampleJob.java",
+        "manager/AbstractBizManager.java",
+        "manager/BizProcessor.java",
+        "manager/DownstreamClient.java",
+    }
+)
+
+
+def crypto_schemes(ir: dict[str, Any]) -> set[str]:
+    return {
+        str(policy.get("schemeId") or "").upper()
+        for policy in (ir.get("cryptography") or {}).get("policies") or []
+        if isinstance(policy, dict)
+    }
+
+
+def has_static_sm4(ir: dict[str, Any]) -> bool:
+    return "STATIC_SM4_ECB" in crypto_schemes(ir)
+
+
+def has_envelope_crypto(ir: dict[str, Any]) -> bool:
+    return "ENVELOPE_SM2_SM4" in crypto_schemes(ir)
+
 
 def communications(ir: dict[str, Any]) -> list[dict[str, Any]]:
     return [
@@ -155,9 +206,15 @@ def has_persistence(ir: dict[str, Any]) -> bool:
 
 
 def impl_java_file_enabled(relative_posix: str, ir: dict[str, Any]) -> bool:
+    if relative_posix in LEGACY_SKELETON_PATHS:
+        return False
     if relative_posix in TRANSPORT_IMPL_PATHS and not has_socket_entry(ir):
         return False
     if relative_posix in XML_IMPL_PATHS and not has_xml_entry(ir):
+        return False
+    if relative_posix in CRYPTO_PROVIDER_PATHS and not has_envelope_crypto(ir):
+        return False
+    if relative_posix == SM4_CODEC_PATH and not has_static_sm4(ir):
         return False
     return True
 

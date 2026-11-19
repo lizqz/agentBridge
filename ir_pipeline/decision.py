@@ -111,8 +111,23 @@ def choose_from_enum(
 
 
 def _java_name(value: str) -> str:
+    """Convert a transaction code to a Java class base name.
+
+    camelCase and delimiter-separated codes both split into words:
+    ``getToken`` -> ``GetToken``, ``TX_A`` -> ``TxA``, ``query`` -> ``Query``.
+    """
     parts = [item for item in re.split(r"[^A-Za-z0-9]+", value) if item]
-    result = "".join(item[:1].upper() + item[1:].lower() for item in parts)
+    words: list[str] = []
+    for part in parts:
+        words.extend(
+            re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", part)
+        )
+    if not words:
+        words = parts
+    result = "".join(
+        word[:1].upper() + (word[1:].lower() if word.isupper() else word[1:])
+        for word in words
+    )
     if not result or result[0].isdigit():
         result = "Tx" + result
     return result
