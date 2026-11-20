@@ -210,6 +210,58 @@ class ProjectDistillerClassifierTests(unittest.TestCase):
         self.assertEqual("adaptation", result.layer)
         self.assertEqual("显式注解", result.rule_stage)
 
+    def test_annotations_are_grouped_by_artifact_role(self):
+        from project_distiller.template_extractor import _extract_common_annotations
+
+        classes = [
+            JavaClass(
+                "demo.entry.OrderController",
+                "OrderController",
+                "demo.entry",
+                "OrderController.java",
+                ("org.springframework.web.bind.annotation.RestController",),
+            ),
+            JavaClass(
+                "demo.in.OrderRequest",
+                "OrderRequest",
+                "demo.in",
+                "OrderRequest.java",
+                ("com.fasterxml.jackson.annotation.JsonIgnoreProperties",),
+            ),
+            JavaClass(
+                "demo.config.App",
+                "App",
+                "demo.config",
+                "App.java",
+                ("org.springframework.boot.autoconfigure.SpringBootApplication",),
+            ),
+            JavaClass(
+                "demo.config.Helper",
+                "Helper",
+                "demo.config",
+                "Helper.java",
+                ("org.springframework.boot.autoconfigure.SpringBootApplication",),
+            ),
+        ]
+
+        by_role = {
+            item["artifactRole"]: item["annotations"]
+            for item in _extract_common_annotations(classes)
+        }
+
+        self.assertEqual(
+            ["org.springframework.web.bind.annotation.RestController"],
+            by_role["ENTRY_CONTROLLER"],
+        )
+        self.assertEqual(
+            ["com.fasterxml.jackson.annotation.JsonIgnoreProperties"],
+            by_role["REQUEST_DTO"],
+        )
+        self.assertEqual(
+            ["org.springframework.boot.autoconfigure.SpringBootApplication"],
+            by_role["SHARED_COMPONENT"],
+        )
+
 
 class DependsOutputValidationTests(unittest.TestCase):
     def test_empty_variables_are_not_accepted_as_a_successful_graph(self):

@@ -527,28 +527,30 @@ def _split_type_list(value: str) -> list[str]:
 
 
 def _extract_common_annotations(classes: list[JavaClass]) -> list[dict[str, Any]]:
-    occurrences: Counter[str] = Counter()
-    examples: dict[str, list[str]] = defaultdict(list)
+    occurrences: Counter[tuple[str, str]] = Counter()
     for java_class in classes:
+        role = _type_role(java_class.simple_name)
         for annotation in java_class.annotations:
-            name = annotation.split("(", 1)[0]
-            occurrences[name] += 1
-            examples[name].append(java_class.qualified_name)
+            occurrences[(role, annotation.split("(", 1)[0])] += 1
     return [
         {
-            "artifactRole": "SHARED_COMPONENT",
+            "artifactRole": role,
             "annotations": [annotation],
             **_decision_metadata(
                 [
                     _evidence(
                         "ANNOTATION",
                         None,
-                        f"{count} 个生产类型声明了类型级注解 {annotation}。",
+                        (
+                            f"{count} 个 {role} 类型声明了类型级注解 {annotation}。"
+                            if role != "SHARED_COMPONENT"
+                            else f"{count} 个生产类型声明了类型级注解 {annotation}。"
+                        ),
                     )
                 ]
             ),
         }
-        for annotation, count in sorted(occurrences.items())
+        for (role, annotation), count in sorted(occurrences.items())
     ]
 
 

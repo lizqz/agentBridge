@@ -3914,15 +3914,24 @@ def _generated_file_summary(rows: list[list[str]]) -> str:
 
 def _validation_rows(report: dict[str, Any]) -> list[list[Any]]:
     rows: list[list[Any]] = []
+    status_labels = {
+        "passed": "通过",
+        "failed": "失败",
+        "warning": "提示",
+        "skipped": "跳过",
+    }
     for check in report.get("checks", []):
         check_id = str(check.get("id", ""))
         issues = check.get("issues", [])
         summary = "；".join(str(issue.get("message", "")) for issue in issues[:2])
+        status = str(
+            check.get("status") or ("passed" if check.get("passed") else "failed")
+        )
         rows.append(
             [
                 _validation_title(check),
                 _validation_explanation(check_id, check.get("details", {})),
-                "通过" if check.get("passed") else "失败",
+                status_labels.get(status, "失败"),
                 len(issues),
                 summary,
             ]
@@ -3938,6 +3947,7 @@ _VALIDATION_TITLES = {
     "blueprint_contract": "生成蓝图契约",
     "change_integrity": "工程改动完整性",
     "blueprint_artifacts": "蓝图产物一致性",
+    "runtime_wiring": "运行态接入提示",
 }
 
 _VALIDATION_EXPLANATIONS = {
@@ -3961,6 +3971,10 @@ _VALIDATION_EXPLANATIONS = {
     "blueprint_artifacts": (
         "新增类的模块、包名、类名、继承/接口、注解与 DTO 字段"
         "都与人工确认的生成蓝图一致。"
+    ),
+    "runtime_wiring": (
+        "入口类既没有 HTTP 路由注解，也没有被现有装配代码引用，"
+        "说明生成后还需要人工注册；该提示不影响编译与产物一致性结论。"
     ),
 }
 
@@ -4191,10 +4205,13 @@ def _continue_unified_workflow(
         generated_rows = _generated_file_rows(project_path)
         diagnostic_rows = _validation_diagnostic_rows(report, project_path)
         status = "通过" if passed else "未通过"
+        warning_issues = int(summary.get("warningIssueCount", 0) or 0)
+        warning_text = f"提示 {warning_issues} 个　" if warning_issues else ""
         validation_summary = (
             f"**验证{status}**　"
             f"{summary.get('passed', 0)}/{summary.get('total', 0)} 项通过　"
-            f"问题 {summary.get('issueCount', 0)} 个　"
+            f"问题 {int(summary.get('issueCount', 0) or 0) - warning_issues} 个　"
+            f"{warning_text}"
             f"生成 {final.get('generationAttempts', 0)} 次"
         )
         final_status = (

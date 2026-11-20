@@ -13,16 +13,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ir_engine.artifact_contract import (
+    ARTIFACT_NAME_FIELDS,
+    ARTIFACT_ROLE_LAYERS,
+    LAYER_CHECK_ROLES,
+)
 from ir_engine.common import (
     canonical_json,
     java_comment,
     require_java_field_names,
     sha256_file,
-    upper_first,
     validate_and_load_ir,
     write_text,
 )
-from ir_engine.generator import _field_java_type, _field_javadoc
+from ir_engine.managed import end_marker, start_marker
+from ir_engine.rendering import (
+    accessor_lines,
+    field_java_type,
+    field_javadoc,
+    nested_field_definitions,
+)
 from ir_engine.validator import check_key_literals
 from project_distiller.contract_io import (
     GENERATION_BLUEPRINT_SCHEMA,
@@ -42,35 +52,18 @@ REQUIRED_ROLES = (
     "BUSINESS_MANAGER",
     "BUSINESS_CONTEXT",
 )
-ROLE_LAYERS = {
-    "API_CONTRACT": "entry",
-    "REQUEST_DTO": "entry",
-    "RESPONSE_DTO": "entry",
-    "ENTRY_CONTROLLER": "entry",
-    "ORCHESTRATION": "orchestration",
-    "BUSINESS_MANAGER": "business",
-    "BUSINESS_CONTEXT": "business",
-}
-ROLE_NAME_FIELDS = {
-    "API_CONTRACT": "apiClassName",
-    "REQUEST_DTO": "requestClassName",
-    "RESPONSE_DTO": "responseClassName",
-    "ENTRY_CONTROLLER": "controllerClassName",
-    "ORCHESTRATION": "interactClassName",
-    "BUSINESS_MANAGER": "managerClassName",
-    "BUSINESS_CONTEXT": "contextClassName",
-}
-LAYER_CHECK_LAYERS = {
-    f"LAYER_ANCHOR_{layer.upper()}": layer
-    for layer in (
-        "entry",
-        "orchestration",
-        "business",
-        "adaptation",
-        "downstream",
-        "config",
-        "db",
-    )
+ROLE_LAYERS = ARTIFACT_ROLE_LAYERS
+ROLE_NAME_FIELDS = ARTIFACT_NAME_FIELDS
+LAYER_CHECK_LAYERS = LAYER_CHECK_ROLES
+HTTP_ENTRY_ANNOTATIONS = {
+    "RestController",
+    "Controller",
+    "RequestMapping",
+    "PostMapping",
+    "GetMapping",
+    "PutMapping",
+    "DeleteMapping",
+    "PatchMapping",
 }
 IGNORED_PARTS = {".git", ".idea", ".gradle", "build", "target"}
 JAVA_TYPE_RE = re.compile(
@@ -258,6 +251,7 @@ def validate_blueprint_extension(
             {"artifactCount": len(plan.blueprint["artifacts"])},
         )
     )
+    checks.append(_check_runtime_wiring(plan))
     checks.append(check_key_literals(plan.project_dir))
 
     compile_details: dict[str, Any] = {"skipped": not compile_project}
@@ -686,27 +680,15 @@ def _render_dto(
     declarations: list[str] = []
     methods: list[str] = []
     for field in own_fields:
-        java_type, type_imports = _field_java_type(
+        java_type, type_imports = field_java_type(
             field, nested_types=nested_types, owner_class=artifact["class"]
         )
         imports.update(type_imports)
         name = field["name"]
-        accessor = upper_first(name)
         declarations.extend(
-            [_field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name};", ""]
         )
-        methods.extend(
-            [
-                f"    public {java_type} get{accessor}() {{",
-                f"        return {name};",
-                "    }",
-                "",
-                f"    public void set{accessor}({java_type} {name}) {{",
-                f"        this.{name} = {name};",
-                "    }",
-                "",
-            ]
-        )
+        methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}
     for field in own_fields:
         key = f"{artifact['class']}.{field['name']}"
@@ -737,32 +719,23 @@ def _render_dto(
 
 def _direct_nested_types(fields: list[dict[str, Any]], owner_class: str) -> dict[str, str]:
     """直接子字段中 OBJECT/ARRAY[OBJECT] → "Owner.field" -> 内部类名映射。"""
-    result: dict[str, str] = {}
-    for field in fields:
-        sub = field.get("subFields")
-        if not sub:
-            continue
-        target = field.get("type", {}).get("targetType")
-        item = field.get("type", {}).get("itemType")
-        if target == "OBJECT" or (target == "ARRAY" and item == "OBJECT"):
-            result[f"{owner_class}.{field['name']}"] = (
-                owner_class + upper_first(field["name"]) + "Dto"
-            )
-    return result
+    return {
+        key: inner_name
+        for key, inner_name, _sub_fields in nested_field_definitions(
+            fields, owner_class
+        )
+    }
 
 
 def _nested_definitions(
     fields: list[dict[str, Any]], owner_class: str
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    result: list[tuple[str, list[dict[str, Any]]]] = []
-    nested = _direct_nested_types(fields, owner_class)
-    for field in fields:
-        inner = nested.get(f"{owner_class}.{field['name']}")
-        sub_fields = field.get("subFields")
-        if inner and sub_fields:
-            result.append((inner, sub_fields))
-            result.extend(_nested_definitions(sub_fields, inner))
-    return result
+    return [
+        (inner_name, sub_fields)
+        for _key, inner_name, sub_fields in nested_field_definitions(
+            fields, owner_class, recursive=True
+        )
+    ]
 
 
 def _nested_blueprint_paths(plan: ExtensionPlan) -> set[str]:
@@ -794,7 +767,7 @@ def _expected_dto_field_pairs(
             continue
         pairs.append(
             (
-                _field_java_type(
+                field_java_type(
                     field, nested_types=nested_types, owner_class=owner_class
                 )[0],
                 field["name"],
@@ -823,27 +796,15 @@ def _render_inner_dto(
     declarations: list[str] = []
     methods: list[str] = []
     for field in fields:
-        java_type, type_imports = _field_java_type(
+        java_type, type_imports = field_java_type(
             field, nested_types=nested_types, owner_class=class_name
         )
         imports.update(type_imports)
         name = field["name"]
-        accessor = upper_first(name)
         declarations.extend(
-            [_field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name};", ""]
         )
-        methods.extend(
-            [
-                f"    public {java_type} get{accessor}() {{",
-                f"        return {name};",
-                "    }",
-                "",
-                f"    public void set{accessor}({java_type} {name}) {{",
-                f"        this.{name} = {name};",
-                "    }",
-                "",
-            ]
-        )
+        methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}
     for field in fields:
         key = f"{class_name}.{field['name']}"
@@ -924,6 +885,8 @@ def _render_manager(
     response = artifacts["RESPONSE_DTO"]
     context = artifacts["BUSINESS_CONTEXT"]
     serial_type = manager["package"] + ".SerialNoGenerator"
+    stub_start = start_marker("business-stub")
+    stub_end = end_marker()
     body = f"""    public {manager['class']}(SerialNoGenerator serialNoGenerator) {{
         super(serialNoGenerator);
     }}
@@ -940,7 +903,9 @@ def _render_manager(
 
     @Override
     public void bizProcessor({context['class']} context) {{
+        {stub_start}
         // TODO(人工业务)
+        {stub_end}
     }}
 
     @Override
@@ -1166,7 +1131,7 @@ def _verify_artifacts(plan: ExtensionPlan) -> list[str]:
                 nested_types = _direct_nested_types(sub_fields, inner_name)
                 expected_nested = sorted(
                     (
-                        _field_java_type(
+                        field_java_type(
                             sub,
                             nested_types=nested_types,
                             owner_class=inner_name,
@@ -1179,6 +1144,60 @@ def _verify_artifacts(plan: ExtensionPlan) -> list[str]:
                 if expected_nested != actual_nested:
                     issues.append(f"嵌套 DTO 字段与 IR 不匹配: {inner_name}")
     return issues
+
+
+def _check_runtime_wiring(plan: ExtensionPlan) -> dict[str, Any]:
+    issues: list[str] = []
+    checked: set[str] = set()
+    for (_tx, role), artifact in sorted(plan.artifacts.items()):
+        if role != "ENTRY_CONTROLLER" or artifact["class"] in checked:
+            continue
+        checked.add(artifact["class"])
+        path = _artifact_path(plan, artifact)
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8", errors="replace")
+        if _declares_http_entry(source):
+            continue
+        if _referenced_elsewhere(plan.project_dir, artifact["class"], path):
+            continue
+        issues.append(
+            f"入口类 {artifact['class']} 未声明 HTTP 路由注解，"
+            "也未被工程装配代码引用；生成后需人工注册到装配入口，"
+            "或改用 Spring 组件扫描式工程。"
+        )
+    return _check(
+        "runtime_wiring",
+        not issues,
+        issues,
+        {"checkedEntryCount": len(checked)},
+        status="warning" if issues else "passed",
+    )
+
+
+def _declares_http_entry(source: str) -> bool:
+    declaration = re.search(r"\bpublic\s+(?:final\s+)?class\s+[A-Za-z_$]", source)
+    if declaration is None:
+        return False
+    head = source[: declaration.start()]
+    return any(
+        re.search(rf"@{re.escape(name)}\b", head)
+        or re.search(rf"@[A-Za-z0-9_$.]*\.{re.escape(name)}\b", head)
+        for name in HTTP_ENTRY_ANNOTATIONS
+    )
+
+
+def _referenced_elsewhere(project_dir: Path, class_name: str, own_path: Path) -> bool:
+    pattern = re.compile(rf"\b{re.escape(class_name)}\b")
+    resolved_own = own_path.resolve()
+    for path in sorted(project_dir.rglob("*.java")):
+        if path.resolve() == resolved_own:
+            continue
+        if _ignored(path.relative_to(project_dir)):
+            continue
+        if pattern.search(path.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
 
 
 def _compile_project(project_dir: Path) -> dict[str, Any]:
@@ -1383,24 +1402,33 @@ def _check(
     passed: bool,
     issues: list[str],
     details: dict[str, Any],
+    *,
+    status: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": check_id,
         "passed": passed,
+        "status": status or ("passed" if passed else "failed"),
         "issues": [{"message": issue} for issue in issues],
         "details": details,
     }
 
 
 def _validation_report(checks: list[dict[str, Any]]) -> dict[str, Any]:
-    passed_count = sum(bool(item["passed"]) for item in checks)
+    failed = [item for item in checks if item.get("status") == "failed"]
+    warnings = [item for item in checks if item.get("status") == "warning"]
+    skipped = [item for item in checks if item.get("status") == "skipped"]
+    passed_count = len(checks) - len(failed) - len(warnings) - len(skipped)
     return {
         "reportVersion": "1.0",
-        "passed": passed_count == len(checks),
+        "passed": not failed,
         "summary": {
             "total": len(checks),
             "passed": passed_count,
-            "failed": len(checks) - passed_count,
+            "failed": len(failed),
+            "warnings": len(warnings),
+            "skipped": len(skipped),
+            "warningIssueCount": sum(len(item["issues"]) for item in warnings),
             "issueCount": sum(len(item["issues"]) for item in checks),
         },
         "checks": checks,

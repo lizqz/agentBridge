@@ -53,6 +53,15 @@ from ir_engine.common import (
 )
 from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
 from ir_engine.naming import code_constant
+from ir_engine.rendering import (
+
+    accessor_lines,
+    collect_type_imports,
+    field_java_type,
+    field_javadoc,
+    nested_dto_class_name,
+    nested_key,
+)
 from ir_engine.managed import (
     IGNORE_FILE,
     IgnoreRules,
@@ -71,26 +80,6 @@ SCAFFOLD_MANIFEST = "scaffold-manifest.json"
 #: Version of the built-in template pack; bumped when base templates change.
 TEMPLATE_PACK_VERSION = "2"
 
-TARGET_TYPES: dict[str, tuple[str, str | None]] = {
-    "STRING": ("String", None),
-    "INTEGER": ("Integer", None),
-    "LONG": ("Long", None),
-    "DECIMAL": ("BigDecimal", "java.math.BigDecimal"),
-    "BOOLEAN": ("Boolean", None),
-    "DATE": ("LocalDate", "java.time.LocalDate"),
-    "DATETIME": ("LocalDateTime", "java.time.LocalDateTime"),
-    "OBJECT": ("Map<String, Object>", "java.util.Map"),
-    "BINARY": ("byte[]", None),
-}
-
-ARRAY_ITEM_TYPES = {
-    "STRING": "String",
-    "INTEGER": "Integer",
-    "LONG": "Long",
-    "DECIMAL": "BigDecimal",
-    "BOOLEAN": "Boolean",
-    "OBJECT": "Map<String, Object>",
-}
 
 
 @dataclass
@@ -277,93 +266,10 @@ def _unique_constant(name: str, used: set[str]) -> str:
     return candidate
 
 
-def _nested_key(owner_class: str, field_name: str) -> str:
-    return f"{owner_class}.{field_name}"
-
-
-def _collect_type_imports(fields: list[dict[str, Any]]) -> set[str]:
-    """Collect imports needed by fields at any nesting depth."""
-    imports: set[str] = set()
-    for field in fields:
-        type_info = field["type"]
-        target_type = type_info["targetType"]
-        sub_fields = field.get("subFields") or []
-        if target_type == "ARRAY":
-            imports.add("java.util.List")
-            item_type = type_info.get("itemType", "OBJECT")
-            if item_type == "DECIMAL":
-                imports.add("java.math.BigDecimal")
-            elif item_type == "OBJECT" and not sub_fields:
-                imports.add("java.util.Map")
-        elif target_type == "OBJECT" and not sub_fields:
-            imports.add("java.util.Map")
-        elif target_type == "DECIMAL":
-            imports.add("java.math.BigDecimal")
-        if sub_fields:
-            imports.update(_collect_type_imports(sub_fields))
-    return imports
-
-
-def _field_java_type(
-    field: dict[str, Any],
-    nested_types: dict[str, str] | None = None,
-    owner_class: str | None = None,
-) -> tuple[str, set[str]]:
-    nested_types = nested_types or {}
-    if field.get("encryptedPayload"):
-        return "String", set()
-    target_type = field["type"]["targetType"]
-    field_key = _nested_key(owner_class or "", field["name"])
-
-    def inner_class_name() -> str | None:
-        value = nested_types.get(field_key)
-        if value is None:
-            value = nested_types.get(field["name"])
-        return value
-
-    if target_type != "ARRAY":
-        # OBJECT 字段：如果在 nested_types 里有对应的内部类，用内部类；否则退化为 Map
-        if target_type == "OBJECT":
-            inner_class = inner_class_name()
-            if inner_class:
-                return inner_class, set()
-        java_type, imported = TARGET_TYPES[target_type]
-        return java_type, {imported} if imported else set()
-    item_type = field["type"].get("itemType", "OBJECT")
-    imports = {"java.util.List"}
-    if item_type == "DECIMAL":
-        imports.add("java.math.BigDecimal")
-    elif item_type == "OBJECT":
-        inner_class = inner_class_name()
-        if inner_class:
-            return f"List<{inner_class}>", imports
-        imports.add("java.util.Map")
-    return f"List<{ARRAY_ITEM_TYPES[item_type]}>", imports
-
-
-def _field_javadoc(field: dict[str, Any]) -> str:
-    type_info = field["type"]
-    details = [
-        java_comment(field["description"]),
-        f"文档类型: {java_comment(type_info['documentType'])}",
-        f"是否必填: {'是' if field['required'] else '否'}",
-    ]
-    if "length" in type_info:
-        details.append(f"长度: {type_info['length']}")
-    if "precision" in type_info:
-        details.append(f"精度: {type_info['precision']}")
-    if "scale" in type_info:
-        details.append(f"小数位: {type_info['scale']}")
-    if "formatHint" in field:
-        details.append(f"格式: {java_comment(field['formatHint'])}")
-    if "codeDimension" in field:
-        details.append(f"码值维度: {java_comment(field['codeDimension'])}")
-    if field.get("encryptedPayload"):
-        details.append("加密载荷: 传输时为密文字符串，编码见加密策略")
-    if field.get("note"):
-        details.append(f"备注: {java_comment(field['note'])}")
-    lines = ["    /**"] + [f"     * {item}" for item in details] + ["     */"]
-    return "\n".join(lines)
+_nested_key = nested_key
+_collect_type_imports = collect_type_imports
+_field_java_type = field_java_type
+_field_javadoc = field_javadoc
 
 
 def _render_dto(
@@ -408,7 +314,7 @@ def _render_dto(
                         "但数组元素类型不是 OBJECT"
                     ]
                 )
-            inner_name = parent_class + upper_first(f["name"]) + "Dto"
+            inner_name = nested_dto_class_name(parent_class, f["name"])
             key = _nested_key(parent_class, f["name"])
             if key in nested_defs:
                 continue
@@ -458,18 +364,7 @@ def _render_dto(
                 "",
             ]
         )
-        methods.extend(
-            [
-                f"    public {java_type} get{accessor}() {{",
-                f"        return {name};",
-                "    }",
-                "",
-                f"    public void set{accessor}({java_type} {name}) {{",
-                f"        this.{name} = {name};",
-                "    }",
-                "",
-            ]
-        )
+        methods.extend(accessor_lines(java_type, name))
         field_rows.append(
             {
                 "name": name,

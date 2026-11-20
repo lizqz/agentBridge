@@ -75,6 +75,87 @@ class BlueprintExtensionTests(unittest.TestCase):
                 "loanRepayment(", transaction_api.read_text(encoding="utf-8")
             )
 
+    def test_role_level_annotations_reach_blueprint_and_sources(self):
+        annotation = "org.springframework.web.bind.annotation.RestController"
+        shared = "org.springframework.boot.autoconfigure.SpringBootApplication"
+        with tempfile.TemporaryDirectory(prefix="blueprint-annotations-") as temporary:
+            fixture = _fixture(
+                Path(temporary),
+                common_annotations=[
+                    {
+                        "artifactRole": "ENTRY_CONTROLLER",
+                        "annotations": [annotation],
+                        **_metadata(),
+                    },
+                    {
+                        "artifactRole": "ENTRY_CONTROLLER",
+                        "annotations": [
+                            "org.springframework.web.bind.annotation.RequestMapping"
+                        ],
+                        **_metadata(),
+                    },
+                    {
+                        "artifactRole": "SHARED_COMPONENT",
+                        "annotations": [shared],
+                        **_metadata(),
+                    },
+                ],
+            )
+            blueprint = _load_json(fixture["blueprint"])
+            by_role = {item["artifactRole"]: item for item in blueprint["artifacts"]}
+            self.assertEqual([annotation], by_role["ENTRY_CONTROLLER"]["annotations"])
+            self.assertEqual([], by_role["REQUEST_DTO"]["annotations"])
+
+            extend_project_copy(fixture["project"], fixture["ir"], fixture["blueprint"])
+            controller = (
+                fixture["project"]
+                / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter/controller"
+                / "LoanRepaymentController.java"
+            ).read_text(encoding="utf-8")
+            request = (
+                fixture["project"]
+                / "gjjadapter-service-api/src/main/java/com/example/gjjadapter/in"
+                / "LoanRepaymentRequest.java"
+            ).read_text(encoding="utf-8")
+            self.assertIn(f"@{annotation}", controller)
+            self.assertNotIn(shared, request)
+
+            report = validate_blueprint_extension(
+                fixture["project"],
+                fixture["ir"],
+                fixture["blueprint"],
+                compile_project=False,
+            )
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(0, report["summary"]["warnings"])
+
+    def test_runtime_wiring_gap_is_reported_as_warning(self):
+        with tempfile.TemporaryDirectory(prefix="blueprint-wiring-") as temporary:
+            fixture = _fixture(Path(temporary))
+            extend_project_copy(fixture["project"], fixture["ir"], fixture["blueprint"])
+            report = validate_blueprint_extension(
+                fixture["project"],
+                fixture["ir"],
+                fixture["blueprint"],
+                compile_project=False,
+            )
+
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(5, report["summary"]["passed"])
+            self.assertEqual(1, report["summary"]["warnings"])
+            wiring = next(
+                item for item in report["checks"] if item["id"] == "runtime_wiring"
+            )
+            self.assertEqual("warning", wiring["status"])
+            self.assertFalse(wiring["passed"])
+            self.assertTrue(
+                any(
+                    "未声明 HTTP 路由注解" in item["message"]
+                    for item in wiring["issues"]
+                ),
+                wiring,
+            )
+
     def test_existing_artifact_rejects_before_any_write(self):
         with tempfile.TemporaryDirectory(prefix="blueprint-conflict-") as temporary:
             fixture = _fixture(Path(temporary))
@@ -217,7 +298,9 @@ class BlueprintExtensionTests(unittest.TestCase):
             self.assertTrue(any("DTO 字段与 IR 不匹配" in item for item in issues), issues)
 
 
-def _fixture(root: Path) -> dict[str, Path]:
+def _fixture(
+    root: Path, *, common_annotations: list[dict[str, Any]] | None = None
+) -> dict[str, Path]:
     project = root / "java-project"
     shutil.copytree(
         GJJ_PROJECT,
@@ -226,7 +309,7 @@ def _fixture(root: Path) -> dict[str, Path]:
     )
     ir_path = _write_stable_ir(root / "complete-ir.json")
     template_path = write_contract(
-        _ready_template(),
+        _ready_template(common_annotations),
         schema_path=SKELETON_TEMPLATE_SCHEMA,
         output_path=root / "skeleton-template.v1.json",
     )
@@ -270,7 +353,7 @@ def _replace_strings(value: Any, replacements: dict[str, str]) -> Any:
     return value
 
 
-def _ready_template() -> dict[str, Any]:
+def _ready_template(common_annotations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     modules = [
         _module("api", "gjjadapter-service-api", "api"),
         _module("db", "gjjadapter-db", "db"),
@@ -339,7 +422,7 @@ def _ready_template() -> dict[str, Any]:
                 "impl",
             ),
         ],
-        "commonAnnotations": [],
+        "commonAnnotations": list(common_annotations or []),
         "resourcePlacements": [],
         "extensionPoints": [],
         "reusableComponents": [],

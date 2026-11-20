@@ -33,6 +33,16 @@ START_MARKER_RE = re.compile(
 END_MARKER = "// ir-engine:managed:end"
 END_MARKER_RE = re.compile(r"^\s*//\s*ir-engine:managed:end\s*$")
 
+
+def start_marker(region: str) -> str:
+    """Build a start marker line for the given managed region id."""
+    return f"// ir-engine:managed:start {region}"
+
+
+def end_marker() -> str:
+    """Build an end marker line; regions are closed by position, not by id."""
+    return END_MARKER
+
 DEFAULT_IGNORE_CONTENT = """\
 # .ir-engine-ignore
 # 相对工程根目录的路径规则；命中规则的文件不会被生成器覆盖或删除。
