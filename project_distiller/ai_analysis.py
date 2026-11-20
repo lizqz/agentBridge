@@ -593,10 +593,19 @@ def _validate_classification_payload(
     batch_id: str,
     expected_names: list[str],
 ) -> dict[str, AIClassDecision]:
-    if set(payload) != {"requestId", "batchId", "results"}:
-        raise ValueError("AI 分类 JSON 顶层字段必须严格为 requestId/batchId/results。")
-    if payload["requestId"] != request_id or payload["batchId"] != batch_id:
-        raise ValueError("AI 分类未正确回显 requestId 或 batchId。")
+    if "results" not in payload:
+        raise ValueError("AI 分类 JSON 缺少 results 字段。")
+    echo_request_id = payload.get("requestId")
+    echo_batch_id = payload.get("batchId")
+    if echo_request_id != request_id or echo_batch_id != batch_id:
+        LOGGER.warning(
+            "AI 分类回显 id 不一致，已按 warning 继续 requestIdExpected=%s "
+            "requestIdActual=%r batchIdExpected=%s batchIdActual=%r",
+            request_id,
+            echo_request_id,
+            batch_id,
+            echo_batch_id,
+        )
     results = payload["results"]
     if not isinstance(results, list):
         raise TypeError("AI 分类 results 必须是数组。")

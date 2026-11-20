@@ -28,7 +28,13 @@ from project_distiller.generation_blueprint import (
     suggest_placement_selections,
     write_generation_blueprint,
 )
-from project_distiller.models import LAYERS, DependencyEdge, JavaClass
+from project_distiller.models import (
+    LAYERS,
+    ClassResult,
+    DependencyEdge,
+    DistillationSummary,
+    JavaClass,
+)
 from project_distiller.service import analyze_project_zip
 from tests.project_distiller_fakes import DeterministicProjectDistillerLLM
 
@@ -658,6 +664,82 @@ def _gjjadapter_placements() -> list[dict[str, str]]:
             "confirmationStatus": "CONFIRMED",
         },
     ]
+
+
+class DistillerDegradationTests(unittest.TestCase):
+    def test_degraded_ai_analysis_marks_every_class(self):
+        from project_distiller.service import _degraded_ai_analysis
+
+        classes = [
+            JavaClass(
+                qualified_name="demo.A",
+                simple_name="A",
+                package_name="demo",
+                source_file="A.java",
+            )
+        ]
+
+        result = _degraded_ai_analysis(classes, RuntimeError("boom"))
+
+        self.assertEqual({}, result.decisions)
+        self.assertEqual(0, result.batch_count)
+        self.assertEqual({"demo.A"}, set(result.failed_classes))
+        self.assertTrue(
+            result.failed_classes["demo.A"].startswith("AI 分析不可用"),
+            result.failed_classes,
+        )
+
+    def test_degraded_interpretation_keeps_local_counts(self):
+        from project_distiller.service import _degraded_interpretation
+
+        summary = DistillationSummary(
+            total_classes=7,
+            layer_counts={},
+            undetermined_classes=0,
+            undetermined_ratio=0.0,
+            high_confidence_classes=5,
+            review_classes=2,
+            review_ratio=2 / 7,
+        )
+
+        text = _degraded_interpretation(summary, "boom")
+
+        self.assertIn("7 个生产类", text)
+        self.assertIn("5 个为高置信度", text)
+        self.assertIn("2 个建议人工复核", text)
+        self.assertIn("boom", text)
+
+    def test_merge_marks_ai_service_unavailable(self):
+        from project_distiller.service import (
+            _degraded_ai_analysis,
+            _merge_layer_results,
+        )
+
+        classes = [
+            JavaClass(
+                qualified_name="demo.A",
+                simple_name="A",
+                package_name="demo",
+                source_file="A.java",
+            )
+        ]
+        rule = ClassResult(
+            class_name="demo.A",
+            layer="business",
+            rationale="规则核验层级",
+            confidence_status="高置信度",
+            human_annotation="未提供",
+            source_file="A.java",
+        )
+
+        merged = _merge_layer_results(
+            [rule], _degraded_ai_analysis(classes, RuntimeError("boom"))
+        )
+
+        self.assertEqual(1, len(merged))
+        self.assertEqual("business", merged[0].ai_layer)
+        self.assertEqual("AI 未分析（服务不可用）", merged[0].verification_status)
+        self.assertIn("AI 分析不可用", merged[0].ai_rationale)
 
 
 if __name__ == "__main__":

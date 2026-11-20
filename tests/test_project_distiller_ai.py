@@ -43,6 +43,34 @@ class EchoClassificationLLM:
         }
 
 
+class MismatchedEchoLLM:
+    """Return a valid classification while echoing the ids imperfectly."""
+
+    def __init__(self, *, drop_ids: bool = False) -> None:
+        self.drop_ids = drop_ids
+        self.payloads: list[dict] = []
+
+    def __call__(self, messages):
+        payload = json.loads(messages[1]["content"])
+        self.payloads.append(payload)
+        response = {
+            "requestId": payload["requestId"][:-1] + "2",
+            "batchId": payload["batchId"],
+            "results": [
+                {
+                    "className": item["className"],
+                    "layer": "entry",
+                    "rationale": "回显 id 有偏差时仍应继续校验分类结果",
+                }
+                for item in payload["classes"]
+            ],
+        }
+        if self.drop_ids:
+            response.pop("requestId")
+            response.pop("batchId")
+        return response
+
+
 class ProjectDistillerAIClassificationTests(unittest.TestCase):
     def test_batches_full_source_and_typed_dependencies(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -106,6 +134,74 @@ class ProjectDistillerAIClassificationTests(unittest.TestCase):
             [(1, 2, 1, 2, 2), (2, 2, 1, 2, 1)],
             progress_events,
         )
+
+    def test_mismatched_request_id_echo_is_warning_not_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "DemoController.java").write_text(
+                "package demo; class DemoController {}\n", encoding="utf-8"
+            )
+            classes = [
+                JavaClass(
+                    qualified_name="demo.DemoController",
+                    simple_name="DemoController",
+                    package_name="demo",
+                    source_file="DemoController.java",
+                )
+            ]
+            with self.assertLogs(
+                "project_distiller.ai_analysis", level="WARNING"
+            ) as captured:
+                result = analyze_classes_with_ai(
+                    root, classes, [], llm_callable=MismatchedEchoLLM()
+                )
+
+        self.assertEqual({"demo.DemoController"}, set(result.decisions))
+        self.assertTrue(
+            any("回显 id 不一致" in line for line in captured.output),
+            captured.output,
+        )
+
+    def test_missing_echo_ids_are_tolerated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "DemoController.java").write_text(
+                "package demo; class DemoController {}\n", encoding="utf-8"
+            )
+            classes = [
+                JavaClass(
+                    qualified_name="demo.DemoController",
+                    simple_name="DemoController",
+                    package_name="demo",
+                    source_file="DemoController.java",
+                )
+            ]
+            with self.assertLogs(
+                "project_distiller.ai_analysis", level="WARNING"
+            ) as captured:
+                result = analyze_classes_with_ai(
+                    root,
+                    classes,
+                    [],
+                    llm_callable=MismatchedEchoLLM(drop_ids=True),
+                )
+
+        self.assertEqual({"demo.DemoController"}, set(result.decisions))
+        self.assertTrue(
+            any("回显 id 不一致" in line for line in captured.output),
+            captured.output,
+        )
+
+    def test_missing_results_is_still_rejected(self):
+        from project_distiller.ai_analysis import _validate_classification_payload
+
+        with self.assertRaisesRegex(ValueError, "缺少 results"):
+            _validate_classification_payload(
+                {},
+                request_id="request",
+                batch_id="batch",
+                expected_names=[],
+            )
 
     def test_missing_class_retries_then_fails_explicitly(self):
         with tempfile.TemporaryDirectory() as temporary:
