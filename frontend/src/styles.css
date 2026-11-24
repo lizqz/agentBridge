@@ -460,6 +460,7 @@ a.secondary-button:active {
 
 .object-editor {
   display: grid;
+  min-width: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 16px;
 }
@@ -627,6 +628,7 @@ a.secondary-button:active {
 }
 
 .array-item {
+  min-width: 0;
   border-left: 2px solid var(--line-strong);
   background: var(--surface-alt);
 }
@@ -3066,8 +3068,10 @@ a.secondary-button:active {
 }
 
 .structured-editor {
+  container-name: field-editor;
+  container-type: inline-size;
   min-height: 0;
-  overflow-x: hidden;
+  overflow-x: auto;
   overflow-y: auto;
   overflow-anchor: none;
   padding: 9px 10px;
@@ -3255,7 +3259,8 @@ a.secondary-button:active {
 .record-list.compact-record-list > .array-item > .array-item-head {
   flex-direction: column;
   align-items: flex-start;
-  justify-content: space-between;
+  justify-content: flex-start;
+  gap: 8px;
   min-height: 0;
   align-self: stretch;
   padding: 8px 6px 6px 8px;
@@ -3276,6 +3281,7 @@ a.secondary-button:active {
 .record-list.compact-record-list .array-item-actions {
   width: 100%;
   justify-content: flex-start;
+  flex-wrap: wrap;
 }
 
 .record-list.compact-record-list > .array-item > .object-editor:not(.field-record) {
@@ -3295,38 +3301,73 @@ a.secondary-button:active {
 }
 
 .field-record {
-  display: grid;
-  grid-auto-flow: row;
-  grid-template-rows: auto;
-  grid-template-columns:
-    minmax(86px, 1fr)
-    minmax(86px, 1fr)
-    minmax(86px, 1fr)
-    minmax(68px, .7fr)
-    minmax(76px, .8fr)
-    minmax(76px, .8fr)
-    minmax(76px, .8fr)
-    minmax(80px, .85fr)
-    minmax(86px, .9fr)
-    minmax(54px, .55fr);
-  gap: 5px 7px;
-  align-items: start;
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 8px;
 }
 
 .field-record > .form-field {
   display: flex;
-  min-width: 0;
+  min-width: 140px;
+  flex: 1 1 150px;
   flex-direction: column;
   gap: 3px;
   align-items: stretch;
 }
 
 .field-record > .form-field[data-field-key="required"] {
-  min-width: 0;
+  flex: 0 1 96px;
 }
 
 .field-record > .form-field[data-field-key="description"] {
-  grid-column: span 2;
+  flex: 2 1 260px;
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] {
+  width: 100%;
+  flex: 1 1 100%;
+  margin-top: 2px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] > .field-label-row {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] > .field-label-row > label {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] > .field-label-row > label small {
+  margin-top: 0;
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] .array-item,
+.field-record .form-field.nested[data-field-key="subFields"] .object-editor {
+  background: var(--surface);
+}
+
+.field-record .object-editor {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+}
+
+.field-record .object-editor > .form-field:not(.nested) {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+  align-items: stretch;
 }
 
 .field-record .field-label-row {
@@ -3344,9 +3385,10 @@ a.secondary-button:active {
   display: block;
   overflow: hidden;
   font-size: 10px;
-  line-height: 1.2;
+  line-height: 1.3;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .field-record .field-label-row > label small {
@@ -3414,6 +3456,23 @@ a.secondary-button:active {
   grid-template-columns: minmax(120px, .7fr) minmax(220px, 2fr);
 }
 
+@media (max-width: 560px) {
+  .field-record > .form-field {
+    min-width: 100px;
+    flex-basis: 108px;
+  }
+
+  .field-record > .form-field[data-field-key="description"] {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+
+  .field-record > .form-field[data-field-key="required"] {
+    min-width: 88px;
+    flex-basis: 88px;
+  }
+}
+
 @media (min-width: 801px) and (max-width: 1200px) {
   .confirmation-layout,
   .confirmation-layout.is-confirmed,
@@ -3447,18 +3506,7 @@ a.secondary-button:active {
   }
 
   .field-record {
-    grid-template-columns:
-      minmax(80px, 1fr)
-      minmax(80px, 1fr)
-      minmax(80px, 1fr)
-      minmax(64px, .7fr)
-      minmax(70px, .8fr)
-      minmax(70px, .8fr)
-      minmax(70px, .8fr)
-      minmax(74px, .85fr)
-      minmax(80px, .9fr)
-      minmax(50px, .55fr);
-    gap: 4px;
+    gap: 5px 6px;
   }
 
   .record-list.compact-record-list > .array-item {
@@ -4975,10 +5023,7 @@ td input:focus { border-color: var(--accent); background: var(--surface); outlin
     grid-template-columns: 70px minmax(0, 1fr);
   }
   .field-record {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .field-record > .form-field[data-field-key="description"] {
-    grid-column: span 2;
+    gap: 5px;
   }
   .code-editor textarea { min-height: 280px; }
   .editor-action { align-items: center; flex-direction: row; }
@@ -5040,7 +5085,7 @@ td input:focus { border-color: var(--accent); background: var(--surface); outlin
   .form-intro { flex-direction: column; gap: 4px; }
   .object-editor { grid-template-columns: 1fr; }
   .form-field { grid-template-columns: minmax(90px, 120px) minmax(0, 1fr); }
-  .form-field.nested { grid-column: 1; grid-template-columns: 1fr; }
+  .form-field.nested { grid-column: 1 / -1; grid-template-columns: 1fr; }
   .array-item > .object-editor,
   .array-item > .array-editor { padding: 10px; }
 }
@@ -5191,6 +5236,80 @@ td input:focus { border-color: var(--accent); background: var(--surface); outlin
   .step-footer > div {
     width: 100%;
     justify-content: flex-end;
+  }
+}
+
+.ir-snapshot {
+  min-width: 0;
+}
+
+@container field-editor (max-width: 1080px) {
+  .record-list.compact-record-list > .array-item {
+    grid-template-columns: 1fr;
+  }
+
+  .record-list.compact-record-list > .array-item > .array-item-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .record-list.compact-record-list .array-item-actions {
+    width: auto;
+    flex-wrap: nowrap;
+  }
+
+  .field-record > .form-field {
+    min-width: 150px;
+    flex-basis: 170px;
+  }
+
+  .field-record > .form-field[data-field-key="description"] {
+    flex-basis: 240px;
+  }
+
+  .field-record > .form-field[data-field-key="required"] {
+    min-width: 88px;
+    flex-basis: 96px;
+  }
+
+  .field-record .object-editor,
+  .record-list.compact-record-list > .array-item > .object-editor:not(.field-record) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container field-editor (max-width: 760px) {
+  .field-record > .form-field {
+    min-width: 120px;
+    flex-basis: 140px;
+  }
+
+  .field-record > .form-field[data-field-key="description"] {
+    flex-basis: 200px;
+  }
+
+  .field-record .form-field.nested[data-field-key="subFields"] {
+    padding: 8px;
+  }
+}
+
+@container field-editor (max-width: 620px) {
+  .field-record .object-editor,
+  .record-list.compact-record-list > .array-item > .object-editor:not(.field-record) {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container field-editor (max-width: 480px) {
+  .field-record > .form-field,
+  .field-record > .form-field[data-field-key="description"],
+  .field-record > .form-field[data-field-key="required"] {
+    min-width: 0;
+    flex-basis: 100%;
   }
 }
 

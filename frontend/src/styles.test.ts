@@ -89,3 +89,22 @@ describe('compact workspace layout contracts', () => {
     expect(declarationBlockAfter(mobile, '.confirmation-workspace .workflow-steps li > button')).toContain('min-height: 38px')
   })
 })
+describe('field record layout contracts', () => {
+  it('wraps field records and gives nested sub-fields their own full-width block', () => {
+    const fieldRecord = exactDeclarationBlock('.field-record')
+    expect(fieldRecord).toContain('flex-wrap: wrap')
+    expect(fieldRecord).not.toContain('grid-template-columns:')
+    expect(exactDeclarationBlock('.field-record .form-field.nested[data-field-key="subFields"]')).toContain('flex: 1 1 100%')
+    expect(exactDeclarationBlock('.field-record .object-editor')).toContain('auto-fit')
+    expect(exactDeclarationBlock('.field-record > .form-field[data-field-key="description"]')).toContain('flex: 2 1 260px')
+  })
+
+  it('keeps overflowing editor content reachable and adapts to the editor width', () => {
+    const structuredEditor = declarationBlockAfter('.confirmation-main', '.structured-editor')
+    expect(structuredEditor).toContain('container-type: inline-size')
+    expect(structuredEditor).toContain('overflow-x: auto')
+    expect(styles).toContain('@container field-editor (max-width: 1080px)')
+    expect(styles).toContain('@container field-editor (max-width: 760px)')
+    expect(styles).toContain('@container field-editor (max-width: 480px)')
+  })
+})
