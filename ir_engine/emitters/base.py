@@ -93,12 +93,14 @@ class EmitterProfile:
 
     # -- Java annotations --------------------------------------------------
 
-    def dto_class_annotations(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    def dto_class_annotations(
+        self, message_format: str = "JSON", class_name: str = ""
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return (class-level annotations, required import statements)."""
         return (), ()
 
     def dto_field_annotations(
-        self, field_def: dict[str, Any]
+        self, field_def: dict[str, Any], message_format: str = "JSON"
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return (field-level annotations, required import statements)."""
         return (), ()

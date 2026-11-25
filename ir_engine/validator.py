@@ -1512,6 +1512,7 @@ def check_ir_landing(
                     / f"{base}ControllerTest.java"
                 )
         expected_files.add(impl_root / "web" / "GlobalExceptionHandler.java")
+        expected_files.add(impl_root / "utils" / "SensitiveLog.java")
         if any(
             str(field.get("name") or "").casefold() == "token"
             for table in ir["fieldTables"]

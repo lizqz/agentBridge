@@ -15,6 +15,7 @@ from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
 JACKSON_VERSION = "2.17.2"
 SPRING_WEB_VERSION = "5.3.39"
 HUTOOL_VERSION = "5.8.32"
+XSTREAM_VERSION = "1.4.20"
 # Spring Boot 2.7.x is the last Java 8 compatible train.
 SPRING_BOOT_VERSION = "2.7.18"
 
@@ -128,6 +129,48 @@ def _application_yaml(ir: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validation_annotations(
+    field_def: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    annotations: list[str] = []
+    imports: list[str] = []
+    type_info = field_def.get("type") or {}
+    target = str(type_info.get("targetType") or "").upper()
+    if field_def.get("required"):
+        if target == "STRING":
+            annotations.append("@NotBlank")
+            imports.append("javax.validation.constraints.NotBlank")
+        else:
+            annotations.append("@NotNull")
+            imports.append("javax.validation.constraints.NotNull")
+    length = type_info.get("length")
+    if target == "STRING" and isinstance(length, int) and length > 0:
+        annotations.append(f"@Size(max = {length})")
+        imports.append("javax.validation.constraints.Size")
+    hint = str(field_def.get("formatHint") or "")
+    patterns = {
+        "yyyy-MM-dd HH:mm:ss": r"^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+        "yyyyMMddHHmmssSSS": r"^\\d{17}$",
+        "yyyy-MM-dd": r"^\\d{4}-\\d{2}-\\d{2}$",
+        "yyyyMMdd": r"^\\d{8}$",
+    }
+    regex = next((value for key, value in patterns.items() if key in hint), None)
+    if regex:
+        annotations.append(f'@Pattern(regexp = "{regex}")')
+        imports.append("javax.validation.constraints.Pattern")
+    note = str(field_def.get("note") or "")
+    numeric = target in {"INTEGER", "LONG", "DECIMAL"}
+    maximum = re.search(r"最大值为\s*(\d+)", note)
+    if numeric and maximum:
+        annotations.append(f"@Max({maximum.group(1)})")
+        imports.append("javax.validation.constraints.Max")
+    minimum = re.search(r"最小值为\s*(\d+)", note)
+    if numeric and minimum:
+        annotations.append(f"@Min({minimum.group(1)})")
+        imports.append("javax.validation.constraints.Min")
+    return annotations, imports
+
+
 class SpringBootProfile(EmitterProfile):
     def __init__(self) -> None:
         # dataclass 字段必须通过 __init__ 赋值；子类类属性会被实例字段默认值遮蔽。
@@ -185,7 +228,7 @@ class SpringBootProfile(EmitterProfile):
         ir: dict[str, Any] | None = None,
     ) -> str:
         if module_key == "api":
-            return (
+            dependencies = (
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
                 "            <artifactId>jackson-annotations</artifactId>\n"
@@ -195,15 +238,45 @@ class SpringBootProfile(EmitterProfile):
                 "            <artifactId>validation-api</artifactId>\n"
                 "        </dependency>"
             )
+            formats = {
+                str(item.get("messageFormat") or "JSON").upper()
+                for item in (ir or {}).get("communications") or []
+                if isinstance(item, dict)
+            }
+            if "XML" in formats:
+                dependencies += (
+                    "\n        <dependency>\n"
+                    "            <groupId>com.thoughtworks.xstream</groupId>\n"
+                    "            <artifactId>xstream</artifactId>\n"
+                    f"            <version>{XSTREAM_VERSION}</version>\n"
+                    "        </dependency>"
+                )
+            return dependencies
         if module_key == "impl":
             dependencies = (
                 "        <dependency>\n"
                 "            <groupId>org.springframework.boot</groupId>\n"
                 "            <artifactId>spring-boot-starter-web</artifactId>\n"
+                "            <exclusions>\n"
+                "                <exclusion>\n"
+                "                    <groupId>org.springframework.boot</groupId>\n"
+                "                    <artifactId>spring-boot-starter-logging</artifactId>\n"
+                "                </exclusion>\n"
+                "            </exclusions>\n"
                 "        </dependency>\n"
                 "        <dependency>\n"
                 "            <groupId>org.springframework.boot</groupId>\n"
                 "            <artifactId>spring-boot-starter-validation</artifactId>\n"
+                "            <exclusions>\n"
+                "                <exclusion>\n"
+                "                    <groupId>org.springframework.boot</groupId>\n"
+                "                    <artifactId>spring-boot-starter-logging</artifactId>\n"
+                "                </exclusion>\n"
+                "            </exclusions>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter-log4j2</artifactId>\n"
                 "        </dependency>\n"
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
@@ -217,6 +290,12 @@ class SpringBootProfile(EmitterProfile):
                 "            <groupId>org.springframework.boot</groupId>\n"
                 "            <artifactId>spring-boot-starter-test</artifactId>\n"
                 "            <scope>test</scope>\n"
+                "            <exclusions>\n"
+                "                <exclusion>\n"
+                "                    <groupId>org.springframework.boot</groupId>\n"
+                "                    <artifactId>spring-boot-starter-logging</artifactId>\n"
+                "                </exclusion>\n"
+                "            </exclusions>\n"
                 "        </dependency>"
             )
             policies = ((ir or {}).get("cryptography") or {}).get("policies") or []
@@ -267,53 +346,38 @@ class SpringBootProfile(EmitterProfile):
 
     # -- Java annotations --------------------------------------------------
 
-    def dto_class_annotations(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    def dto_class_annotations(
+        self, message_format: str = "JSON", class_name: str = ""
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if str(message_format or "JSON").upper() == "XML":
+            alias = class_name or "Request"
+            return (
+                (f'@XStreamAlias("{alias}")',),
+                ("com.thoughtworks.xstream.annotations.XStreamAlias",),
+            )
         return (
             ("@JsonIgnoreProperties(ignoreUnknown = true)",),
             ("com.fasterxml.jackson.annotation.JsonIgnoreProperties",),
         )
 
     def dto_field_annotations(
-        self, field_def: dict[str, Any]
+        self, field_def: dict[str, Any], message_format: str = "JSON"
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         name = field_def["name"]
-        required = "true" if field_def.get("required") else "false"
-        annotations = [f'@JsonProperty(value = "{name}", required = {required})']
-        imports = ["com.fasterxml.jackson.annotation.JsonProperty"]
-        type_info = field_def.get("type") or {}
-        target = str(type_info.get("targetType") or "").upper()
-        if field_def.get("required"):
-            if target == "STRING":
-                annotations.append("@NotBlank")
-                imports.append("javax.validation.constraints.NotBlank")
-            else:
-                annotations.append("@NotNull")
-                imports.append("javax.validation.constraints.NotNull")
-        length = type_info.get("length")
-        if target == "STRING" and isinstance(length, int) and length > 0:
-            annotations.append(f"@Size(max = {length})")
-            imports.append("javax.validation.constraints.Size")
-        hint = str(field_def.get("formatHint") or "")
-        patterns = {
-            "yyyy-MM-dd HH:mm:ss": r"^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
-            "yyyyMMddHHmmssSSS": r"^\\d{17}$",
-            "yyyy-MM-dd": r"^\\d{4}-\\d{2}-\\d{2}$",
-            "yyyyMMdd": r"^\\d{8}$",
-        }
-        regex = next((value for key, value in patterns.items() if key in hint), None)
-        if regex:
-            annotations.append(f'@Pattern(regexp = "{regex}")')
-            imports.append("javax.validation.constraints.Pattern")
-        note = str(field_def.get("note") or "")
-        numeric = target in {"INTEGER", "LONG", "DECIMAL"}
-        maximum = re.search(r"最大值为\s*(\d+)", note)
-        if numeric and maximum:
-            annotations.append(f"@Max({maximum.group(1)})")
-            imports.append("javax.validation.constraints.Max")
-        minimum = re.search(r"最小值为\s*(\d+)", note)
-        if numeric and minimum:
-            annotations.append(f"@Min({minimum.group(1)})")
-            imports.append("javax.validation.constraints.Min")
+        if str(message_format or "JSON").upper() == "XML":
+            annotations = [f'@XStreamAlias("{name}")']
+            imports = ["com.thoughtworks.xstream.annotations.XStreamAlias"]
+        else:
+            required = "true" if field_def.get("required") else "false"
+            annotations = [
+                f'@JsonProperty(value = "{name}", required = {required})'
+            ]
+            imports = ["com.fasterxml.jackson.annotation.JsonProperty"]
+        validation_annotations, validation_imports = _validation_annotations(
+            field_def
+        )
+        annotations.extend(validation_annotations)
+        imports.extend(validation_imports)
         return tuple(annotations), tuple(imports)
 
     def entry_annotations(

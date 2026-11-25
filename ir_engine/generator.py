@@ -280,6 +280,7 @@ def _render_dto(
     class_name: str,
     base_class_name: str,
     fields: list[dict[str, Any]],
+    message_format: str = "JSON",
     _depth: int = 0,
     nested_outputs: dict[str, str] | None = None,
 ) -> str:
@@ -338,10 +339,10 @@ def _render_dto(
     imports.update(_collect_type_imports(fields))
     if _depth == 0:  # only top-level extends base class
         imports.add(f"{base_package}.{package_suffix}.base.{base_class_name}")
-        class_annotations, class_imports = profile.dto_class_annotations()
-        imports.update(class_imports)
-    else:
-        class_annotations, class_imports = (), ()
+    class_annotations, class_imports = profile.dto_class_annotations(
+        message_format, class_name=class_name
+    )
+    imports.update(class_imports)
     field_rows: list[dict[str, Any]] = []
 
     for field in fields:
@@ -349,11 +350,10 @@ def _render_dto(
             field, nested_types=nested_types, owner_class=class_name
         )
         imports.update(type_imports)
-        annotations: list[str] = []
-        annotation_imports: set[str] = set()
-        if _depth == 0:
-            annotations, annotation_imports = profile.dto_field_annotations(field)
-            imports.update(annotation_imports)
+        annotations, annotation_imports = profile.dto_field_annotations(
+            field, message_format
+        )
+        imports.update(annotation_imports)
         name = field["name"]
         accessor = upper_first(name)
         declarations.append(_field_javadoc(field))
@@ -387,6 +387,7 @@ def _render_dto(
                 class_name=inner_name,
                 base_class_name="",
                 fields=sf,
+                message_format=message_format,
                 _depth=_depth + 1,
                 nested_outputs=nested_outputs,
             )
@@ -417,6 +418,7 @@ def _render_dto(
             "package": f"{base_package}.{package_suffix}",
             "imports": import_block,
             "class_name": class_name,
+            "class_annotations": "\n".join(class_annotations),
             "fields": "\n".join(declarations).rstrip(),
             "methods": "\n".join(methods).rstrip(),
         },
@@ -440,6 +442,25 @@ def _extract_class_body(source: str) -> str:
     # Also strip the import block and blank lines before the class
     # Actually we only want the member declarations and methods
     return "\n".join(body_lines).strip()
+
+
+def _transaction_message_format(
+    ir: dict[str, Any], transaction_code: str
+) -> str:
+    for item in ir.get("communications") or []:
+        if not isinstance(item, dict):
+            continue
+        codes = item.get("transactionCodes")
+        if isinstance(codes, list):
+            matches = transaction_code in codes
+        else:
+            matches = item.get("transactionCode") == transaction_code
+        if not matches:
+            continue
+        value = str(item.get("messageFormat") or "").upper()
+        if value in {"JSON", "XML"}:
+            return value
+    return "JSON"
 
 
 def _write_api_module(ctx: GenerationContext) -> None:
@@ -468,6 +489,9 @@ def _write_api_module(ctx: GenerationContext) -> None:
     for artifact in artifacts:
         contract_artifacts[artifact["apiContract"]].append(artifact)
         table = field_by_tx[artifact["transactionCode"]]
+        message_format = _transaction_message_format(
+            ctx.ir, artifact["transactionCode"]
+        )
         request_path = java_root / "in" / f"{artifact['requestClassName']}.java"
         response_path = java_root / "out" / f"{artifact['responseClassName']}.java"
         request_nested: dict[str, str] = {}
@@ -479,6 +503,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             artifact["requestClassName"],
             "BaseRequest",
             table["requestFields"],
+            message_format,
             nested_outputs=request_nested,
         )
         ctx.writer.write(request_path, request_source)
@@ -494,6 +519,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             artifact["responseClassName"],
             "BaseResponse",
             table["responseFields"],
+            message_format,
             nested_outputs=response_nested,
         )
         ctx.writer.write(response_path, response_source)
@@ -623,6 +649,60 @@ def _error_field_names(ctx: GenerationContext) -> tuple[str, str]:
     return status or "code", message or "message"
 
 
+_INTERACT_STATUS_NAMES = {
+    *_ERROR_STATUS_NAMES,
+    "responsecode",
+    "respcode",
+    "returnstatus",
+    "errorno",
+}
+_INTERACT_MESSAGE_NAMES = {
+    *_ERROR_MESSAGE_NAMES,
+    "responsemessage",
+    "respmsg",
+    "returnmessage",
+}
+_INTERACT_STATUS_HINTS = ("状态码", "返回码", "返回代码", "响应码", "状态")
+_INTERACT_MESSAGE_HINTS = ("响应说明", "返回信息", "错误信息", "错误描述", "说明", "信息")
+
+
+def _interact_error_field(
+    fields: list[dict[str, Any]],
+    names: set[str],
+    hints: tuple[str, ...],
+) -> dict[str, Any] | None:
+    for field in fields or []:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("name") or "")
+        description = str(field.get("description") or "")
+        if name.casefold() in names or any(hint in description for hint in hints):
+            return field
+    return None
+
+
+def _error_assignments(
+    status_field: dict[str, Any] | None,
+    message_field: dict[str, Any] | None,
+    code_expression: str,
+    message_expression: str,
+) -> str:
+    lines: list[str] = []
+    if status_field is not None:
+        target = str((status_field.get("type") or {}).get("targetType") or "").upper()
+        if target == "STRING":
+            lines.append(
+                f"            response.set{upper_first(status_field['name'])}({code_expression});"
+            )
+    if message_field is not None:
+        target = str((message_field.get("type") or {}).get("targetType") or "").upper()
+        if target == "STRING":
+            lines.append(
+                f"            response.set{upper_first(message_field['name'])}({message_expression});"
+            )
+    return "\n".join(lines)
+
+
 def _write_service_infrastructure(
     ctx: GenerationContext, java_root: Path, base_package: str
 ) -> None:
@@ -654,6 +734,13 @@ def _write_service_infrastructure(
             },
         ),
     )
+    ctx.writer.write(
+        java_root / "utils" / "SensitiveLog.java",
+        ctx.engine.render(
+            "utils_SensitiveLog.java.tpl",
+            {"package": f"{base_package}.utils"},
+        ),
+    )
 
 
 def _write_impl_transactions(ctx: GenerationContext) -> None:
@@ -663,6 +750,9 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
     base_package = project["basePackage"]
     java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
     transactions = {item["transactionCode"]: item for item in ctx.ir["transactions"]}
+    field_by_tx = {
+        item["transactionCode"]: item for item in ctx.ir["fieldTables"]
+    }
     communications = {
         tx: binding
         for binding in ctx.ir["communications"]
@@ -788,6 +878,16 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
             ctx.engine.render(ctx.profile.template("manager"), manager_values),
             merge=True,
         )
+        response_status = _interact_error_field(
+            field_by_tx[tx]["responseFields"],
+            _INTERACT_STATUS_NAMES,
+            _INTERACT_STATUS_HINTS,
+        )
+        response_message = _interact_error_field(
+            field_by_tx[tx]["responseFields"],
+            _INTERACT_MESSAGE_NAMES,
+            _INTERACT_MESSAGE_HINTS,
+        )
         ctx.writer.write(
             interact_path,
             ctx.engine.render(
@@ -802,6 +902,19 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                     "request_class": artifact["requestClassName"],
                     "response_class": artifact["responseClassName"],
                     "api_method": artifact["apiMethodName"],
+                    "transaction_code_java": java_string(tx),
+                    "business_error_assignments": _error_assignments(
+                        response_status,
+                        response_message,
+                        "error.getErrorCode().getCode()",
+                        "error.getMessage()",
+                    ),
+                    "system_error_assignments": _error_assignments(
+                        response_status,
+                        response_message,
+                        "ErrorCode.SYSTEM_ERROR.getCode()",
+                        "ErrorCode.SYSTEM_ERROR.getMessage()",
+                    ),
                 },
             ),
         )
@@ -1142,9 +1255,30 @@ adapter.socket.enabled=${ADAPTER_SOCKET_ENABLED:false}
 _LOG4J2_CONTENT = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <Configuration status="WARN">
-    <!-- TODO(接入): 按行内日志规范配置 Appender、脱敏和归档策略。 -->
-    <Appenders/>
-    <Loggers/>
+    <Properties>
+        <Property name="LOG_PATH">${sys:LOG_PATH:-logs}</Property>
+        <Property name="LOG_PATTERN">%d{yyyy-MM-dd HH:mm:ss.SSS} [%t] %-5level %logger{36} - %msg%n</Property>
+    </Properties>
+    <Appenders>
+        <Console name="Console" target="SYSTEM_OUT">
+            <PatternLayout pattern="${LOG_PATTERN}"/>
+        </Console>
+        <RollingFile name="RollingFile" fileName="${LOG_PATH}/adapter.log"
+                     filePattern="${LOG_PATH}/adapter-%d{yyyy-MM-dd}-%i.log.gz">
+            <PatternLayout pattern="${LOG_PATTERN}"/>
+            <Policies>
+                <TimeBasedTriggeringPolicy/>
+                <SizeBasedTriggeringPolicy size="20 MB"/>
+            </Policies>
+            <DefaultRolloverStrategy max="10"/>
+        </RollingFile>
+    </Appenders>
+    <Loggers>
+        <Root level="INFO">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="RollingFile"/>
+        </Root>
+    </Loggers>
 </Configuration>
 """
 

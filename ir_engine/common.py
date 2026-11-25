@@ -134,7 +134,7 @@ def require_java_field_names(ir: dict[str, Any]) -> None:
 
 def java_string(value: str) -> str:
     """Return a Java-safe quoted string using JSON-compatible escapes."""
-    return json.dumps(value, ensure_ascii=True)
+    return json.dumps(value, ensure_ascii=False)
 
 
 def java_comment(value: str) -> str:
