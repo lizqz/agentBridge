@@ -81,6 +81,64 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             self.assertIn("Spring Boot", readme)
             self.assertIn("java -jar", readme)
 
+    def test_ciphertext_encoding_default_is_yaml_safe(self) -> None:
+        from ir_engine.emitters.spring_boot import (
+            _application_yaml,
+            _ciphertext_encoding_default,
+        )
+
+        self.assertEqual(
+            "TBD_GETTOKEN_CIPHERTEXT_ENCODING",
+            _ciphertext_encoding_default(
+                {
+                    "referenceName": "TBD_GETTOKEN_CIPHERTEXT_ENCODING",
+                    "referenceType": "DEPLOYMENT_PLACEHOLDER",
+                }
+            ),
+        )
+        self.assertEqual("HEX", _ciphertext_encoding_default({"bad": "x"}))
+        self.assertEqual("HEX", _ciphertext_encoding_default({"referenceName": "a b"}))
+        self.assertEqual("BASE64", _ciphertext_encoding_default("base64"))
+        self.assertEqual("HEX", _ciphertext_encoding_default("OTHER"))
+
+        rendered = _application_yaml(
+            {
+                "communications": [
+                    {
+                        "entryType": "HTTP",
+                        "messageFormat": "JSON",
+                        "characterEncoding": "UTF-8",
+                    }
+                ],
+                "cryptography": {
+                    "policies": [
+                        {
+                            "schemeId": "STATIC_SM4_ECB",
+                            "ciphertextEncoding": {
+                                "referenceName": "TBD_GETTOKEN_CIPHERTEXT_ENCODING",
+                                "referenceType": "DEPLOYMENT_PLACEHOLDER",
+                            },
+                        }
+                    ]
+                },
+                "fieldTables": [],
+            }
+        )
+        self.assertIn(
+            'ciphertext-encoding: "${ADAPTER_CIPHERTEXT_ENCODING:'
+            'TBD_GETTOKEN_CIPHERTEXT_ENCODING}"',
+            rendered,
+        )
+        self.assertNotIn("'referenceName'", rendered)
+        encoding_line = next(
+            line for line in rendered.splitlines() if "ciphertext-encoding" in line
+        )
+        self.assertRegex(
+            encoding_line,
+            r'^    ciphertext-encoding: "\$\{ADAPTER_CIPHERTEXT_ENCODING:'
+            r'[A-Za-z0-9_.\-/]+\}"$',
+        )
+
     def test_socket_construct_template_uses_spring_beans(self) -> None:
         engine = TemplateEngine(profile_subdir="spring-boot")
         rendered = engine.render(

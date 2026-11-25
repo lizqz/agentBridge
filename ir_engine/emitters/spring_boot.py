@@ -20,6 +20,25 @@ XSTREAM_VERSION = "1.4.20"
 SPRING_BOOT_VERSION = "2.7.18"
 
 
+_CIPHERTEXT_ENCODINGS = ("HEX", "BASE64")
+_SAFE_REFERENCE_NAME = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
+def _ciphertext_encoding_default(value: Any) -> str:
+    """Return a YAML- and placeholder-safe default for ``ciphertext-encoding``.
+
+    IR may carry a deployment reference object instead of a plain enum. The old
+    code interpolated ``str(dict)`` into a plain YAML scalar, whose ``": "``
+    breaks snakeyaml before Spring even starts. Only plain enum values or
+    reference names made of safe characters may reach ``application.yml``.
+    """
+    if isinstance(value, dict):
+        name = str(value.get("referenceName") or "").strip()
+        return name if _SAFE_REFERENCE_NAME.match(name) else "HEX"
+    text = str(value or "").strip().upper()
+    return text if text in _CIPHERTEXT_ENCODINGS else "HEX"
+
+
 def _application_yaml(ir: dict[str, Any]) -> str:
     """Render ``application.yml`` from the confirmed IR.
 
@@ -64,12 +83,16 @@ def _application_yaml(ir: dict[str, Any]) -> str:
         for policy in policies
         if isinstance(policy, dict)
     }
-    encodings = sorted(
-        str(policy.get("ciphertextEncoding"))
+    ciphertext_encodings = [
+        policy.get("ciphertextEncoding")
         for policy in policies
         if isinstance(policy, dict) and policy.get("ciphertextEncoding")
+    ]
+    ciphertext_encoding = (
+        _ciphertext_encoding_default(ciphertext_encodings[0])
+        if ciphertext_encodings
+        else "HEX"
     )
-    ciphertext_encoding = encodings[0] if encodings else None
 
     lines = [
         "server:",
@@ -89,14 +112,14 @@ def _application_yaml(ir: dict[str, Any]) -> str:
         lines += [
             "  crypto:",
             "    scheme: STATIC_SM4_ECB",
-            f"    ciphertext-encoding: ${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding or 'HEX'}}}",
+            f'    ciphertext-encoding: "${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding}}}"',
             "    static-sm4-key: ${ADAPTER_SM4_USER_KEY:}",
         ]
     elif "ENVELOPE_SM2_SM4" in schemes:
         lines += [
             "  crypto:",
             "    scheme: ENVELOPE_SM2_SM4",
-            f"    ciphertext-encoding: ${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding or 'HEX'}}}",
+            f'    ciphertext-encoding: "${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding}}}"',
             "    peer-public-key: ${ADAPTER_SM2_PEER_PUBLIC_KEY:}",
             "    self-private-key: ${ADAPTER_SM2_SELF_PRIVATE_KEY:}",
         ]
