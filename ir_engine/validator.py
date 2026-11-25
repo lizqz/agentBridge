@@ -934,19 +934,58 @@ def _parse_unified_code_enum(
                 metadata = [item for item in loaded if isinstance(item, dict)]
         except json.JSONDecodeError:
             metadata = []
-    entry_re = re.compile(
-        rf"^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
-        rf"({JAVA_STRING_PATTERN})\s*,\s*({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
+    values: list[dict[str, str]] = []
+    enum_blocks = list(
+        re.finditer(
+            r"^ {4}public enum ([A-Za-z_$][A-Za-z0-9_$]*) \{",
+            source,
+            re.MULTILINE,
+        )
+    )
+    dimension_re = re.compile(
+        rf"public static final String DIMENSION\s*=\s*({JAVA_STRING_PATTERN})\s*;"
+    )
+    value_re = re.compile(
+        rf"^ {{8}}[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+        rf"({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
         re.MULTILINE,
     )
-    values = [
-        {
-            "dimension": _decode_java_string(match.group(1)),
-            "code": _decode_java_string(match.group(2)),
-            "meaning": _decode_java_string(match.group(3)),
-        }
-        for match in entry_re.finditer(source)
-    ]
+    for position, match in enumerate(enum_blocks):
+        start = match.end()
+        end = (
+            enum_blocks[position + 1].start()
+            if position + 1 < len(enum_blocks)
+            else len(source)
+        )
+        block = source[start:end]
+        dimension_match = dimension_re.search(block)
+        dimension = (
+            _decode_java_string(dimension_match.group(1))
+            if dimension_match
+            else match.group(1)
+        )
+        values.extend(
+            {
+                "dimension": dimension,
+                "code": _decode_java_string(value_match.group(1)),
+                "meaning": _decode_java_string(value_match.group(2)),
+            }
+            for value_match in value_re.finditer(block)
+        )
+    if not enum_blocks:
+        legacy_re = re.compile(
+            rf"^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+            rf"({JAVA_STRING_PATTERN})\s*,\s*({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
+            re.MULTILINE,
+        )
+        values = [
+            {
+                "dimension": _decode_java_string(legacy_match.group(1)),
+                "code": _decode_java_string(legacy_match.group(2)),
+                "meaning": _decode_java_string(legacy_match.group(3)),
+            }
+            for legacy_match in legacy_re.finditer(source)
+        ]
     return metadata, values
 
 

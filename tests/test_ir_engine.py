@@ -261,8 +261,10 @@ class IrTemplateEngineTests(unittest.TestCase):
         )
         enum_path = next(project.rglob("GeneratedCodeEnum.java"))
         source = enum_path.read_text(encoding="utf-8")
-        self.assertIn('CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"', source)
-        self.assertIn('CATEGORY_TYPE_CODE_01("CATEGORY_TYPE", "01"', source)
+        self.assertIn("public enum CategoryTypeSource {", source)
+        self.assertIn("public enum CategoryTypeTarget {", source)
+        self.assertIn('CODE_A("A"', source)
+        self.assertIn('CODE_01("01"', source)
         self.assertFalse(list(project.rglob("CategorySourceCode.java")))
         self.assertFalse(list(project.rglob("CategoryTargetCode.java")))
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
@@ -512,8 +514,8 @@ class IrTemplateEngineTests(unittest.TestCase):
         source = code_enum.read_text(encoding="utf-8")
         code_enum.write_text(
             source.replace(
-                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"',
-                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "X"',
+                'CODE_A("A"',
+                'CODE_A("X"',
             ),
             encoding="utf-8",
         )

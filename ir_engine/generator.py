@@ -52,7 +52,7 @@ from ir_engine.common import (
     write_text,
 )
 from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
-from ir_engine.naming import code_constant
+from ir_engine.code_enum import render_code_enum_source
 from ir_engine.rendering import (
 
     accessor_lines,
@@ -1172,36 +1172,13 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         referenced_code_tables(ctx.ir), key=lambda item: item["codeSetId"]
     )
     if code_tables:
-        enum_constants: set[str] = set()
-        enum_entries: list[str] = []
-        value_count = sum(len(table["values"]) for table in code_tables)
-        index = 0
-        for table in code_tables:
-            for value in table["values"]:
-                index += 1
-                suffix = "," if index < value_count else ";"
-                constant = code_constant(
-                    table["dimensionName"],
-                    value["code"],
-                    value["meaning"],
-                    enum_constants,
-                )
-                enum_entries.append(
-                    f"    {constant}({java_string(table['dimensionName'])}, "
-                    f"{java_string(value['code'])}, "
-                    f"{java_string(value['meaning'])}){suffix}"
-                )
         enum_path = java_root / "constant" / "GeneratedCodeEnum.java"
         ctx.writer.write(
             enum_path,
-            ctx.engine.render(
-                "code-enum.java.tpl",
-                {
-                    "package": f"{base_package}.constant",
-                    "class_name": "GeneratedCodeEnum",
-                    "entries": "\n".join(enum_entries),
-
-                },
+            render_code_enum_source(
+                code_tables,
+                package=f"{base_package}.constant",
+                engine=ctx.engine,
             ),
         )
         for table in code_tables:

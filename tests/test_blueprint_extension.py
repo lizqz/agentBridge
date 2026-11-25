@@ -42,7 +42,7 @@ class BlueprintExtensionTests(unittest.TestCase):
                 fixture["project"], fixture["ir"], fixture["blueprint"]
             )
 
-            self.assertEqual(7, len(manifest["changes"]))
+            self.assertEqual(8, len(manifest["changes"]))
             self.assertTrue(
                 all(item["operation"] == "ADD" for item in manifest["changes"])
             )
@@ -50,6 +50,18 @@ class BlueprintExtensionTests(unittest.TestCase):
             self.assertEqual(5, report["summary"]["passed"])
             self.assertEqual("javac", report["checks"][-1]["details"]["tool"])
             self.assertEqual(original_hashes, _file_hashes(GJJ_PROJECT))
+
+            code_enum = (
+                fixture["project"]
+                / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
+                / "constant/GeneratedCodeEnum.java"
+            )
+            self.assertTrue(code_enum.is_file())
+            code_enum_source = code_enum.read_text(encoding="utf-8")
+            self.assertIn("public final class GeneratedCodeEnum {", code_enum_source)
+            self.assertIn("public enum CategoryTypeSource {", code_enum_source)
+            self.assertIn('CODE_A("A"', code_enum_source)
+            self.assertFalse(manifest["skippedArtifacts"])
 
             request = (
                 fixture["project"]
@@ -74,6 +86,38 @@ class BlueprintExtensionTests(unittest.TestCase):
             self.assertIn(
                 "loanRepayment(", transaction_api.read_text(encoding="utf-8")
             )
+
+    def test_existing_code_enum_is_left_untouched(self):
+        with tempfile.TemporaryDirectory(prefix="blueprint-enum-skip-") as temporary:
+            fixture = _fixture(Path(temporary))
+            code_enum = (
+                fixture["project"]
+                / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
+                / "constant/GeneratedCodeEnum.java"
+            )
+            code_enum.parent.mkdir(parents=True, exist_ok=True)
+            code_enum.write_text("// legacy enum\n", encoding="utf-8")
+            before = code_enum.read_bytes()
+
+            manifest = extend_project_copy(
+                fixture["project"], fixture["ir"], fixture["blueprint"]
+            )
+            report = validate_blueprint_extension(
+                fixture["project"],
+                fixture["ir"],
+                fixture["blueprint"],
+                compile_project=False,
+            )
+
+            self.assertEqual(7, len(manifest["changes"]))
+            self.assertEqual(1, len(manifest["skippedArtifacts"]))
+            self.assertEqual(before, code_enum.read_bytes())
+            warnings = [
+                item["id"]
+                for item in report["checks"]
+                if item.get("status") == "warning"
+            ]
+            self.assertIn("existing_code_enum_untouched", warnings)
 
     def test_role_level_annotations_reach_blueprint_and_sources(self):
         annotation = "org.springframework.web.bind.annotation.RestController"

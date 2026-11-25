@@ -58,6 +58,18 @@ def meaning_slug(meaning: str) -> str | None:
     return None
 
 
+def _dedupe(base: str, used: set[str] | None) -> str:
+    if used is None:
+        return base
+    name = base
+    index = 2
+    while name in used:
+        name = f"{base}_{index}"
+        index += 1
+    used.add(name)
+    return name
+
+
 def code_constant(
     dimension: str,
     code: str,
@@ -75,12 +87,31 @@ def code_constant(
         base = "VALUE"
     if base[0].isdigit():
         base = "C_" + base
-    if used is None:
-        return base
-    name = base
-    index = 2
-    while name in used:
-        name = f"{base}_{index}"
-        index += 1
-    used.add(name)
+    return _dedupe(base, used)
+
+
+def value_constant(
+    meaning: str,
+    code: str,
+    used: set[str] | None = None,
+) -> str:
+    """Build an enum-value constant name inside a single dimension group."""
+    slug = meaning_slug(meaning)
+    base = slug if slug else f"CODE_{code}"
+    base = _NON_NAME_RE.sub("_", base).strip("_").upper()
+    if not base:
+        base = "VALUE"
+    if base[0].isdigit():
+        base = "C_" + base
+    return _dedupe(base, used)
+
+
+def pascal_identifier(value: str) -> str:
+    """Convert an IR identifier such as ``QUERY_STATUS`` to ``QueryStatus``."""
+    tokens = [token for token in _NON_NAME_RE.split(str(value or "")) if token]
+    name = "".join(token[:1].upper() + token[1:].lower() for token in tokens)
+    if not name:
+        name = "CodeSet"
+    if name[0].isdigit():
+        name = "Code" + name
     return name
