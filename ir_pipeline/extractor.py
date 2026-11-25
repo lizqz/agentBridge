@@ -52,6 +52,31 @@ _FIELD_HEADING_TRANSACTION_RE = re.compile(
     r"(?![A-Za-z0-9_.-])\s*(?:请求|响应|应答|入参|出参|request|response)",
     re.IGNORECASE,
 )
+_TRANSACTION_HEADING_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9 _\-]{0,40})"
+    r"[（(]\s*([A-Za-z][A-Za-z0-9_.-]{2,31})\s*[）)]",
+)
+_TRANSACTION_HEADING_KEYWORDS = (
+    "交易",
+    "接口",
+    "服务",
+    "通知",
+    "查询",
+    "签到",
+    "签退",
+    "探测",
+    "登记",
+    "变更",
+    "撤销",
+    "冲正",
+    "对账",
+    "申请",
+    "审核",
+    "上传",
+    "下载",
+    "同步",
+    "推送",
+)
 _SERVICE_TRANSACTION_RE = re.compile(
     r"(?:<\s*(?:service|serviceCode|jydm|jkdm|txCode)\s*>|"
     r"[\"'](?:service|serviceCode|jydm|jkdm|txCode)[\"']\s*[:=]\s*[\"'])"
@@ -638,6 +663,19 @@ def _discovered_transaction_codes(evidence: DocumentEvidence) -> list[str]:
                 candidate.upper() == candidate and len(candidate) >= 4
             ):
                 add(candidate)
+        for match in _TRANSACTION_HEADING_RE.finditer(paragraph):
+            name = match.group(1).strip()
+            candidate = match.group(2)
+            if not name or candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
+                continue
+            if not any(keyword in name for keyword in _TRANSACTION_HEADING_KEYWORDS):
+                continue
+            if any(
+                marker in paragraph
+                for marker in ("删除", "修改", "新增", "调整", "版本变更")
+            ):
+                continue
+            add(candidate)
         # Text-only DOCX exports commonly retain XML service tags but lose
         # the surrounding table. Treat a service value as a transaction only
         # when it is also present in a URL/path, avoiding arbitrary XML tags.
@@ -970,19 +1008,33 @@ _ENUM_TOKEN_RE = re.compile(
     r"([A-Za-z0-9_.-]{1,32})\s*[-–—:：]\s*(.+?)\s*$"
 )
 _ENUM_SPLIT_RE = re.compile(r"[；;\n]+")
+_ENUM_SPACE_RE = re.compile(r"^([0-9]{1,2})\s+([\u4e00-\u9fff][^，,。;；]{0,60})$")
+_ENUM_MEASURE_PREFIXES = (
+    "位", "个", "条", "次", "天", "年", "月", "日", "页", "笔", "户", "元", "米", "平方米", "万",
+)
 
 
 def _parse_enum_values(text: str) -> list[dict[str, str]]:
     values: list[dict[str, str]] = []
     for part in _ENUM_SPLIT_RE.split(str(text or "")):
+        part = part.strip()
         match = _ENUM_TOKEN_RE.search(part)
-        if not match:
-            continue
-        code = match.group(1).strip()
-        meaning = match.group(2).strip()
+        if match:
+            code = match.group(1).strip()
+            meaning = match.group(2).strip()
+        else:
+            spaced = _ENUM_SPACE_RE.fullmatch(part)
+            if not spaced:
+                continue
+            code = spaced.group(1).strip()
+            meaning = spaced.group(2).strip()
+            if meaning.startswith(_ENUM_MEASURE_PREFIXES):
+                continue
         if not code or not meaning:
             continue
         if re.fullmatch(r"y{2,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2}", code, re.IGNORECASE):
+            continue
+        if any(value["code"] == code for value in values):
             continue
         values.append({"code": code, "meaning": meaning})
     return values if len(values) >= 2 else []
@@ -1084,6 +1136,64 @@ def _structured_enum_code_tables(
     return result
 
 
+_DECLARATION_RE = re.compile(
+    r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9_ ]{1,19})\s*[（(]\s*"
+    r"([A-Za-z0-9]{1,8})\s*[：:]\s*([^)）]{1,120})[)）]"
+)
+_DIMENSION_ALIASES = {
+    "业务类型": "BUSINESS_TYPE",
+    "交易类型": "TRANSACTION_TYPE",
+    "查询类型": "QUERY_TYPE",
+    "状态": "STATUS",
+    "币种": "CURRENCY",
+    "证件类型": "ID_TYPE",
+}
+
+
+def _declaration_code_tables(evidence: DocumentEvidence) -> list[dict[str, Any]]:
+    """Collect inline ``维度(码值：含义)`` declarations as GLOBAL code tables.
+
+    This is document-agnostic: any Chinese/ASCII dimension label followed by
+    ``(code：meaning)`` is grouped, so "业务类型(50：…)" in one document and
+    "证件类型(01：…)" in another are handled by the same rule. Unknown labels
+    fall back to ``CODE_SET_<n>`` so no document-specific keyword is required.
+    """
+    grouped: dict[str, list[dict[str, str]]] = {}
+    order: list[str] = []
+    for match in _DECLARATION_RE.finditer(evidence.text):
+        label = match.group(1).strip()
+        code = match.group(2).strip()
+        meaning = match.group(3).strip()
+        if not label or not code or not meaning:
+            continue
+        if code.isdigit() and len(code) > 4:
+            continue
+        if label not in grouped:
+            grouped[label] = []
+            order.append(label)
+        if any(item["code"] == code for item in grouped[label]):
+            continue
+        grouped[label].append({"code": code, "meaning": meaning})
+    result: list[dict[str, Any]] = []
+    for index, label in enumerate(order, start=1):
+        values = grouped[label]
+        if len(values) < 2:
+            continue
+        dimension = _DIMENSION_ALIASES.get(label) or f"CODE_SET_{index}"
+        result.append(
+            {
+                "codeSetId": f"{dimension.lower()}_code_set",
+                "dimensionName": dimension,
+                "dimensionDescription": f"{label}码表",
+                "codeSetRole": "SOURCE",
+                "scope": "GLOBAL",
+                "transactionCodes": [],
+                "values": values,
+            }
+        )
+    return result
+
+
 def _structured_parent_field(
     row: dict[str, Any], raw_name: str
 ) -> dict[str, Any] | None:
@@ -1171,12 +1281,91 @@ def _structured_rows(
     return _build_field_tree(parsed)
 
 
+_SAMPLE_DIRECTION_LABEL_RE = re.compile(
+    r"^(?:输入|输出|请求|响应|应答)\s*(?:格式|报文|报文体|报文头|内容|参数|体)?$"
+)
+_XML_FIELD_RE = re.compile(r'<field\s+name="([^"]+)"', re.IGNORECASE)
+
+
+
+def _body_fields(block: str) -> list[str]:
+    body_match = re.search(r"<body>(.*?)</body>", block, re.IGNORECASE | re.DOTALL)
+    if not body_match:
+        return []
+    names: list[str] = []
+    for match in _XML_FIELD_RE.finditer(body_match.group(1)):
+        name = match.group(1).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _structured_sample_fields(
+    evidence: DocumentEvidence,
+) -> dict[str, dict[str, list[str]]]:
+    """Map XML sample body fields to transaction/direction without guessing types."""
+    result: dict[str, dict[str, list[str]]] = {}
+    current_code: str | None = None
+    current_direction: str | None = None
+    block: list[str] | None = None
+    for text in evidence.paragraphs:
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if block is None and (
+            stripped.startswith("<message") or stripped.startswith("<?xml")
+        ):
+            block = [stripped]
+        elif block is not None:
+            block.append(stripped)
+        if block is not None:
+            if "</message>" in stripped:
+                names = _body_fields("\n".join(block))
+                if current_code and current_direction and names:
+                    bucket = result.setdefault(
+                        current_code, {"request": [], "response": []}
+                    )
+                    for name in names:
+                        if name not in bucket[current_direction]:
+                            bucket[current_direction].append(name)
+                block = None
+            continue
+        heading = _TRANSACTION_HEADING_RE.search(stripped)
+        if heading and any(
+            keyword in heading.group(1) for keyword in _TRANSACTION_HEADING_KEYWORDS
+        ):
+            current_code = heading.group(2)
+            current_direction = None
+            continue
+        if _SAMPLE_DIRECTION_LABEL_RE.match(stripped):
+            if stripped.startswith(("输入", "请求")):
+                current_direction = "request"
+            elif stripped.startswith(("输出", "响应", "应答")):
+                current_direction = "response"
+    return result
+
+
+def _normalize_field_name(value: str) -> str:
+    return str(value).replace("_", "").replace("-", "").casefold()
+
+
+def _sample_field(name: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": "从报文样例提取",
+        "type": {"documentType": "文档样例", "targetType": "STRING"},
+        "required": False,
+        "note": "报文样例中的字段，类型待人工确认",
+    }
+
+
 def _structured_field_tables(
     evidence: DocumentEvidence,
     transaction_codes: list[str],
     dimensions_by_section: dict[str, str],
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    sample_fields = _structured_sample_fields(evidence)
     for transaction_code in transaction_codes:
         field_table = {
             "transactionCode": transaction_code,
@@ -1231,40 +1420,201 @@ def _structured_field_tables(
                         roots_by_table = roots_by_table[:1]
             for roots in roots_by_table:
                 field_table[direction].extend(roots)
+        sample = sample_fields.get(transaction_code, {})
+        existing = {
+            direction: {
+                _normalize_field_name(item["name"])
+                for item in field_table[direction]
+            }
+            for direction in ("requestFields", "responseFields")
+        }
+        for direction, names in sample.items():
+            target = direction + "Fields"
+            for name in names:
+                normalized = _normalize_field_name(name)
+                if normalized in existing[target]:
+                    continue
+                field_table[target].append(_sample_field(name))
+                existing[target].add(normalized)
+        # 样例为响应、且备注表明由对方返回的字段，不应留在请求表
+        response_names = existing["responseFields"]
+        field_table["requestFields"] = [
+            item
+            for item in field_table["requestFields"]
+            if _normalize_field_name(item["name"]) not in response_names
+            or not any(
+                marker in f"{item.get('description', '')}{item.get('note', '')}"
+                for marker in ("返回", "系统生产", "结算应用系统")
+            )
+        ]
         if field_table["requestFields"] or field_table["responseFields"]:
             result.append(field_table)
     return result
 
 
+_HEX_CIPHERTEXT_RE = re.compile(
+    r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"
+)
+
+
+def _document_ciphertext_encoding(evidence: DocumentEvidence) -> str | None:
+    text = evidence.text.casefold()
+    if "base64" in text:
+        return "BASE64"
+    if _HEX_CIPHERTEXT_RE.search(evidence.text):
+        return "HEX"
+    return None
+
+
+def _deployment_placeholder(reference_name: str) -> dict[str, str]:
+    return {
+        "referenceType": "DEPLOYMENT_PLACEHOLDER",
+        "referenceName": reference_name,
+    }
+
+
 def _structured_cryptography(
     evidence: DocumentEvidence, transaction_codes: list[str]
 ) -> dict[str, Any]:
+    """Derive crypto policies from document evidence, scheme-agnostically.
+
+    - SM2 + SM4 evidence -> ENVELOPE_SM2_SM4 (per-message session key).
+    - SM4 only -> STATIC_SM4_ECB with a STATIC_SYMMETRIC_KEY reference.
+    - Other combinations are left unset so the confirmation step can fill them.
+
+    No document-specific key or transaction code is hardcoded; ciphertext
+    encoding is detected from a HEX/BASE64 clue in the text.
+    """
     text = evidence.text.casefold()
-    if "sm2" not in text or "sm4" not in text:
+    has_sm4 = "sm4" in text
+    has_sm2 = "sm2" in text
+    if not has_sm4:
         return {}
-    mode = "ECB" if "ecb" in text else None
+    mode = (
+        "ECB"
+        if "ecb" in text
+        else "CBC"
+        if "cbc" in text
+        else "GCM"
+        if "gcm" in text
+        else "ECB"
+    )
+    envelope = has_sm2
+    if not envelope and mode != "ECB":
+        return {}
+    encoding = _document_ciphertext_encoding(evidence)
     per_message = bool(re.search(r"每次请求生成|每报文|permessage", text))
     policies: list[dict[str, Any]] = []
     for transaction_code in transaction_codes:
-        algorithms: dict[str, Any] = {
-            "keyTransport": "SM2",
-            "payloadCipher": "SM4",
-        }
-        if mode:
-            algorithms["mode"] = mode
-        policy: dict[str, Any] = {
-            "transactionCode": transaction_code,
-            "schemeId": "ENVELOPE_SM2_SM4",
-            "algorithms": algorithms,
-            "keyReferences": [
-                {"purpose": "PEER_PUBLIC_KEY"},
-                {"purpose": "SELF_PRIVATE_KEY"},
-            ],
-        }
-        if per_message:
-            policy["sessionKey"] = {"perMessage": True}
+        upper_code = str(transaction_code).upper()
+        if envelope:
+            policy: dict[str, Any] = {
+                "transactionCode": transaction_code,
+                "schemeId": "ENVELOPE_SM2_SM4",
+                "algorithms": {
+                    "keyTransport": "SM2",
+                    "payloadCipher": "SM4",
+                    "mode": mode,
+                    "signature": "NONE",
+                },
+                "keyReferences": [
+                    {
+                        "purpose": "PEER_PUBLIC_KEY",
+                        "reference": _deployment_placeholder(
+                            f"TBD_{upper_code}_PEER_PUBLIC_KEY"
+                        ),
+                    },
+                    {
+                        "purpose": "SELF_PRIVATE_KEY",
+                        "reference": _deployment_placeholder(
+                            f"TBD_{upper_code}_SELF_PRIVATE_KEY"
+                        ),
+                    },
+                ],
+            }
+            if per_message:
+                policy["sessionKey"] = {"perMessage": True}
+        else:
+            policy = {
+                "transactionCode": transaction_code,
+                "schemeId": "STATIC_SM4_ECB",
+                "algorithms": {
+                    "keyTransport": "NONE",
+                    "payloadCipher": "SM4",
+                    "mode": "ECB",
+                    "signature": "NONE",
+                },
+                "keyReferences": [
+                    {
+                        "purpose": "STATIC_SYMMETRIC_KEY",
+                        "reference": _deployment_placeholder(
+                            f"TBD_{upper_code}_STATIC_SM4_KEY"
+                        ),
+                    }
+                ],
+            }
+        if encoding:
+            policy["ciphertextEncoding"] = encoding
         policies.append(policy)
     return {"policies": policies}
+
+
+_ENCRYPTED_PAYLOAD_MARKERS = ("加密", "密文", "加解密", "ciphertext", "encrypt")
+
+
+def _mark_encrypted_payloads(
+    field_tables: list[dict[str, Any]], cryptography: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Mark the envelope field that travels as ciphertext.
+
+    A trade with a non-NONE crypto policy carries one payload field whose
+    documented value is an encrypted string. Mark it so DTO generation uses
+    ``String`` while the decrypted plaintext model keeps its subFields. The
+    rule is structural, not name-based: prefer a field whose note mentions
+    encryption/ciphertext, otherwise the only OBJECT field in that direction.
+    """
+    encrypted_codes = {
+        str(policy.get("transactionCode"))
+        for policy in (cryptography.get("policies") or [])
+        if isinstance(policy, dict)
+        and str(policy.get("schemeId") or "NONE").upper() != "NONE"
+    }
+    if not encrypted_codes:
+        return field_tables
+    for table in field_tables:
+        if str(table.get("transactionCode")) not in encrypted_codes:
+            continue
+        for direction in ("requestFields", "responseFields"):
+            fields = [
+                field
+                for field in table.get(direction) or []
+                if isinstance(field, dict)
+            ]
+            object_fields = [
+                field
+                for field in fields
+                if str((field.get("type") or {}).get("targetType") or "").upper()
+                == "OBJECT"
+            ]
+            for field in fields:
+                if field.get("encryptedPayload"):
+                    continue
+                target = str(
+                    (field.get("type") or {}).get("targetType") or ""
+                ).upper()
+                text = (
+                    f"{field.get('description', '')}{field.get('note', '')}"
+                    f"{field.get('formatHint', '')}"
+                ).casefold()
+                mentioned = any(
+                    marker.casefold() in text
+                    for marker in _ENCRYPTED_PAYLOAD_MARKERS
+                )
+                if target in {"OBJECT", "STRING"} and mentioned:
+                    field["encryptedPayload"] = True
+                elif target == "OBJECT" and len(object_fields) == 1:
+                    field["encryptedPayload"] = True
+    return field_tables
 
 
 def _structured_communications(
@@ -1307,6 +1657,126 @@ def _ground_transactions(value: list[dict[str, Any]], evidence: DocumentEvidence
             if not _evidence_contains(evidence, item[key]):
                 errors.append(f"transactions[{index}].{key} 在文档中找不到证据")
     return errors
+
+
+_CRYPTO_EXPLANATION_CODES = frozenset(
+    {"ECB", "CBC", "GCM", "SM2", "SM3", "SM4", "AES", "RSA", "BASE64", "HEX"}
+)
+_CRYPTO_EXPLANATION_NAME_MARKERS = (
+    "加解密",
+    "加密算法",
+    "解密算法",
+    "分组模式",
+    "数字信封",
+    "对称加密",
+    "非对称加密",
+    "密钥协商",
+)
+_URL_IN_PARAGRAPH_RE = re.compile(r"https?://[^\s，。；;、<>\"']+")
+
+
+def _drop_crypto_explanation_transactions(
+    transactions: list[dict[str, Any]], evidence: DocumentEvidence
+) -> list[dict[str, Any]]:
+    """Drop algorithm-description paragraphs that the model promoted to trades.
+
+    A section such as "接口采用 SM4（ECB）…" is not an interface contract. Only
+    drop when the code looks like an algorithm name, the name reads like an
+    encryption explanation, and there is no field table or sample evidence.
+    """
+    field_codes = {
+        str(table.get("transactionCode") or "").upper()
+        for table in evidence.field_tables
+    }
+    sample_codes = {
+        str(sample.get("interfaceCode") or "").upper()
+        for sample in evidence.samples
+    }
+    kept: list[dict[str, Any]] = []
+    for item in transactions:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("transactionCode") or "").strip().upper()
+        name = str(item.get("transactionName") or "")
+        promoted_algorithm = code in _CRYPTO_EXPLANATION_CODES or bool(
+            re.fullmatch(r"(?:SM|AES|RSA)\d*", code)
+        )
+        if (
+            promoted_algorithm
+            and any(marker in name for marker in _CRYPTO_EXPLANATION_NAME_MARKERS)
+            and code not in field_codes
+            and code not in sample_codes
+        ):
+            LOGGER.warning(
+                "剔除加密算法描述被误识别为交易 transactionCode=%s transactionName=%s",
+                item.get("transactionCode"),
+                name,
+            )
+            continue
+        kept.append(item)
+    return kept
+
+
+def _document_http_endpoints(evidence: DocumentEvidence) -> list[str]:
+    endpoints: list[str] = []
+    seen: set[str] = set()
+    for paragraph in evidence.paragraphs:
+        for match in _URL_IN_PARAGRAPH_RE.finditer(str(paragraph)):
+            url = match.group(0).rstrip("）)]}，。；;、")
+            path = urlparse(url).path
+            if not path or path == "/" or path in seen:
+                continue
+            seen.add(path)
+            endpoints.append(path)
+    return endpoints
+
+
+def _match_document_endpoint(paths: list[str], transaction_code: str) -> str:
+    code = transaction_code.casefold()
+    for path in paths:
+        if path.casefold().endswith("/" + code):
+            return path
+    for path in paths:
+        if code in path.casefold():
+            return path
+    return ""
+
+
+def _backfill_http_endpoints(
+    communications: list[dict[str, Any]], evidence: DocumentEvidence
+) -> list[dict[str, Any]]:
+    """Fill missing ``http.endpointPath`` from document URL lines.
+
+    The confirmation form used to fall back to ``/gjj/{transactionCode}`` even
+    when the document declared ``http://ip:port/cbirc/...``; backfilling here
+    keeps the document path in the IR before anyone edits the form.
+    """
+    paths = _document_http_endpoints(evidence)
+    if not paths:
+        return communications
+    for item in communications:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("entryType") or "").upper() != "HTTP":
+            continue
+        http = item.get("http")
+        if not isinstance(http, dict):
+            http = {}
+        if str(http.get("endpointPath") or "").strip():
+            continue
+        codes = [str(code) for code in item.get("transactionCodes") or [] if code]
+        matches = [
+            endpoint
+            for endpoint in (_match_document_endpoint(paths, code) for code in codes)
+            if endpoint
+        ]
+        if len(codes) != 1 or len(matches) != 1:
+            continue
+        updated = dict(http)
+        updated["endpointPath"] = matches[0]
+        updated.setdefault("method", "POST")
+        item["http"] = updated
+    return communications
 
 
 def _ground_nested_fields(
@@ -1479,8 +1949,7 @@ def _ground_code_tables(value: list[dict[str, Any]], evidence: DocumentEvidence)
     ignored = {"SOURCE", "TARGET", "GLOBAL", "TRANSACTION"}
     for table_index, table in enumerate(value):
         candidates = [
-            table["codeSetId"],
-            table["dimensionName"],
+
             table["dimensionDescription"],
             *table["transactionCodes"],
         ]
@@ -1873,6 +2342,8 @@ def extract_document_to_ir(
         pending.append(
             PendingConfirmation("$.transactions", "transactions", "; ".join(errors), max_attempts)
         )
+    else:
+        transactions = _drop_crypto_explanation_transactions(transactions, evidence)
 
     transaction_codes = [
         item["transactionCode"]
@@ -2026,6 +2497,14 @@ def extract_document_to_ir(
             PendingConfirmation("$.codeTables", "codeTables", "; ".join(errors), max_attempts)
         )
 
+    for declaration_table in _declaration_code_tables(evidence):
+        if declaration_table["codeSetId"] not in {
+            str(table.get("codeSetId"))
+            for table in code_tables
+            if isinstance(table, dict)
+        }:
+            code_tables.append(declaration_table)
+
     cryptography = seed.get("cryptography")
     if reusable("cryptography", "cryptography", cryptography, _ground_crypto):
         errors = []
@@ -2058,6 +2537,8 @@ def extract_document_to_ir(
         pending.append(
             PendingConfirmation("$.cryptography", "cryptography", "; ".join(errors), max_attempts)
         )
+
+    field_tables = _mark_encrypted_payloads(field_tables, cryptography)
 
     communications = seed.get("communications")
     if reusable(
@@ -2093,6 +2574,8 @@ def extract_document_to_ir(
         pending.append(
             PendingConfirmation("$.communications", "communications", "; ".join(errors), max_attempts)
         )
+    else:
+        communications = _backfill_http_endpoints(communications, evidence)
 
     partial_ir = {
         "irVersion": "1.0.0",

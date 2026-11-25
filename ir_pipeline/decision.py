@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sys
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from ir_pipeline.document import contains_secret_literal, redact_secret_literals
 from ir_pipeline.extractor import LLMCallable, _as_llm_response
 from ir_pipeline.field_names import build_field_name_mapping
 from ir_pipeline.validation import validate_complete_ir, validate_predecision_ir
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -108,8 +111,23 @@ def choose_from_enum(
 
 
 def _java_name(value: str) -> str:
+    """Convert a transaction code to a Java class base name.
+
+    camelCase and delimiter-separated codes both split into words:
+    ``getToken`` -> ``GetToken``, ``TX_A`` -> ``TxA``, ``query`` -> ``Query``.
+    """
     parts = [item for item in re.split(r"[^A-Za-z0-9]+", value) if item]
-    result = "".join(item[:1].upper() + item[1:].lower() for item in parts)
+    words: list[str] = []
+    for part in parts:
+        words.extend(
+            re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", part)
+        )
+    if not words:
+        words = parts
+    result = "".join(
+        word[:1].upper() + (word[1:].lower() if word.isupper() else word[1:])
+        for word in words
+    )
     if not result or result[0].isdigit():
         result = "Tx" + result
     return result
@@ -383,6 +401,155 @@ def _region_profile_items(
     return sorted(items_by_reference.values(), key=lambda item: item["itemName"])
 
 
+def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
+    """Fill socket metadata with the values defined by the interface document.
+
+    The document (V2.0.4) fixes the frame as ``header(16) + length(4, big
+    endian) + data`` over short connections with a 30 second timeout. Older IR
+    snapshots recorded only an 8 byte length header; those are migrated here.
+    Ambiguous choices (whether the length includes the header, node number)
+    stay configurable in ``application.yml``.
+    """
+    communications = partial_ir.get("communications")
+    if not isinstance(communications, list):
+        return partial_ir
+    normalized: list[Any] = []
+    for communication in communications:
+        if not isinstance(communication, dict):
+            normalized.append(communication)
+            continue
+        item = dict(communication)
+        if item.get("entryType") == "SOCKET":
+            original = dict(item.get("socket") or {})
+            socket = dict(original)
+            socket.setdefault("framing", "LENGTH_PREFIXED")
+            socket.setdefault("headerBytes", 16)
+            socket.setdefault("lengthHeaderBytes", 4)
+            socket.setdefault("byteOrder", "BIG_ENDIAN")
+            socket.setdefault("lengthIncludesHeader", False)
+            socket.setdefault("connectionMode", "SHORT")
+            socket.setdefault("timeoutSeconds", 30)
+            socket.setdefault("nodeNumber", "")
+            socket.setdefault("nodeNumberBytes", 6)
+            socket.setdefault("transactionTypeBytes", 1)
+            socket.setdefault("transactionCodeBytes", 7)
+            socket.setdefault("reservedBytes", 2)
+            socket.setdefault("signOnTransactionCodes", ["BDC001"])
+            socket.setdefault("maxFrameBytes", 16 * 1024 * 1024)
+            socket.setdefault("transactionCodeField", "TxCode")
+            if (
+                original.get("framing") == "FIXED_LENGTH"
+                and original.get("fixedLengthBytes") == 8
+                and "headerBytes" not in original
+            ):
+                socket["framing"] = "LENGTH_PREFIXED"
+                socket["headerBytes"] = 16
+                socket["lengthHeaderBytes"] = 4
+                socket.pop("fixedLengthBytes", None)
+            item["socket"] = socket
+        normalized.append(item)
+    return {**partial_ir, "communications": normalized}
+
+
+def _crypto_none_policy(transaction_code: str) -> dict[str, Any]:
+    return {
+        "transactionCode": transaction_code,
+        "schemeId": "NONE",
+        "enabledReference": {
+            "referenceType": "CONFIG_ITEM",
+            "referenceName": "adapter.crypto.enabled",
+        },
+        "algorithms": {
+            "keyTransport": "NONE",
+            "payloadCipher": "NONE",
+            "mode": "NONE",
+            "signature": "NONE",
+        },
+        "ciphertextEncoding": "NONE",
+        "keyReferences": [],
+    }
+
+
+def _normalize_field_tables(partial_ir: dict[str, Any]) -> dict[str, Any]:
+    """Every transaction needs a field table; header-only transactions get an empty one."""
+    transactions = partial_ir.get("transactions")
+    if not isinstance(transactions, list):
+        return partial_ir
+    existing = partial_ir.get("fieldTables")
+    by_code = {
+        item.get("transactionCode"): item
+        for item in (existing if isinstance(existing, list) else [])
+        if isinstance(item, dict) and item.get("transactionCode")
+    }
+    normalized: list[dict[str, Any]] = []
+    for transaction in transactions:
+        if not isinstance(transaction, dict):
+            continue
+        code = transaction.get("transactionCode")
+        if not code:
+            continue
+        normalized.append(
+            by_code.get(code)
+            or {
+                "transactionCode": code,
+                "requestFields": [],
+                "responseFields": [],
+            }
+        )
+    return {**partial_ir, "fieldTables": normalized}
+
+
+def _normalize_cryptography(partial_ir: dict[str, Any]) -> dict[str, Any]:
+    """Fill missing crypto policies with NONE so the IR stays complete.
+
+    The document specifies 3DES with a session key, which this schema does not
+    model yet; those transactions are emitted as NONE placeholders and must be
+    confirmed manually before encryption is enabled.
+    """
+    transactions = partial_ir.get("transactions")
+    if not isinstance(transactions, list):
+        return partial_ir
+    existing = partial_ir.get("cryptography")
+    existing = existing if isinstance(existing, dict) else {}
+    policies = existing.get("policies")
+    by_code = {
+        item.get("transactionCode"): item
+        for item in (policies if isinstance(policies, list) else [])
+        if isinstance(item, dict) and item.get("transactionCode")
+    }
+    normalized: list[dict[str, Any]] = []
+    missing = 0
+    for transaction in transactions:
+        if not isinstance(transaction, dict):
+            continue
+        code = transaction.get("transactionCode")
+        if not code:
+            continue
+        policy = by_code.get(code)
+        if policy is None:
+            policy = _crypto_none_policy(code)
+            missing += 1
+        normalized.append(policy)
+    global_ref = existing.get("globalSwitchReference")
+    if not isinstance(global_ref, dict):
+        global_ref = {
+            "referenceType": "CONFIG_ITEM",
+            "referenceName": "adapter.crypto.global-switch",
+        }
+    if missing:
+        LOGGER.warning(
+            "加密策略缺失 %d 个交易，已按 schemeId=NONE 占位；如文档要求加密需人工确认",
+            missing,
+        )
+    return {
+        **partial_ir,
+        "cryptography": {
+            "globalSwitchReference": global_ref,
+            "policies": normalized,
+        },
+    }
+
+
 def build_generation_decisions(
     partial_ir: dict[str, Any],
     *,
@@ -394,13 +561,9 @@ def build_generation_decisions(
         raise ValueError("前五分组校验失败:\n- " + "\n- ".join(failures))
     artifact_names = _artifact_names(partial_ir)
     seams = _code_mapping_seams(partial_ir)
-    # 根据入口类型自动选择 emitter profile：HTTP 场景走 Spring Boot（有 @RestController/@PostMapping/@RequestBody），
-    # 纯 SOCKET 场景走 plain-java（无 Web 注解依赖）。
-    comms = partial_ir.get("communications", [])
-    is_http = any(
-        isinstance(c, dict) and c.get("entryType") == "HTTP" for c in comms
-    )
-    emitter_profile = "spring-boot" if is_http else "plain-java"
+    # 默认使用 Spring Boot（JDK 8 + Spring Boot 2.7）工程形态；
+    # plain-java 作为显式可选项保留（纯 JDK 骨架，无 Spring 依赖）。
+    emitter_profile = "spring-boot"
 
     return {
         "project": {
@@ -444,6 +607,9 @@ def decide_complete_ir(
         partial_ir = extraction["partialIr"]
     else:
         partial_ir = extraction
+    partial_ir = _normalize_socket_bindings(partial_ir)
+    partial_ir = _normalize_field_tables(partial_ir)
+    partial_ir = _normalize_cryptography(partial_ir)
     partial_ir, field_name_report = build_field_name_mapping(
         partial_ir,
         llm_callable=llm_callable,

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from ir_engine import __version__
+from ir_engine import __version__, skeleton
 from ir_engine.common import (
     CONTRACT_CLASSES,
     DEFAULT_SCHEMA,
@@ -53,6 +53,15 @@ from ir_engine.common import (
 )
 from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
 from ir_engine.naming import code_constant
+from ir_engine.rendering import (
+
+    accessor_lines,
+    collect_type_imports,
+    field_java_type,
+    field_javadoc,
+    nested_dto_class_name,
+    nested_key,
+)
 from ir_engine.managed import (
     IGNORE_FILE,
     IgnoreRules,
@@ -71,26 +80,6 @@ SCAFFOLD_MANIFEST = "scaffold-manifest.json"
 #: Version of the built-in template pack; bumped when base templates change.
 TEMPLATE_PACK_VERSION = "2"
 
-TARGET_TYPES: dict[str, tuple[str, str | None]] = {
-    "STRING": ("String", None),
-    "INTEGER": ("Integer", None),
-    "LONG": ("Long", None),
-    "DECIMAL": ("BigDecimal", "java.math.BigDecimal"),
-    "BOOLEAN": ("Boolean", None),
-    "DATE": ("LocalDate", "java.time.LocalDate"),
-    "DATETIME": ("LocalDateTime", "java.time.LocalDateTime"),
-    "OBJECT": ("Map<String, Object>", "java.util.Map"),
-    "BINARY": ("byte[]", None),
-}
-
-ARRAY_ITEM_TYPES = {
-    "STRING": "String",
-    "INTEGER": "Integer",
-    "LONG": "Long",
-    "DECIMAL": "BigDecimal",
-    "BOOLEAN": "Boolean",
-    "OBJECT": "Map<String, Object>",
-}
 
 
 @dataclass
@@ -277,89 +266,10 @@ def _unique_constant(name: str, used: set[str]) -> str:
     return candidate
 
 
-def _nested_key(owner_class: str, field_name: str) -> str:
-    return f"{owner_class}.{field_name}"
-
-
-def _collect_type_imports(fields: list[dict[str, Any]]) -> set[str]:
-    """Collect imports needed by fields at any nesting depth."""
-    imports: set[str] = set()
-    for field in fields:
-        type_info = field["type"]
-        target_type = type_info["targetType"]
-        sub_fields = field.get("subFields") or []
-        if target_type == "ARRAY":
-            imports.add("java.util.List")
-            item_type = type_info.get("itemType", "OBJECT")
-            if item_type == "DECIMAL":
-                imports.add("java.math.BigDecimal")
-            elif item_type == "OBJECT" and not sub_fields:
-                imports.add("java.util.Map")
-        elif target_type == "OBJECT" and not sub_fields:
-            imports.add("java.util.Map")
-        elif target_type == "DECIMAL":
-            imports.add("java.math.BigDecimal")
-        if sub_fields:
-            imports.update(_collect_type_imports(sub_fields))
-    return imports
-
-
-def _field_java_type(
-    field: dict[str, Any],
-    nested_types: dict[str, str] | None = None,
-    owner_class: str | None = None,
-) -> tuple[str, set[str]]:
-    nested_types = nested_types or {}
-    target_type = field["type"]["targetType"]
-    field_key = _nested_key(owner_class or "", field["name"])
-
-    def inner_class_name() -> str | None:
-        value = nested_types.get(field_key)
-        if value is None:
-            value = nested_types.get(field["name"])
-        return value
-
-    if target_type != "ARRAY":
-        # OBJECT 字段：如果在 nested_types 里有对应的内部类，用内部类；否则退化为 Map
-        if target_type == "OBJECT":
-            inner_class = inner_class_name()
-            if inner_class:
-                return inner_class, set()
-        java_type, imported = TARGET_TYPES[target_type]
-        return java_type, {imported} if imported else set()
-    item_type = field["type"].get("itemType", "OBJECT")
-    imports = {"java.util.List"}
-    if item_type == "DECIMAL":
-        imports.add("java.math.BigDecimal")
-    elif item_type == "OBJECT":
-        inner_class = inner_class_name()
-        if inner_class:
-            return f"List<{inner_class}>", imports
-        imports.add("java.util.Map")
-    return f"List<{ARRAY_ITEM_TYPES[item_type]}>", imports
-
-
-def _field_javadoc(field: dict[str, Any]) -> str:
-    type_info = field["type"]
-    details = [
-        java_comment(field["description"]),
-        f"文档类型: {java_comment(type_info['documentType'])}",
-        f"是否必填: {'是' if field['required'] else '否'}",
-    ]
-    if "length" in type_info:
-        details.append(f"长度: {type_info['length']}")
-    if "precision" in type_info:
-        details.append(f"精度: {type_info['precision']}")
-    if "scale" in type_info:
-        details.append(f"小数位: {type_info['scale']}")
-    if "formatHint" in field:
-        details.append(f"格式: {java_comment(field['formatHint'])}")
-    if "codeDimension" in field:
-        details.append(f"码值维度: {java_comment(field['codeDimension'])}")
-    if field.get("note"):
-        details.append(f"备注: {java_comment(field['note'])}")
-    lines = ["    /**"] + [f"     * {item}" for item in details] + ["     */"]
-    return "\n".join(lines)
+_nested_key = nested_key
+_collect_type_imports = collect_type_imports
+_field_java_type = field_java_type
+_field_javadoc = field_javadoc
 
 
 def _render_dto(
@@ -404,7 +314,7 @@ def _render_dto(
                         "但数组元素类型不是 OBJECT"
                     ]
                 )
-            inner_name = parent_class + upper_first(f["name"]) + "Dto"
+            inner_name = nested_dto_class_name(parent_class, f["name"])
             key = _nested_key(parent_class, f["name"])
             if key in nested_defs:
                 continue
@@ -454,18 +364,7 @@ def _render_dto(
                 "",
             ]
         )
-        methods.extend(
-            [
-                f"    public {java_type} get{accessor}() {{",
-                f"        return {name};",
-                "    }",
-                "",
-                f"    public void set{accessor}({java_type} {name}) {{",
-                f"        this.{name} = {name};",
-                "    }",
-                "",
-            ]
-        )
+        methods.extend(accessor_lines(java_type, name))
         field_rows.append(
             {
                 "name": name,
@@ -670,6 +569,93 @@ def _write_api_module(ctx: GenerationContext) -> None:
         )
 
 
+_TOKEN_FIELD_NAMES = {"token", "accesstoken", "access_token"}
+_ERROR_STATUS_NAMES = {"status", "code", "retcode", "resultcode", "returncode"}
+_ERROR_MESSAGE_NAMES = {"message", "msg", "retmsg", "errmsg", "errormessage"}
+
+
+def _iter_fields(fields: list[dict[str, Any]]):
+    for field in fields or []:
+        if not isinstance(field, dict):
+            continue
+        yield field
+        yield from _iter_fields(field.get("subFields") or [])
+
+
+def _transaction_fields(
+    ctx: GenerationContext, transaction_code: str, direction: str
+):
+    for table in ctx.ir["fieldTables"]:
+        if table["transactionCode"] != transaction_code:
+            continue
+        yield from _iter_fields(table.get(direction) or [])
+
+
+def _has_token_field(ctx: GenerationContext) -> bool:
+    return any(
+        str(field.get("name") or "").casefold() in _TOKEN_FIELD_NAMES
+        for table in ctx.ir["fieldTables"]
+        for direction in ("requestFields", "responseFields")
+        for field in _iter_fields(table.get(direction) or [])
+    )
+
+
+def _token_request_field(
+    ctx: GenerationContext, transaction_code: str
+) -> str | None:
+    for field in _transaction_fields(ctx, transaction_code, "requestFields"):
+        if str(field.get("name") or "").casefold() in _TOKEN_FIELD_NAMES:
+            return str(field["name"])
+    return None
+
+
+def _error_field_names(ctx: GenerationContext) -> tuple[str, str]:
+    status: str | None = None
+    message: str | None = None
+    for table in ctx.ir["fieldTables"]:
+        for field in _iter_fields(table.get("responseFields") or []):
+            name = str(field.get("name") or "")
+            folded = name.casefold()
+            if status is None and folded in _ERROR_STATUS_NAMES:
+                status = name
+            if message is None and folded in _ERROR_MESSAGE_NAMES:
+                message = name
+    return status or "code", message or "message"
+
+
+def _write_service_infrastructure(
+    ctx: GenerationContext, java_root: Path, base_package: str
+) -> None:
+    if _has_token_field(ctx):
+        ctx.writer.write(
+            java_root / "security" / "InMemoryTokenStore.java",
+            ctx.engine.render(
+                ctx.profile.template("token-store"),
+                {"package": f"{base_package}.security"},
+            ),
+        )
+        ctx.writer.write(
+            java_root / "security" / "TokenService.java",
+            ctx.engine.render(
+                ctx.profile.template("token-service"),
+                {"package": f"{base_package}.security", "base_package": base_package},
+            ),
+        )
+    status_field, message_field = _error_field_names(ctx)
+    ctx.writer.write(
+        java_root / "web" / "GlobalExceptionHandler.java",
+        ctx.engine.render(
+            ctx.profile.template("exception-handler"),
+            {
+                "package": f"{base_package}.web",
+                "base_package": base_package,
+                "status_field_java": java_string(status_field),
+                "message_field_java": java_string(message_field),
+            },
+        ),
+    )
+
+
 def _write_impl_transactions(ctx: GenerationContext) -> None:
     decisions = ctx.ir["generationDecisions"]
     project = ctx.project
@@ -686,6 +672,9 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
     manifest_transactions = {
         item["transactionCode"]: item for item in ctx.manifest["transactions"]
     }
+    layered = ctx.profile.name == "spring-boot"
+    if layered:
+        _write_service_infrastructure(ctx, java_root, base_package)
 
     for artifact in sorted(decisions["artifactNames"], key=lambda item: item["transactionCode"]):
         tx = artifact["transactionCode"]
@@ -694,38 +683,109 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
         communication = communications[tx]
         contract_class = CONTRACT_CLASSES[artifact["apiContract"]]
         transaction_contract = transaction_contract_class(artifact["classBaseName"])
-        context_path = java_root / "manager" / f"{artifact['contextClassName']}.java"
         manager_path = java_root / "manager" / f"{artifact['managerClassName']}.java"
         interact_path = java_root / "impl" / f"{artifact['interactClassName']}.java"
-        ctx.writer.write(
-            context_path,
-            ctx.engine.render(
-                ctx.profile.template("context"),
-                {
-                    "package": f"{base_package}.manager",
-                    "base_package": base_package,
-                    "context_class": artifact["contextClassName"],
-                    "request_class": artifact["requestClassName"],
-                    "response_class": artifact["responseClassName"],
-                },
-            ),
-        )
+        repository_class = artifact["classBaseName"] + "Repository"
+        repository_inmemory_class = "InMemory" + repository_class
+        if layered:
+            repository_path = java_root / "repository" / f"{repository_class}.java"
+            repository_impl_path = (
+                java_root / "repository" / f"{repository_inmemory_class}.java"
+            )
+            ctx.writer.write(
+                repository_path,
+                ctx.engine.render(
+                    ctx.profile.template("repository"),
+                    {
+                        "package": f"{base_package}.repository",
+                        "base_package": base_package,
+                        "repository_class": repository_class,
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+            ctx.writer.write(
+                repository_impl_path,
+                ctx.engine.render(
+                    ctx.profile.template("repository-inmemory"),
+                    {
+                        "package": f"{base_package}.repository",
+                        "base_package": base_package,
+                        "repository_class": repository_class,
+                        "repository_inmemory_class": repository_inmemory_class,
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+        else:
+            context_path = (
+                java_root / "manager" / f"{artifact['contextClassName']}.java"
+            )
+            ctx.writer.write(
+                context_path,
+                ctx.engine.render(
+                    ctx.profile.template("context"),
+                    {
+                        "package": f"{base_package}.manager",
+                        "base_package": base_package,
+                        "context_class": artifact["contextClassName"],
+                        "request_class": artifact["requestClassName"],
+                        "response_class": artifact["responseClassName"],
+                    },
+                ),
+            )
+        if layered:
+            token_field = _token_request_field(ctx, tx)
+            has_token = _has_token_field(ctx)
+            manager_values = {
+                "package": f"{base_package}.manager",
+                "base_package": base_package,
+                "manager_class": artifact["managerClassName"],
+                "repository_class": repository_class,
+                "request_class": artifact["requestClassName"],
+                "response_class": artifact["responseClassName"],
+                "transaction_code_java": java_string(tx),
+                "token_imports": (
+                    f"\nimport {base_package}.security.TokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_fields": (
+                    "\n    private final TokenService tokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_ctor_params": (
+                    ", TokenService tokenService" if has_token else ""
+                ),
+                "token_ctor_assign": (
+                    "\n        this.tokenService = tokenService;"
+                    if has_token
+                    else ""
+                ),
+                "token_guard": (
+                    f"        tokenService.verify(request.get{upper_first(token_field)}());\n"
+                    if token_field
+                    else ""
+                ),
+            }
+        else:
+            manager_values = {
+                "package": f"{base_package}.manager",
+                "base_package": base_package,
+                "manager_class": artifact["managerClassName"],
+                "context_class": artifact["contextClassName"],
+                "request_class": artifact["requestClassName"],
+                "response_class": artifact["responseClassName"],
+                "method_name": stub["methodName"],
+                "responsibility": java_comment(stub["responsibility"]),
+            }
         # Manager files keep user bodies inside managed anchors on re-emit.
         ctx.writer.write(
             manager_path,
-            ctx.engine.render(
-                ctx.profile.template("manager"),
-                {
-                    "package": f"{base_package}.manager",
-                    "base_package": base_package,
-                    "manager_class": artifact["managerClassName"],
-                    "context_class": artifact["contextClassName"],
-                    "request_class": artifact["requestClassName"],
-                    "response_class": artifact["responseClassName"],
-                    "method_name": stub["methodName"],
-                    "responsibility": java_comment(stub["responsibility"]),
-                },
-            ),
+            ctx.engine.render(ctx.profile.template("manager"), manager_values),
             merge=True,
         )
         ctx.writer.write(
@@ -801,22 +861,61 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
             ),
         )
         manifest_item = manifest_transactions[tx]
-        manifest_item.update(
-            {
-                "contextSource": str(context_path.relative_to(ctx.output_dir)),
-                "managerSource": str(manager_path.relative_to(ctx.output_dir)),
-                "interactSource": str(interact_path.relative_to(ctx.output_dir)),
-                "entrySource": str(entry_path.relative_to(ctx.output_dir)),
-                "entryClassName": entry_class,
-            }
-        )
-        ctx.manifest["businessStubs"].append(
-            {
-                **stub,
-                "source": str(manager_path.relative_to(ctx.output_dir)),
-                "contextClassName": artifact["contextClassName"],
-            }
-        )
+        update = {
+            "managerSource": str(manager_path.relative_to(ctx.output_dir)),
+            "interactSource": str(interact_path.relative_to(ctx.output_dir)),
+            "entrySource": str(entry_path.relative_to(ctx.output_dir)),
+            "entryClassName": entry_class,
+        }
+        if layered:
+            update["repositorySource"] = str(
+                repository_path.relative_to(ctx.output_dir)
+            )
+            update["repositoryImplementationSource"] = str(
+                repository_impl_path.relative_to(ctx.output_dir)
+            )
+        else:
+            update["contextSource"] = str(
+                context_path.relative_to(ctx.output_dir)
+            )
+        manifest_item.update(update)
+        if layered and transaction["entryType"] == "HTTP":
+            test_path = (
+                ctx.output_dir
+                / module
+                / "src/test/java"
+                / package_path(base_package)
+                / "controller"
+                / f"{entry_class}Test.java"
+            )
+            ctx.writer.write(
+                test_path,
+                ctx.engine.render(
+                    ctx.profile.template("controller-test"),
+                    {
+                        "package": f"{base_package}.controller",
+                        "entry_class": entry_class,
+                        "endpoint_java": java_string(
+                            communication["http"]["endpointPath"]
+                        ),
+                        "content_type_java": java_string(
+                            communication["http"]["contentType"]
+                        ),
+                    },
+                ),
+            )
+            manifest_item["testSource"] = str(
+                test_path.relative_to(ctx.output_dir)
+            )
+        stub_manifest = {
+            **stub,
+            "source": str(manager_path.relative_to(ctx.output_dir)),
+        }
+        if layered:
+            stub_manifest["methodName"] = "bizProcess"
+        else:
+            stub_manifest["contextClassName"] = artifact["contextClassName"]
+        ctx.manifest["businessStubs"].append(stub_manifest)
 
 
 def _constant_lines(items: list[dict[str, Any]], id_key: str) -> str:
@@ -924,11 +1023,11 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
             f"{java_string(tx['transactionCode'])};"
         )
     ctx.writer.write(
-        java_root / "constent" / "TransactionCodes.java",
+        java_root / "constant" / "TransactionCodes.java",
         ctx.engine.render(
             ctx.profile.template("constants"),
             {
-                "package": f"{base_package}.constent",
+                "package": f"{base_package}.constant",
                 "description": "IR 交易码清单。",
                 "class_name": "TransactionCodes",
                 "constants": "\n".join(tx_lines),
@@ -936,11 +1035,11 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         ),
     )
     ctx.writer.write(
-        java_root / "constent" / "GeneratedTransactions.java",
+        java_root / "constant" / "GeneratedTransactions.java",
         ctx.engine.render(
             ctx.profile.template("constants"),
             {
-                "package": f"{base_package}.constent",
+                "package": f"{base_package}.constant",
                 "description": "IR 交易清单元数据，包含交易码、交易名称和入口类型。",
                 "class_name": "GeneratedTransactions",
                 "constants": _constant_lines(ctx.ir["transactions"], "transactionCode"),
@@ -979,56 +1078,16 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                     f"{java_string(value['code'])}, "
                     f"{java_string(value['meaning'])}){suffix}"
                 )
-        enum_path = java_root / "utils" / "codes" / "GeneratedCodeEnum.java"
+        enum_path = java_root / "constant" / "GeneratedCodeEnum.java"
         ctx.writer.write(
             enum_path,
             ctx.engine.render(
                 "code-enum.java.tpl",
                 {
-                    "package": f"{base_package}.utils.codes",
+                    "package": f"{base_package}.constant",
                     "class_name": "GeneratedCodeEnum",
                     "entries": "\n".join(enum_entries),
-                    "metadata": java_string(canonical_json(code_tables)),
-                },
-            ),
-        )
-        constants_lines: list[str] = []
-        constant_names: set[str] = set()
-        for table in code_tables:
-            metadata_name = _unique_constant(
-                f"{table['dimensionName']}_METADATA", constant_names
-            )
-            constants_lines.append(
-                f"    /** {java_comment(table['dimensionDescription'])} 码表元数据。 */"
-            )
-            constants_lines.append(
-                f"    public static final String {metadata_name} = "
-                f"{java_string(canonical_json(table))};"
-            )
-            for value in table["values"]:
-                enum_name = code_constant(
-                    table["dimensionName"], value["code"], value["meaning"]
-                )
-                constant_name = _unique_constant(
-                    enum_name, constant_names
-                )
-                constants_lines.append(
-                    f"    /** {java_comment(value['meaning'])} */"
-                )
-                constants_lines.append(
-                    f"    public static final String {constant_name} = "
-                    f"{java_string(value['code'])};"
-                )
-        constants_path = java_root / "constent" / "GeneratedCodeConstants.java"
-        ctx.writer.write(
-            constants_path,
-            ctx.engine.render(
-                ctx.profile.template("constants"),
-                {
-                    "package": f"{base_package}.constent",
-                    "description": "IR 码表统一常量。",
-                    "class_name": "GeneratedCodeConstants",
-                    "constants": "\n".join(constants_lines),
+
                 },
             ),
         )
@@ -1038,9 +1097,6 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
                     "codeSetId": table["codeSetId"],
                     "className": "GeneratedCodeEnum",
                     "source": str(enum_path.relative_to(ctx.output_dir)),
-                    "constantsSource": str(
-                        constants_path.relative_to(ctx.output_dir)
-                    ),
                     "table": table,
                 }
             )
@@ -1122,71 +1178,10 @@ _DB_GENERATOR_CONFIG_CONTENT = """\
 </generatorConfiguration>
 """
 
-#: (template_name, relative_posix_path_within_java_root, package_suffix) for
-#: the impl-module skeleton Java files. ``package_suffix`` is the sub-package
-#: below ``basePackage`` (e.g. ``"utils.crypto"``).
-_SKELETON_IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
-    ("skeleton/boot_Application.java.tpl", "boot/Application.java", "boot"),
-    ("skeleton/config_ApplicationConstruct.java.tpl", "config/ApplicationConstruct.java", "config"),
-    ("skeleton/config_BusinessConstruct.java.tpl", "config/BusinessConstruct.java", "config"),
-    ("skeleton/config_DownstreamConstruct.java.tpl", "config/DownstreamConstruct.java", "config"),
-    ("skeleton/config_FilterConfig.java.tpl", "config/FilterConfig.java", "config"),
-    ("skeleton/config_InMemoryRegionProfileRegistry.java.tpl", "config/InMemoryRegionProfileRegistry.java", "config"),
-    ("skeleton/config_RegionProfile.java.tpl", "config/RegionProfile.java", "config"),
-    ("skeleton/config_RegionProfileRegistry.java.tpl", "config/RegionProfileRegistry.java", "config"),
-    ("skeleton/config_SocketConstruct.java.tpl", "config/SocketConstruct.java", "config"),
-    ("skeleton/constent_Const.java.tpl", "constent/Const.java", "constent"),
-    ("skeleton/controller_MethodLevelRouter.java.tpl", "controller/MethodLevelRouter.java", "controller"),
-    ("skeleton/controller_TransportRequest.java.tpl", "controller/TransportRequest.java", "controller"),
-    ("skeleton/controller_TransportResponse.java.tpl", "controller/TransportResponse.java", "controller"),
-    ("skeleton/esb_EsbClient.java.tpl", "esb/EsbClient.java", "esb"),
-    ("skeleton/esb_MockBackend.java.tpl", "esb/MockBackend.java", "esb"),
-    ("skeleton/excep_BusinessException.java.tpl", "excep/BusinessException.java", "excep"),
-    ("skeleton/excep_ErrorCode.java.tpl", "excep/ErrorCode.java", "excep"),
-    ("skeleton/filter_RequestFilter.java.tpl", "filter/RequestFilter.java", "filter"),
-    ("skeleton/filter_TraceRequestFilter.java.tpl", "filter/TraceRequestFilter.java", "filter"),
-    ("skeleton/impl_AbstractInteractTemplate.java.tpl", "impl/AbstractInteractTemplate.java", "impl"),
-    ("skeleton/job_ExampleJob.java.tpl", "job/ExampleJob.java", "job"),
-    ("skeleton/manager_AbstractBizManager.java.tpl", "manager/AbstractBizManager.java", "manager"),
-    ("skeleton/manager_BizProcessor.java.tpl", "manager/BizProcessor.java", "manager"),
-    ("skeleton/manager_DownstreamClient.java.tpl", "manager/DownstreamClient.java", "manager"),
-    ("skeleton/manager_LocalSerialNoGenerator.java.tpl", "manager/LocalSerialNoGenerator.java", "manager"),
-    ("skeleton/manager_RedisSerialNoGenerator.java.tpl", "manager/RedisSerialNoGenerator.java", "manager"),
-    ("skeleton/manager_SerialNoGenerator.java.tpl", "manager/SerialNoGenerator.java", "manager"),
-    ("skeleton/socket_SocketClient.java.tpl", "socket/SocketClient.java", "socket"),
-    ("skeleton/socket_SocketFrameCodec.java.tpl", "socket/SocketFrameCodec.java", "socket"),
-    ("skeleton/socket_SocketGatewayServer.java.tpl", "socket/SocketGatewayServer.java", "socket"),
-    ("skeleton/socket_SocketServer.java.tpl", "socket/SocketServer.java", "socket"),
-    ("skeleton/socket_TransactionCodeRouter.java.tpl", "socket/TransactionCodeRouter.java", "socket"),
-    ("skeleton/socket_TransactionHandler.java.tpl", "socket/TransactionHandler.java", "socket"),
-    ("skeleton/utils_CodeMappingAdapter.java.tpl", "utils/CodeMappingAdapter.java", "utils"),
-    ("skeleton/utils_CommonUtil.java.tpl", "utils/CommonUtil.java", "utils"),
-    ("skeleton/utils_ConfiguredCodeMappingAdapter.java.tpl", "utils/ConfiguredCodeMappingAdapter.java", "utils"),
-    ("skeleton/utils_ConfiguredFieldMappingAdapter.java.tpl", "utils/ConfiguredFieldMappingAdapter.java", "utils"),
-    ("skeleton/utils_DefaultFormatAdapter.java.tpl", "utils/DefaultFormatAdapter.java", "utils"),
-    ("skeleton/utils_FieldMappingAdapter.java.tpl", "utils/FieldMappingAdapter.java", "utils"),
-    ("skeleton/utils_FormatAdapter.java.tpl", "utils/FormatAdapter.java", "utils"),
-    ("skeleton/utils_JsonMessageCodec.java.tpl", "utils/JsonMessageCodec.java", "utils"),
-    ("skeleton/utils_MessageCodec.java.tpl", "utils/MessageCodec.java", "utils"),
-    ("skeleton/utils_MessageCodecRegistry.java.tpl", "utils/MessageCodecRegistry.java", "utils"),
-    ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
-    ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
-    ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoConfig.java.tpl", "utils/crypto/CryptoConfig.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoPrimitives.java.tpl", "utils/crypto/CryptoPrimitives.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
-    ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
-    ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
-    ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
-    ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
-)
-
-#: (template_name, relative_posix_path_within_db_java_root, package_suffix) for
-#: the db-module skeleton Java files.
-_SKELETON_DB_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
-    ("skeleton/db_AdapterRecordMapper.java.tpl", "db2/mapper/AdapterRecordMapper.java", "db2.mapper"),
-    ("skeleton/db_AdapterRecord.java.tpl", "db2/model/AdapterRecord.java", "db2.model"),
-)
+#: Skeleton inventory and IR-driven trimming are defined in
+#: :mod:`ir_engine.skeleton` so generation and validation share one source.
+_SKELETON_IMPL_JAVA_FILES = skeleton.IMPL_JAVA_FILES
+_SKELETON_DB_JAVA_FILES = skeleton.DB_JAVA_FILES
 
 
 def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
@@ -1215,6 +1210,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
 
     imports: list[str] = []
     registrations: list[str] = []
+    spring_registrations: list[str] = []
     for communication in communications:
         raw_codes = communication.get("transactionCodes")
         if isinstance(raw_codes, list):
@@ -1248,69 +1244,155 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                     f"import {base_package}.socket.{entry_class};",
                 ]
             )
-            registrations.extend(
-                [
-                    f"        final {entry_class} {variable} = new {entry_class}(",
-                    f"                new {interact_class}(new {manager_class}()));",
-                    f"        router.register({java_string(transaction_code)}, new TransactionHandler() {{",
-                    "            @Override",
-                    "            public TransportResponse handle(TransportRequest request) {",
-                    f"                {request_class} body = envelopeCodec.decode(request.getBody(), {request_class}.class);",
-                    f"                {response_class} response = {variable}.{api_method}(body);",
-                    '                return new TransportResponse(null, "<response><JYDM>"',
-                    f"                        + {java_string(transaction_code)}",
-                    '                        + "</JYDM>" + envelopeCodec.encode(response)',
-                    '                        + "</response>");',
-                    "            }",
-                    "        });",
-                ]
+            registration_lines = [
+                f"        final {entry_class} {variable} = new {entry_class}(",
+                f"                new {interact_class}(new {manager_class}()));",
+                f"        router.register({java_string(transaction_code)}, new TransactionHandler() {{",
+                "            @Override",
+                "            public TransportResponse handle(TransportRequest request) {",
+                f"                {request_class} body = envelopeCodec.decode(request.getBody(), {request_class}.class);",
+                f"                {response_class} response = {variable}.{api_method}(body);",
+                f"                return new TransportResponse(null, envelopeCodec.encode(response, {java_string(transaction_code)}));",
+                "            }",
+                "        });",
+            ]
+            registrations.extend(registration_lines)
+            spring_registration_lines = list(registration_lines)
+            spring_registration_lines[1] = (
+                f"                applicationContext.getBean({interact_class}.class));"
             )
+            spring_registrations.extend(spring_registration_lines)
 
-    fixed_length_bytes = 4
-    if communications:
-        socket = communications[0].get("socket") or {}
-        framing = socket.get("framing")
-        raw_length = socket.get("fixedLengthBytes")
-        if raw_length is None:
-            raw_length = socket.get("lengthHeaderBytes")
-        if raw_length is None:
-            raw_length = 8 if framing == "FIXED_LENGTH" else 4
+    socket = communications[0].get("socket") if communications else {}
+    if not isinstance(socket, dict):
+        socket = {}
+
+    def _as_int(value: Any, default: int) -> int:
         try:
-            fixed_length_bytes = max(1, int(raw_length))
+            return int(value)
         except (TypeError, ValueError):
-            fixed_length_bytes = 4
+            return default
 
+    header_bytes = _as_int(socket.get("headerBytes"), 16)
+    length_bytes = _as_int(
+        socket.get("lengthHeaderBytes") or socket.get("lengthBytes"), 4
+    )
+    byte_order = str(socket.get("byteOrder") or "BIG_ENDIAN")
+    length_includes_header = bool(socket.get("lengthIncludesHeader"))
+    connection_mode = str(socket.get("connectionMode") or "SHORT")
+    timeout_seconds = _as_int(socket.get("timeoutSeconds"), 30)
+    node_number = str(socket.get("nodeNumber") or "")
+    node_number_bytes = _as_int(socket.get("nodeNumberBytes"), 6)
+    transaction_type_bytes = _as_int(socket.get("transactionTypeBytes"), 1)
+    transaction_code_bytes = _as_int(socket.get("transactionCodeBytes"), 7)
+    reserved_bytes = _as_int(socket.get("reservedBytes"), 2)
+    max_frame_bytes = _as_int(socket.get("maxFrameBytes"), 16 * 1024 * 1024)
+    sign_on_codes = socket.get("signOnTransactionCodes") or ["BDC001"]
+    if not isinstance(sign_on_codes, list):
+        sign_on_codes = ["BDC001"]
+    sign_on_codes_java = "java.util.Arrays.asList(" + ", ".join(
+        java_string(str(code)) for code in sign_on_codes
+    ) + ")"
+
+    first = communications[0] if communications else {}
+    message_format = str(first.get("messageFormat") or "JSON")
+    charset = str(first.get("characterEncoding") or "UTF-8")
+    base_start_lines = [
+        "        RegionProfile profile = new RegionProfile();",
+        f"        profile.setRegionId({java_string('default')});",
+        f"        profile.setCharset({java_string(charset)});",
+        f"        profile.setMessageFormat({java_string(message_format)});",
+        '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
+        "        GeneratedCryptoBootstrap.initialize(profile);",
+        "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
+    ]
     if communications:
-        first = communications[0]
-        message_format = str(first.get("messageFormat") or "XML")
-        charset = str(first.get("characterEncoding") or "UTF-8")
         start_block = "\n".join(
-            [
-                "        RegionProfile profile = new RegionProfile();",
-                f"        profile.setRegionId({java_string('default')});",
-                f"        profile.setCharset({java_string(charset)});",
-                f"        profile.setMessageFormat({java_string(message_format)});",
-                '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
-                "        GeneratedCryptoBootstrap.initialize(profile);",
-                "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
+            base_start_lines
+            + [
                 "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
                 "                .register(new JsonMessageCodec())",
                 "                .register(new XmlMessageCodec());",
                 "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
                 f"                {java_string('default')}, registry,",
-                "                codecs.resolve(profile.getMessageFormat()));",
+                "                codecs.resolve(profile.getMessageFormat()),",
+                '                System.getProperty("adapter.socket.node-number", ""));',
                 "        int port = Integer.parseInt(",
                 '                System.getProperty("adapter.socket.port", "9000"));',
-                "        new SocketServer(port).start(gateway);",
+                "        new SocketServer(gateway, port).start();",
             ]
         )
+        base_package = ctx.project["basePackage"]
+        socket_config_imports = "\n".join(
+            [
+                f"import {base_package}.socket.SocketGatewayServer;",
+                f"import {base_package}.socket.SocketServer;",
+                f"import {base_package}.utils.JsonMessageCodec;",
+                f"import {base_package}.utils.MessageCodecRegistry;",
+                f"import {base_package}.utils.XmlMessageCodec;",
+            ]
+        ) + "\n"
+        socket_config_imports_spring = "\n".join(
+            [
+                f"import {base_package}.socket.SocketGatewayServer;",
+                f"import {base_package}.utils.JsonMessageCodec;",
+                f"import {base_package}.utils.MessageCodec;",
+                f"import {base_package}.utils.MessageCodecRegistry;",
+                f"import {base_package}.utils.XmlMessageCodec;",
+                "import org.springframework.context.ApplicationContext;",
+            ]
+        ) + "\n"
+        socket_config_beans = """
+    @Bean
+    public MessageCodec envelopeCodec(RegionProfile profile) {
+        MessageCodecRegistry codecs = new MessageCodecRegistry()
+                .register(new JsonMessageCodec())
+                .register(new XmlMessageCodec());
+        return codecs.resolve(profile.getMessageFormat());
+    }
+
+    @Bean
+    public SocketGatewayServer socketGatewayServer(
+            RegionProfile profile,
+            RegionProfileRegistry registry,
+            MessageCodec envelopeCodec,
+            ApplicationContext applicationContext,
+            @Value("${adapter.socket.node-number:}") String nodeNumber) {
+        return new SocketConstruct().gateway(
+                profile.getRegionId(), registry, envelopeCodec,
+                applicationContext, nodeNumber);
+    }
+"""
     else:
-        start_block = "        // 当前 IR 未声明 SOCKET 入口。"
+        start_block = "\n".join(
+            base_start_lines + ["        // 当前 IR 未声明 SOCKET 入口。"]
+        )
+        socket_config_imports = ""
+        socket_config_imports_spring = ""
+        socket_config_beans = ""
 
     return {
-        "fixed_length_bytes": str(fixed_length_bytes),
+        "fixed_length_bytes": str(length_bytes),
+        "header_bytes": str(header_bytes),
+        "length_bytes": str(length_bytes),
+        "frame_prefix_bytes": str(header_bytes + length_bytes),
+        "byte_order_big": "true" if byte_order == "BIG_ENDIAN" else "false",
+        "length_includes_header": "true" if length_includes_header else "false",
+        "connection_mode": connection_mode,
+        "timeout_seconds": str(timeout_seconds),
+        "node_number": java_string(node_number),
+        "node_number_bytes": str(node_number_bytes),
+        "transaction_type_bytes": str(transaction_type_bytes),
+        "transaction_code_bytes": str(transaction_code_bytes),
+        "reserved_bytes": str(reserved_bytes),
+        "max_frame_bytes": str(max_frame_bytes),
+        "sign_on_codes_java": sign_on_codes_java,
         "socket_imports": "\n".join(imports),
         "socket_registrations": "\n".join(registrations),
+        "socket_registrations_spring": "\n".join(spring_registrations),
+        "socket_config_imports": socket_config_imports,
+        "socket_config_imports_spring": socket_config_imports_spring,
+        "socket_config_beans": socket_config_beans,
         "socket_start_block": start_block,
     }
 
@@ -1341,6 +1423,8 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     socket_values = _socket_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
+        if not skeleton.impl_java_file_enabled(relative_posix, ctx.ir):
+            continue
         target = impl_java_root / Path(*relative_posix.split("/"))
         values = {
             "base_package": base_package,
@@ -1357,12 +1441,21 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         "job.xml": _JOB_XML_CONTENT,
         "appCtxProvider-dubbo.xml": _APP_CTX_DUBBO_CONTENT,
     }
+    for name, content in ctx.profile.scaffold_resource_overrides(
+        ir=ctx.ir, project=ctx.project
+    ).items():
+        if content is None:
+            impl_resource_contents.pop(name, None)
+        else:
+            impl_resource_contents[name] = content
     for name, content in impl_resource_contents.items():
         target = impl_resources / name
         ctx.writer.write(target, content)
         written.append(target.relative_to(ctx.output_dir).as_posix())
 
     for template_name, relative_posix, package_suffix in _SKELETON_DB_JAVA_FILES:
+        if not skeleton.db_java_file_enabled(relative_posix, ctx.ir):
+            continue
         target = db_java_root / Path(*relative_posix.split("/"))
         ctx.writer.write(
             target,
@@ -1380,21 +1473,22 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     ctx.writer.write(generator_config_target, _DB_GENERATOR_CONFIG_CONTENT)
     written.append(generator_config_target.relative_to(ctx.output_dir).as_posix())
 
-    mapper_xml_target = (
-        db_resources_dir
-        / package_path(base_package)
-        / "db2"
-        / "mapper"
-        / "AdapterRecordMapper.xml"
-    )
-    ctx.writer.write(
-        mapper_xml_target,
-        ctx.engine.render(
-            "skeleton/db_AdapterRecordMapper.xml.tpl",
-            {"base_package": base_package},
-        ),
-    )
-    written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
+    if skeleton.db_mapper_resource_enabled(ctx.ir):
+        mapper_xml_target = (
+            db_resources_dir
+            / package_path(base_package)
+            / "db2"
+            / "mapper"
+            / "AdapterRecordMapper.xml"
+        )
+        ctx.writer.write(
+            mapper_xml_target,
+            ctx.engine.render(
+                "skeleton/db_AdapterRecordMapper.xml.tpl",
+                {"base_package": base_package},
+            ),
+        )
+        written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
 
     return written
 
@@ -1432,7 +1526,9 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
                     f"<artifactId>{modules['db']}</artifactId><version>${{project.version}}</version></dependency>",
                 ]
             )
-        profile_dependencies = ctx.profile.module_dependency_xml(key, project)
+        profile_dependencies = ctx.profile.module_dependency_xml(
+            key, project, ir=ctx.ir
+        )
         if profile_dependencies:
             dependency_parts.append(profile_dependencies)
         dependencies = (
@@ -1450,6 +1546,7 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
                     "parent_artifact": project["modulePrefix"],
                     "artifact_id": modules[key],
                     "dependencies": dependencies,
+                    "build_plugins": ctx.profile.module_build_xml(key, project),
                 },
             ),
         )
@@ -1471,14 +1568,31 @@ Emitter profile: `{ctx.profile.name}` (template pack `{TEMPLATE_PACK_VERSION}`).
 
 - `{modules['api']}`: API contracts and transaction DTOs.
 - `{modules['db']}`: persistence decisions only; no inferred tables or SQL.
-- `{modules['impl']}`: controller, socket, impl, manager, utils, esb, and
-  configuration layers.
+- `{modules['impl']}`: controller, impl, manager, utils, esb, and configuration
+  layers. SOCKET transport classes are generated only when the IR declares a
+  SOCKET entry.
 
 Business methods declared by `businessStubs` contain only `TODO(人工业务)`
 inside a managed anchor region (`ir-engine:managed:start/end`); code outside
 managed regions and files matched by `{IGNORE_FILE}` survive regeneration.
 
 Crypto and regional configuration sources contain reference names only.
+"""
+    if ctx.profile.name == "spring-boot":
+        content += f"""
+## Run (Spring Boot 2.7 / JDK 8)
+
+```bash
+mvn -o clean package
+java -jar {modules['impl']}/target/{modules['impl']}-1.0.0-SNAPSHOT.jar
+```
+
+Configuration: `{modules['impl']}/src/main/resources/application.yml` (`adapter.*`).
+`spring.main.web-application-type` follows the IR entry types (`none` for a
+SOCKET-only adapter, `servlet` otherwise).
+
+Pending integration: `CryptoPrimitives` implementation, the downstream ESB client,
+and every `TODO(人工业务)` stub.
 """
     ctx.writer.write(ctx.output_dir / "README.md", content)
 

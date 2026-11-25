@@ -14,10 +14,11 @@ public class SocketConstruct {
     public SocketGatewayServer gateway(
             String listenerRegionId,
             RegionProfileRegistry profileRegistry,
-            MessageCodec envelopeCodec) {
+            MessageCodec envelopeCodec,
+            String nodeNumber) {
         TransactionCodeRouter router = new TransactionCodeRouter();
 ${socket_registrations}
         return new SocketGatewayServer(listenerRegionId, profileRegistry,
-                new SocketFrameCodec(), envelopeCodec, router);
+                new SocketFrameCodec(), envelopeCodec, router, nodeNumber);
     }
 }

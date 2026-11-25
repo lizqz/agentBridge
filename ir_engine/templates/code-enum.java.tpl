@@ -1,10 +1,8 @@
 package ${package};
 
-/** IR 码表统一枚举；所有码表共用本类，不再为每个码表单独生成枚举。 */
+/** IR 码表统一枚举；所有码表共用本类，不再为每个码表单独生成常量或枚举。 */
 public enum ${class_name} {
 ${entries}
-
-    public static final String IR_METADATA = ${metadata};
 
     private final String dimension;
     private final String code;

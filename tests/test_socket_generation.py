@@ -30,9 +30,19 @@ class SocketGenerationTests(unittest.TestCase):
         communication["characterEncoding"] = "UTF-8"
         communication.pop("http", None)
         communication["socket"] = {
-            "framing": "FIXED_LENGTH",
-            "fixedLengthBytes": 8,
-            "transactionCodeField": "JYDM",
+            "framing": "LENGTH_PREFIXED",
+            "headerBytes": 16,
+            "lengthHeaderBytes": 4,
+            "byteOrder": "BIG_ENDIAN",
+            "lengthIncludesHeader": False,
+            "connectionMode": "SHORT",
+            "timeoutSeconds": 30,
+            "nodeNumberBytes": 6,
+            "transactionTypeBytes": 1,
+            "transactionCodeBytes": 7,
+            "reservedBytes": 2,
+            "signOnTransactionCodes": ["BDC001"],
+            "transactionCodeField": "TxCode",
         }
         return ir
 
@@ -53,7 +63,8 @@ class SocketGenerationTests(unittest.TestCase):
         frame_codec = (impl / "socket/SocketFrameCodec.java").read_text(
             encoding="utf-8"
         )
-        self.assertIn("public static final int HEADER_LENGTH = 8;", frame_codec)
+        self.assertIn("public static final int HEADER_LENGTH = 16;", frame_codec)
+        self.assertIn("public static final int LENGTH_BYTES = 4;", frame_codec)
         self.assertTrue((impl / "socket/SocketServer.java").is_file())
 
         socket_construct = (impl / "config/SocketConstruct.java").read_text(
@@ -66,17 +77,11 @@ class SocketGenerationTests(unittest.TestCase):
         application_construct = (
             impl / "config/ApplicationConstruct.java"
         ).read_text(encoding="utf-8")
-        self.assertIn("new SocketServer(port).start(gateway);", application_construct)
+        self.assertIn("new SocketServer(gateway, port).start();", application_construct)
         self.assertNotIn("ExampleQuery", application_construct)
 
-        business_construct = (impl / "config/BusinessConstruct.java").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("ExampleQuery", business_construct)
-        method_router = (impl / "controller/MethodLevelRouter.java").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("ExampleQuery", method_router)
+        self.assertFalse((impl / "config/BusinessConstruct.java").exists())
+        self.assertFalse((impl / "controller/MethodLevelRouter.java").exists())
 
         report = validate_project(ir_path, project)
         self.assertTrue(

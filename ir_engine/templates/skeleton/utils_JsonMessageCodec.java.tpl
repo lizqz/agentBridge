@@ -6,7 +6,7 @@ import java.util.regex.Pattern;
 /** JSON Codec 占位；当前 XML 入口不会调用。接入时替换为行内批准的 JSON 库。 */
 public class JsonMessageCodec implements MessageCodec {
     private static final Pattern TRANSACTION_CODE = Pattern.compile(
-            "\"JYDM\"\\s*:\\s*\"([^\"]+)\"");
+            "\"(?:TxCode|JYDM)\"\\s*:\\s*\"([^\"]+)\"");
 
     @Override
     public <T> T decode(String text, Class<T> type) {
@@ -14,7 +14,7 @@ public class JsonMessageCodec implements MessageCodec {
     }
 
     @Override
-    public String encode(Object value) {
+    public String encode(Object value, String transactionCode) {
         throw new UnsupportedOperationException("TODO(接入): DTO -> JSON String");
     }
 

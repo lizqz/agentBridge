@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -837,6 +838,45 @@ class ReactApiTests(unittest.TestCase):
         self.assertIsNotNone(
             self.client.get("/api/analysis-jobs/missing").json()["detail"]
         )
+
+    def test_duplicate_upload_reuses_running_job(self) -> None:
+        template = self.temp_path / "skeleton-template.v1.json"
+        template.write_text("{}", encoding="utf-8")
+        report = _fake_distillation_report(template=template)
+        analysis_started = threading.Event()
+        release_analysis = threading.Event()
+
+        def analyze(*_args, **_kwargs):
+            analysis_started.set()
+            release_analysis.wait(5)
+            return report
+
+        with patch("webapp.api.analyze_project_archive", side_effect=analyze) as analyzer:
+            first = self.client.post(
+                "/api/distiller/jobs",
+                files={"archive": ("demo.zip", b"same archive", "application/zip")},
+            )
+            self.assertEqual(202, first.status_code)
+            self.assertTrue(analysis_started.wait(5))
+            second = self.client.post(
+                "/api/distiller/jobs",
+                files={"archive": ("demo.zip", b"same archive", "application/zip")},
+            )
+            release_analysis.set()
+            job_id = first.json()["jobId"]
+            final = None
+            for _attempt in range(100):
+                polled = self.client.get(f"/api/analysis-jobs/{job_id}")
+                if polled.json()["status"] in {"complete", "error"}:
+                    final = polled.json()
+                    break
+                time.sleep(0.01)
+
+        self.assertEqual(202, second.status_code)
+        self.assertEqual(job_id, second.json()["jobId"])
+        self.assertIsNotNone(final)
+        self.assertEqual("complete", final["status"])
+        self.assertEqual(1, analyzer.call_count)
 
     def test_matching_demo_snapshot_seeds_first_upload_without_analysis(self) -> None:
         archive_bytes = b"canonical demo archive"

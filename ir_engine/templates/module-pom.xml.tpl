@@ -10,4 +10,5 @@
     </parent>
     <artifactId>${artifact_id}</artifactId>
 ${dependencies}
+${build_plugins}
 </project>

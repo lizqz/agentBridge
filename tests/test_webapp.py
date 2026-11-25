@@ -1551,6 +1551,15 @@ class WebAppTests(unittest.TestCase):
                 {"id": "blueprint_contract", "passed": True, "issues": []},
                 {"id": "change_integrity", "passed": True, "issues": []},
                 {"id": "blueprint_artifacts", "passed": True, "issues": []},
+                {
+                    "id": "runtime_wiring",
+                    "passed": False,
+                    "status": "warning",
+                    "details": {"checkedEntryCount": 1},
+                    "issues": [
+                        {"message": "入口类 X 未声明 HTTP 路由注解，需人工注册。"}
+                    ],
+                },
                 {"id": "key_literals", "passed": True, "issues": []},
                 {
                     "id": "compile",
@@ -1564,15 +1573,17 @@ class WebAppTests(unittest.TestCase):
 
         extension_rows = _validation_rows(extension_report)
 
-        self.assertEqual(6, len(extension_rows))
+        self.assertEqual(7, len(extension_rows))
         self.assertEqual("生成蓝图契约", extension_rows[0][0])
         self.assertIn("受保护目录", extension_rows[1][1])
         self.assertIn("DTO 字段", extension_rows[2][1])
-        self.assertIn("Maven", extension_rows[4][1])
-        self.assertEqual("失败", extension_rows[4][2])
-        self.assertEqual(1, extension_rows[4][3])
-        self.assertEqual("future_guard", extension_rows[5][0])
-        self.assertIn("系统扩展", extension_rows[5][1])
+        self.assertEqual("提示", extension_rows[3][2])
+        self.assertIn("人工注册", extension_rows[3][1])
+        self.assertIn("Maven", extension_rows[5][1])
+        self.assertEqual("失败", extension_rows[5][2])
+        self.assertEqual(1, extension_rows[5][3])
+        self.assertEqual("future_guard", extension_rows[6][0])
+        self.assertIn("系统扩展", extension_rows[6][1])
 
     def test_javac_diagnostics_fall_back_when_no_file_location_exists(self):
         report = {

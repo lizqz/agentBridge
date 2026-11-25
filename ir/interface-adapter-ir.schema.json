@@ -210,6 +210,10 @@
           "type": "string",
           "maxLength": 1000
         },
+        "encryptedPayload": {
+          "type": "boolean",
+          "description": "该字段传输时为密文字符串（加密载荷），生成 DTO 时使用 String。"
+        },
         "codeDimension": {
           "$ref": "#/$defs/Identifier"
         },
@@ -882,6 +886,67 @@
         "fixedLengthBytes": {
           "type": "integer",
           "minimum": 1
+        },
+        "headerBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "byteOrder": {
+          "enum": [
+            "BIG_ENDIAN",
+            "LITTLE_ENDIAN"
+          ]
+        },
+        "lengthIncludesHeader": {
+          "type": "boolean"
+        },
+        "connectionMode": {
+          "enum": [
+            "SHORT",
+            "LONG"
+          ]
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "nodeNumber": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "nodeNumberBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "transactionTypeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "transactionCodeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "reservedBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "signOnTransactionCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          }
+        },
+        "maxFrameBytes": {
+          "type": "integer",
+          "minimum": 1024
         },
         "transactionCodeField": {
           "type": "string",

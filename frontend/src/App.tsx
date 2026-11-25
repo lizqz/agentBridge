@@ -268,6 +268,7 @@ const PROPERTY_LABELS: Record<string, string> = {
   description: '说明', type: '字段类型', documentType: '文档原始类型',
   targetType: '目标类型', length: '长度', precision: '精度', scale: '小数位',
   itemType: '数组元素类型', required: '是否必填', note: '备注',
+  encryptedPayload: '加密载荷', subFields: '子字段', confidence: '置信度', source: '来源',
   codeDimension: '码值维度', formatHint: '格式提示', codeSetId: '码表 ID',
   dimensionName: '维度名称', dimensionDescription: '维度说明', codeSetRole: '码表角色',
   scope: '作用域', transactionCodes: '适用交易', values: '码值', code: '代码',
@@ -2258,7 +2259,7 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
   if (Array.isArray(value)) {
     const itemLabel = ARRAY_ITEM_LABELS[propertyKey] || PROPERTY_LABELS[propertyKey] || '条目'
     const recordList = value.some((item) => item !== null && typeof item === 'object' && !Array.isArray(item))
-    const compactRecords = ['transactions', 'requestFields', 'responseFields', 'values', 'policies', 'keyReferences', 'communications'].includes(propertyKey)
+    const compactRecords = ['transactions', 'requestFields', 'responseFields', 'values', 'policies', 'keyReferences', 'communications', 'subFields'].includes(propertyKey)
     return (
       <div className={`array-editor ${recordList ? 'record-list' : 'primitive-list'} ${compactRecords ? 'compact-record-list' : ''}`} data-json-path={path} data-property-key={propertyKey} tabIndex={-1}>
         {value.length ? value.map((item, index) => (
@@ -2290,7 +2291,7 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
       {entries.map(([key, child]) => (
         <div className={`form-field ${child !== null && typeof child === 'object' ? 'nested' : ''}`} key={`${path}.${key}`} data-field-key={key} data-json-path={child === null || typeof child !== 'object' ? `${path}.${key}` : undefined} tabIndex={child === null || typeof child !== 'object' ? -1 : undefined}>
           <div className="field-label-row" data-json-path={child !== null && typeof child === 'object' ? `${path}.${key}` : undefined} tabIndex={child !== null && typeof child === 'object' ? -1 : undefined}>
-            <label>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
+            <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
             {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => {
               const next = { ...value }
               delete next[key]
@@ -2356,7 +2357,7 @@ function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: J
       {topLevelKeys.filter((key) => key in value).map((key) => (
         <div className="form-field compact-cell" data-field-key={key} data-json-path={`${path}.${key}`} tabIndex={-1} key={`${path}.${key}`}>
           <div className="field-label-row">
-            <label>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
+            <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
             {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeTopLevel(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
           </div>
           <JsonForm value={value[key]} propertyKey={key} path={`${path}.${key}`} onChange={(next) => updateTopLevel(key, next)} readOnly={readOnly} />
@@ -2371,7 +2372,7 @@ function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: J
       {typeKeys.filter((key) => key in typeValue).map((key) => (
         <div className="form-field compact-cell" data-field-key={key} data-json-path={`${path}.type.${key}`} tabIndex={-1} key={`${path}.type.${key}`}>
           <div className="field-label-row">
-            <label>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
+            <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
             {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeType(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
           </div>
           <JsonForm value={typeValue[key]} propertyKey={key} path={`${path}.type.${key}`} onChange={(next) => updateType(key, next)} readOnly={readOnly} />

@@ -2,65 +2,84 @@ package ${package};
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/** 阻塞式 TCP 监听器：按 SocketFrameCodec 的长度头读取完整帧并交给网关。 */
+/** 短连接 TCP 监听器：一次连接读取一帧、返回一帧后立即关闭。 */
 public class SocketServer {
-    private static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_FRAME_BYTES = ${max_frame_bytes};
+    private static final int TIMEOUT_MILLIS = ${timeout_seconds} * 1000;
+    private final SocketGatewayServer gateway;
+    private final SocketFrameCodec frameCodec = new SocketFrameCodec();
     private final int port;
+    private final ExecutorService clients = Executors.newFixedThreadPool(64);
+    private volatile boolean running;
 
-    public SocketServer(int port) {
+    public SocketServer(SocketGatewayServer gateway, int port) {
+        this.gateway = gateway;
         this.port = port;
     }
 
-    public void start(final SocketGatewayServer gateway) {
+    public void start() {
+        if (running) {
+            return;
+        }
+        running = true;
+        Thread accept = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                acceptLoop();
+            }
+        }, "adapter-socket-accept");
+        accept.start();
+    }
+
+    public void stop() {
+        running = false;
+        clients.shutdownNow();
+    }
+
+    private void acceptLoop() {
         try (ServerSocket server = new ServerSocket(port)) {
-            System.out.println("Socket adapter listening on port " + port);
-            while (true) {
+            System.out.println("Socket adapter listening on port " + port
+                    + ", timeout=" + (TIMEOUT_MILLIS / 1000) + "s");
+            while (running) {
                 final Socket socket = server.accept();
-                Thread worker = new Thread(new Runnable() {
+                clients.submit(new Runnable() {
                     @Override
                     public void run() {
-                        handle(socket, gateway);
+                        handleOne(socket);
                     }
-                }, "adapter-socket-client");
-                worker.start();
+                });
             }
         } catch (IOException error) {
-            throw new IllegalStateException(
-                    "Socket 服务启动失败: " + error.getMessage(), error);
+            if (running) {
+                System.err.println("Socket 监听失败: " + error.getMessage());
+            }
         }
     }
 
-    private void handle(Socket socket, SocketGatewayServer gateway) {
+    private void handleOne(Socket socket) {
         try (DataInputStream input = new DataInputStream(socket.getInputStream());
                 DataOutputStream output = new DataOutputStream(socket.getOutputStream())) {
-            while (true) {
-                byte[] header = new byte[SocketFrameCodec.HEADER_LENGTH];
-                try {
-                    input.readFully(header);
-                } catch (EOFException end) {
-                    return;
-                }
-                long length = 0;
-                for (byte value : header) {
-                    length = (length << 8) | (value & 0xFF);
-                }
-                if (length < 0 || length > MAX_FRAME_BYTES) {
-                    throw new IOException("非法 Socket 帧长度: " + length);
-                }
-                byte[] payload = new byte[(int) length];
-                input.readFully(payload);
-                byte[] frame = new byte[header.length + payload.length];
-                System.arraycopy(header, 0, frame, 0, header.length);
-                System.arraycopy(payload, 0, frame, header.length, payload.length);
-                byte[] response = gateway.handle(frame);
-                output.write(response);
-                output.flush();
+            socket.setSoTimeout(TIMEOUT_MILLIS);
+            byte[] prefix = new byte[SocketFrameCodec.FRAME_PREFIX_LENGTH];
+            input.readFully(prefix);
+            int payloadLength = frameCodec.payloadLength(prefix);
+            if (payloadLength > MAX_FRAME_BYTES) {
+                throw new IOException("非法 Socket 帧长度: " + payloadLength);
             }
+            byte[] payload = new byte[payloadLength];
+            input.readFully(payload);
+            byte[] frame = new byte[prefix.length + payload.length];
+            System.arraycopy(prefix, 0, frame, 0, prefix.length);
+            System.arraycopy(payload, 0, frame, prefix.length, payload.length);
+            byte[] response = gateway.handle(frame);
+            output.write(response);
+            output.flush();
         } catch (IOException error) {
             System.err.println("Socket 连接处理失败: " + error.getMessage());
         } finally {

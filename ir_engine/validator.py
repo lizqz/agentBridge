@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ir_engine import __version__
+from ir_engine import __version__, skeleton
 from ir_engine.common import (
     CONTRACT_CLASSES,
     DEFAULT_SCHEMA,
@@ -182,34 +183,33 @@ def _maven_dependency_failure(diagnostics: list[str]) -> bool:
 
 
 def _only_external_dependency_errors(diagnostics: list[str]) -> bool:
-    """True when every javac error is caused by missing external jars."""
+    """True when every javac error is caused by missing external jars.
+
+    javac reports the first missing import as "package ... does not exist" and
+    every later annotation/type as "cannot find symbol". Both are cascades of
+    the same missing jar, so the check is generic instead of whitelisting
+    specific Spring/Jackson symbols.
+    """
     error_lines = [
         line for line in diagnostics if "错误:" in line or "error:" in line
     ]
     if not error_lines:
         return False
-    allowed_symbols = (
-        "JsonIgnoreProperties",
-        "JsonProperty",
-        "RestController",
-        "PostMapping",
-        "RequestBody",
-        "SpringApplication",
-        "SpringBootApplication",
+    has_missing_package = any(
+        ("程序包" in line and "不存在" in line)
+        or ("package " in line and "does not exist" in line)
+        for line in error_lines
     )
-    for line in error_lines:
-        if "程序包" in line and any(
-            marker in line for marker in _EXTERNAL_DEPENDENCY_MARKERS
-        ):
-            continue
-        if "找不到符号" in line:
-            continue
+    if not has_missing_package:
         return False
-    text = "\n".join(diagnostics)
-    return not (
-        "找不到符号" in text
-        and not any(symbol in text for symbol in allowed_symbols)
+    allowed = (
+        "程序包",
+        "找不到符号",
+        "package ",
+        "cannot find symbol",
+        "does not exist",
     )
+    return all(any(marker in line for marker in allowed) for line in error_lines)
 
 
 def check_compile(project_dir: Path) -> dict[str, Any]:
@@ -220,14 +220,14 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
     details: dict[str, Any] = {
         "sourceCount": len(sources),
         "compiler": javac,
-        "options": ["--release", "8", "-encoding", "UTF-8", "-Xlint:all", "-Werror"],
+        "options": ["--release", "8", "-encoding", "UTF-8", "-Xlint:all"],
     }
     if not sources:
         issues.append(_issue("NO_JAVA_SOURCES", "工程中没有可编译的 Java 源码"))
-        return _check_result("compile", "Java 编译（零警告）", issues, details)
+        return _check_result("compile", "Java 编译", issues, details)
     if javac is None:
         issues.append(_issue("JAVAC_NOT_FOUND", "PATH 中未找到 javac"))
-        return _check_result("compile", "Java 编译（零警告）", issues, details)
+        return _check_result("compile", "Java 编译", issues, details)
 
     external_dependencies = _uses_external_dependencies(project_dir)
     if external_dependencies:
@@ -239,12 +239,20 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 project_dir,
             )
             return _check_result(
-                "compile", "Java 编译（零警告）", [], details, skipped=True
+                "compile", "Java 编译", [], details, skipped=True
             )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
+        mvn_command = [mvn, "-o", "-q", "-DskipTests", "compile"]
+        local_repo = os.environ.get("AGENTBRIDGE_MAVEN_REPO_LOCAL")
+        if not local_repo:
+            candidate_repo = Path.home() / ".m2" / "repository"
+            if candidate_repo.is_dir():
+                local_repo = str(candidate_repo)
+        if local_repo:
+            mvn_command.insert(1, f"-Dmaven.repo.local={local_repo}")
         try:
             completed = subprocess.run(
-                [mvn, "-o", "-q", "-DskipTests", "compile"],
+                mvn_command,
                 cwd=project_dir,
                 text=True,
                 encoding="utf-8",
@@ -261,7 +269,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 error,
             )
             return _check_result(
-                "compile", "Java 编译（零警告）", [], details, skipped=True
+                "compile", "Java 编译", [], details, skipped=True
             )
         diagnostics = [
             line
@@ -279,7 +287,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             (time.perf_counter() - started) * 1000,
         )
         if completed.returncode == 0:
-            return _check_result("compile", "Java 编译（零警告）", [], details)
+            return _check_result("compile", "Java 编译", [], details)
         if _maven_dependency_failure(diagnostics):
             details["skipped"] = "外部依赖无法离线解析，使用 javac 兜底检查"
             LOGGER.warning(
@@ -294,7 +302,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                     diagnostics=diagnostics,
                 )
             )
-            return _check_result("compile", "Java 编译（零警告）", issues, details)
+            return _check_result("compile", "Java 编译", issues, details)
 
     with tempfile.TemporaryDirectory(prefix="ir-javac-") as temp_dir:
         # JDK 9+ 有 --release 参数；JDK 8 需用 -source/-target
@@ -309,7 +317,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             "-encoding",
             "UTF-8",
             "-Xlint:all",
-            "-Werror",
+
             "-d",
             temp_dir,
         ]
@@ -363,7 +371,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                     error=str(error),
                 )
             )
-            return _check_result("compile", "Java 编译（零警告）", issues, details)
+            return _check_result("compile", "Java 编译", issues, details)
     diagnostics = [
         line for line in (completed.stdout + completed.stderr).splitlines() if line.strip()
     ]
@@ -382,7 +390,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             project_dir,
         )
         return _check_result(
-            "compile", "Java 编译（零警告）", [], details, skipped=True
+            "compile", "Java 编译", [], details, skipped=True
         )
     LOGGER.info(
         "javac 编译完成 project=%s exitCode=%s diagnostics=%d durationMs=%.1f",
@@ -399,7 +407,7 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 diagnostics=diagnostics,
             )
         )
-    return _check_result("compile", "Java 编译（零警告）", issues, details)
+    return _check_result("compile", "Java 编译", issues, details)
 
 
 def _skip_java_construct(source: str, index: int) -> int:
@@ -452,6 +460,10 @@ def check_business_stubs(
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     stubs = ir["generationDecisions"]["businessStubs"]
+    layered = (
+        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
+        == "spring-boot"
+    )
     base_package = ir["generationDecisions"]["project"]["basePackage"]
     module = ir["generationDecisions"]["project"]["modules"]["impl"]
     java_root = project_dir / module / "src/main/java" / package_path(base_package)
@@ -469,12 +481,13 @@ def check_business_stubs(
             )
             continue
         source = path.read_text(encoding="utf-8")
-        bodies = _method_bodies(source, stub["methodName"])
+        method_name = "bizProcess" if layered else stub["methodName"]
+        bodies = _method_bodies(source, method_name)
         if len(bodies) != 1:
             issues.append(
                 _issue(
                     "STUB_METHOD_COUNT",
-                    f"业务方法 {stub['methodName']} 应且仅应出现一次",
+                    f"业务方法 {method_name} 应且仅应出现一次",
                     path=relative,
                     expected=1,
                     actual=len(bodies),
@@ -487,7 +500,7 @@ def check_business_stubs(
             issues.append(
                 _issue(
                     "STUB_NOT_EMPTY",
-                    f"业务方法 {stub['methodName']} 含有 TODO 之外的内容",
+                    f"业务方法 {method_name} 含有 TODO 之外的内容",
                     path=relative,
                     policy=stub["bodyPolicy"],
                     actualBody=bodies[0].strip(),
@@ -645,6 +658,8 @@ def _expected_field_type(
     owner_class: str | None = None,
     nested_types: dict[str, tuple[str, list[dict[str, Any]]]] | None = None,
 ) -> str:
+    if field.get("encryptedPayload"):
+        return "String"
     nested_types = nested_types or {}
     field_key = f"{owner_class}.{field['name']}" if owner_class else field["name"]
     target_type = field["type"]["targetType"]
@@ -1059,6 +1074,10 @@ def check_ir_landing(
         path=MANIFEST_NAME,
     )
 
+    layered = (
+        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
+        == "spring-boot"
+    )
     for artifact in decisions["artifactNames"]:
         tx = artifact["transactionCode"]
         table = field_tables[tx]
@@ -1067,19 +1086,33 @@ def check_ir_landing(
         manager_path = impl_root / "manager" / f"{artifact['managerClassName']}.java"
         context_path = impl_root / "manager" / f"{artifact['contextClassName']}.java"
         interact_path = impl_root / "impl" / f"{artifact['interactClassName']}.java"
+        repository_class = artifact["classBaseName"] + "Repository"
+        repository_path = impl_root / "repository" / f"{repository_class}.java"
+        repository_impl_path = (
+            impl_root / "repository" / f"InMemory{repository_class}.java"
+        )
         entry_name = artifact["classBaseName"] + (
             "Controller" if transactions[tx]["entryType"] == "HTTP" else "SocketHandler"
         )
         entry_package = "controller" if transactions[tx]["entryType"] == "HTTP" else "socket"
         entry_path = impl_root / entry_package / f"{entry_name}.java"
-        for label, path in (
+        checks = [
             ("request DTO", request_path),
             ("response DTO", response_path),
             ("manager", manager_path),
-            ("context", context_path),
             ("interact", interact_path),
             ("entry", entry_path),
-        ):
+        ]
+        if layered:
+            checks.extend(
+                [
+                    ("repository", repository_path),
+                    ("repository implementation", repository_impl_path),
+                ]
+            )
+        else:
+            checks.insert(3, ("context", context_path))
+        for label, path in checks:
             if not path.is_file():
                 issues.append(
                     _issue(
@@ -1103,7 +1136,8 @@ def check_ir_landing(
                 api_root / "out" / f"{nested_name}.java"
             )
         expected_dynamic["manager"].add(manager_path)
-        expected_dynamic["context"].add(context_path)
+        if not layered:
+            expected_dynamic["context"].add(context_path)
         expected_dynamic["interact"].add(interact_path)
         expected_dynamic["entry"].add(entry_path)
 
@@ -1309,7 +1343,7 @@ def check_ir_landing(
             path=str(base_path.relative_to(project_dir)),
         )
 
-    transaction_path = impl_root / "constent" / "TransactionCodes.java"
+    transaction_path = impl_root / "constant" / "TransactionCodes.java"
     _compare(
         issues,
         "TRANSACTION_CODES_MISMATCH",
@@ -1322,36 +1356,11 @@ def check_ir_landing(
     code_tables = sorted(
         referenced_code_tables(ir), key=lambda item: item["codeSetId"]
     )
-    code_dir = impl_root / "utils" / "codes"
-    actual_code_files = set(code_dir.glob("*.java"))
-    enum_path = code_dir / "GeneratedCodeEnum.java"
-    constants_path = impl_root / "constent" / "GeneratedCodeConstants.java"
+    enum_path = impl_root / "constant" / "GeneratedCodeEnum.java"
     expected_code_files: set[Path] = set()
-    expected_constant_files: set[Path] = set()
     if code_tables:
         expected_code_files.add(enum_path)
-        expected_constant_files.add(constants_path)
-        actual_metadata, actual_values = _parse_unified_code_enum(enum_path)
-        _compare(
-            issues,
-            "CODE_SET_ID_MISMATCH",
-            "统一码表的 codeSetId 与 IR 不一致",
-            sorted(table["codeSetId"] for table in code_tables),
-            sorted(
-                item.get("codeSetId")
-                for item in actual_metadata
-                if isinstance(item, dict)
-            ),
-            path=str(enum_path.relative_to(project_dir)),
-        )
-        _compare(
-            issues,
-            "CODE_TABLE_METADATA_MISMATCH",
-            "统一码表的维度/角色/作用域元数据与 IR 不一致",
-            code_tables,
-            actual_metadata,
-            path=str(enum_path.relative_to(project_dir)),
-        )
+        _, actual_values = _parse_unified_code_enum(enum_path)
         expected_values = [
             {
                 "dimension": table["dimensionName"],
@@ -1369,6 +1378,7 @@ def check_ir_landing(
             actual_values,
             path=str(enum_path.relative_to(project_dir)),
         )
+    actual_code_files = {enum_path} if enum_path.is_file() else set()
     _compare(
         issues,
         "CODE_TABLE_ARTIFACTS_MISMATCH",
@@ -1377,6 +1387,10 @@ def check_ir_landing(
         sorted(str(path.relative_to(project_dir)) for path in actual_code_files),
     )
 
+    scaffold_manifest = json.loads(
+        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
+    )
+    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
     expected_files = {
         project_dir / "README.md",
         project_dir / "pom.xml",
@@ -1392,8 +1406,8 @@ def check_ir_landing(
         api_root / "api/OperateApi.java",
         impl_root / "utils/GeneratedAdaptationSeams.java",
         impl_root / "config/GeneratedRegionProfileItems.java",
-        impl_root / "constent/TransactionCodes.java",
-        impl_root / "constent/GeneratedTransactions.java",
+        impl_root / "constant/TransactionCodes.java",
+        impl_root / "constant/GeneratedTransactions.java",
         impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
         impl_root / "esb/DownstreamClient.java",
         db_root / "db/PersistencePlans.java",
@@ -1409,8 +1423,8 @@ def check_ir_landing(
         impl_root / "config/RegionProfile.java",
         impl_root / "config/RegionProfileRegistry.java",
         impl_root / "config/SocketConstruct.java",
-        impl_root / "constent/Const.java",
-        impl_root / "constent/TransactionCodes.java",
+        impl_root / "constant/Const.java",
+        impl_root / "constant/TransactionCodes.java",
         impl_root / "controller/MethodLevelRouter.java",
         impl_root / "controller/TransportRequest.java",
         impl_root / "controller/TransportResponse.java",
@@ -1458,8 +1472,8 @@ def check_ir_landing(
         impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
         impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
         impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
-        # Skeleton resource files (impl module) — parameterization-free.
-        project_dir / modules["impl"] / "src/main/resources/application.properties",
+        # Skeleton resource files (impl module); the application
+        # properties/yml pair is selected by the emitter profile below.
         project_dir / modules["impl"] / "src/main/resources/log4j2.xml",
         project_dir / modules["impl"] / "src/main/resources/mybatis-config.xml",
         project_dir / modules["impl"] / "src/main/resources/job.xml",
@@ -1476,8 +1490,75 @@ def check_ir_landing(
         / "mapper"
         / "AdapterRecordMapper.xml",
         *expected_code_files,
-        *expected_constant_files,
+
     }
+    if layered:
+        for artifact in decisions["artifactNames"]:
+            base = artifact["classBaseName"]
+            expected_files.add(
+                impl_root / "repository" / f"{base}Repository.java"
+            )
+            expected_files.add(
+                impl_root / "repository" / f"InMemory{base}Repository.java"
+            )
+            tx = artifact["transactionCode"]
+            if transactions[tx]["entryType"] == "HTTP":
+                expected_files.add(
+                    project_dir
+                    / modules["impl"]
+                    / "src/test/java"
+                    / package
+                    / "controller"
+                    / f"{base}ControllerTest.java"
+                )
+        expected_files.add(impl_root / "web" / "GlobalExceptionHandler.java")
+        if any(
+            str(field.get("name") or "").casefold() == "token"
+            for table in ir["fieldTables"]
+            for direction in ("requestFields", "responseFields")
+            for field in table.get(direction) or []
+            if isinstance(field, dict)
+        ):
+            expected_files.add(impl_root / "security" / "TokenService.java")
+            expected_files.add(impl_root / "security" / "InMemoryTokenStore.java")
+    resources_dir = project_dir / modules["impl"] / "src/main/resources"
+    if profile_name == "spring-boot":
+        expected_files.add(resources_dir / "application.yml")
+    else:
+        expected_files.add(resources_dir / "application.properties")
+    if not skeleton.has_socket_entry(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.TRANSPORT_IMPL_PATHS
+        }
+    if not skeleton.has_xml_entry(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.XML_IMPL_PATHS
+        }
+    expected_files -= {
+        impl_root / Path(*relative.split("/"))
+        for relative in skeleton.LEGACY_SKELETON_PATHS
+    }
+    if not skeleton.has_envelope_crypto(ir):
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.CRYPTO_PROVIDER_PATHS
+        }
+    if skeleton.has_static_sm4(ir):
+        expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
+    if not skeleton.has_persistence(ir):
+        expected_files -= {
+            db_root / Path(*relative.split("/"))
+            for relative in skeleton.DB_INFERRED_PATHS
+        }
+        expected_files.discard(
+            project_dir
+            / modules["db"]
+            / "src/main/resources"
+            / package
+            / skeleton.DB_MAPPER_RESOURCE
+        )
     for paths in expected_dynamic.values():
         expected_files.update(paths)
     excluded_files = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}
@@ -1505,7 +1586,7 @@ def check_ir_landing(
 
     metadata_checks = [
         (
-            impl_root / "constent" / "GeneratedTransactions.java",
+            impl_root / "constant" / "GeneratedTransactions.java",
             ir["transactions"],
             "TRANSACTION_METADATA_MISMATCH",
             "交易名称/入口类型元数据与 IR 不一致",

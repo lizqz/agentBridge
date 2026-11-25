@@ -6,7 +6,7 @@
 #   2) mkdir -p generated
 #      sudo chown -R 1000:1000 generated      # UID/GID 与下面 user 字段保持一致
 #   3) docker compose up -d --build
-#   4) 访问 http://<服务器IP>:8000
+#   4) 访问 http://<服务器IP>:8008
 #
 # 日常更新：
 #   git pull && docker compose up -d --build
@@ -29,9 +29,10 @@ services:
     container_name: agentbridge
     restart: unless-stopped
 
-    # 宿主端口可用 APP_PORT 覆盖，容器内固定 8000
+    # 宿主端口默认 8008，可用 APP_PORT 覆盖；容器内固定 8000
+    # 等价于 docker run -p 8008:8000
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_PORT:-8008}:8000"
 
     # LLM 凭据、访问密码、日志开关全部从这里注入
     # 注意 1：不把 .env 挂进容器，镜像本身也不包含 .env

@@ -29,6 +29,19 @@ ARTIFACT_SPECS = (
     ("BUSINESS_MANAGER", "business", "managerClassName"),
     ("BUSINESS_CONTEXT", "business", "contextClassName"),
 )
+UNSAFE_CLASS_ANNOTATIONS = {
+    "RequestMapping",
+    "PostMapping",
+    "GetMapping",
+    "PutMapping",
+    "DeleteMapping",
+    "PatchMapping",
+    "ComponentScan",
+    "Bean",
+    "ConfigurationProperties",
+    "Import",
+    "PropertySource",
+}
 LAYER_CHECK_SPECS = tuple(
     (f"LAYER_ANCHOR_{layer.upper()}", layer) for layer in LAYERS
 )
@@ -548,10 +561,18 @@ def _template_type(template: dict[str, Any], simple_name: str) -> str | None:
 
 
 def _annotations_by_role(template: dict[str, Any]) -> dict[str, list[str]]:
-    return {
-        item["artifactRole"]: list(item["annotations"])
-        for item in template["commonAnnotations"]
-    }
+    grouped: dict[str, list[str]] = {}
+    for item in template["commonAnnotations"]:
+        role = item["artifactRole"]
+        if role == "SHARED_COMPONENT":
+            continue
+        values = grouped.setdefault(role, [])
+        for annotation in item["annotations"]:
+            if annotation.rsplit(".", 1)[-1] in UNSAFE_CLASS_ANNOTATIONS:
+                continue
+            if annotation not in values:
+                values.append(annotation)
+    return {role: sorted(values) for role, values in grouped.items()}
 
 
 def _class_suffix(class_name: str, class_base_name: str) -> str:

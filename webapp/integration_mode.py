@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from ir_agent.workflow import WorkflowServices
+from ir_engine.artifact_contract import ARTIFACT_ROLE_LAYERS, LAYER_CHECK_ROLES
 from ir_engine.blueprint_extension import (
     extend_project_copy,
     validate_blueprint_extension,
@@ -53,16 +54,8 @@ ROLE_LABELS = {
     "LAYER_ANCHOR_CONFIG": "config 层位置核对",
     "LAYER_ANCHOR_DB": "db 层位置核对",
 }
-GENERATION_ROLE_LAYERS = {
-    "API_CONTRACT": "entry",
-    "REQUEST_DTO": "entry",
-    "RESPONSE_DTO": "entry",
-    "ENTRY_CONTROLLER": "entry",
-    "ORCHESTRATION": "orchestration",
-    "BUSINESS_MANAGER": "business",
-    "BUSINESS_CONTEXT": "business",
-}
-LAYER_CHECK_ROLE_LAYERS = dict(LAYER_CHECK_SPECS)
+GENERATION_ROLE_LAYERS = ARTIFACT_ROLE_LAYERS
+LAYER_CHECK_ROLE_LAYERS = LAYER_CHECK_ROLES
 ROLE_LAYERS = {**GENERATION_ROLE_LAYERS, **LAYER_CHECK_ROLE_LAYERS}
 JAVA_PACKAGE_RE = re.compile(
     r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$"

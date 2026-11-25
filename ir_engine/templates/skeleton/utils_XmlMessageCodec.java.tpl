@@ -1,28 +1,35 @@
 package ${package};
 
-import java.io.ByteArrayInputStream;
+import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 
 /**
- * 纯 JDK XML 编解码器：按字段名（忽略大小写、下划线和中划线）映射简单 DTO。
- * 复杂嵌套/集合字段由接入方按报文契约扩展。
+ * 纯 JDK XML 编解码器：按 {@code <field name="...">} 属性映射 DTO，
+ * 输出 {@code <message><head>...<body>...</body></message>} 结构。字符集由调用方的
+ * {@code StringReader} 处理，避免 XML 声明与字节编码二次转换冲突。
  */
 public class XmlMessageCodec implements MessageCodec {
+    private static final String FIELD = "field";
+    private static final String FIELD_LIST = "field-list";
+    private static final String NAME_ATTRIBUTE = "name";
+    private static final String TRANSACTION_CODE_FIELD = "TxCode";
+
     @Override
     public <T> T decode(String text, Class<T> type) {
         try {
             Document document = parse(text);
             T target = type.getDeclaredConstructor().newInstance();
-            populate(target, document.getDocumentElement());
+            Element body = findChild(document.getDocumentElement(), "body");
+            populate(target, body == null ? document.getDocumentElement() : body);
             return target;
         } catch (Exception error) {
             throw new IllegalArgumentException(
@@ -31,17 +38,24 @@ public class XmlMessageCodec implements MessageCodec {
     }
 
     @Override
-    public String encode(Object value) {
-        StringBuilder builder = new StringBuilder("<body>");
+    public String encode(Object value, String transactionCode) {
+        StringBuilder builder = new StringBuilder("<message><head>");
+        appendField(builder, TRANSACTION_CODE_FIELD,
+                transactionCode == null ? "" : transactionCode);
+        builder.append("</head><body>");
         append(builder, value);
-        builder.append("</body>");
+        builder.append("</body></message>");
         return builder.toString();
     }
 
     @Override
     public String transactionCode(String text) {
         try {
-            String code = findText(parse(text).getDocumentElement(), "JYDM");
+            Document document = parse(text);
+            Element head = findChild(document.getDocumentElement(), "head");
+            String code = fieldValue(
+                    head == null ? document.getDocumentElement() : head,
+                    TRANSACTION_CODE_FIELD);
             return code == null ? "" : code;
         } catch (Exception error) {
             return "";
@@ -64,30 +78,34 @@ public class XmlMessageCodec implements MessageCodec {
             // 老版本解析器不支持该特性时保持默认安全设置。
         }
         return factory.newDocumentBuilder().parse(
-                new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
+                new InputSource(new StringReader(text == null ? "" : text)));
     }
 
-    private void populate(Object target, Element element) {
-        NodeList children = element.getChildNodes();
+    private void populate(Object target, Element parent) {
+        NodeList children = parent.getChildNodes();
         for (int index = 0; index < children.getLength(); index++) {
             Node node = children.item(index);
             if (!(node instanceof Element)) {
                 continue;
             }
             Element child = (Element) node;
-            Field field = findField(target.getClass(), child.getNodeName());
-            if (field != null) {
-                Object value = convert(child.getTextContent(), field.getType());
-                if (value != null) {
-                    try {
-                        field.setAccessible(true);
-                        field.set(target, value);
-                    } catch (Exception ignored) {
-                        // 复杂字段留给接入方扩展。
+            if (FIELD.equals(child.getNodeName())) {
+                String name = child.getAttribute(NAME_ATTRIBUTE);
+                Field field = findField(target.getClass(), name);
+                if (field != null) {
+                    Object value = convert(child.getTextContent(), field.getType());
+                    if (value != null) {
+                        try {
+                            field.setAccessible(true);
+                            field.set(target, value);
+                        } catch (Exception ignored) {
+                            // 复杂字段留给接入方扩展。
+                        }
                     }
                 }
+            } else {
+                populate(target, child);
             }
-            populate(target, child);
         }
     }
 
@@ -146,9 +164,7 @@ public class XmlMessageCodec implements MessageCodec {
                     Object item = field.get(value);
                     if (item instanceof String || item instanceof Number
                             || item instanceof Boolean || item instanceof Character) {
-                        builder.append('<').append(field.getName()).append('>')
-                                .append(escape(String.valueOf(item)))
-                                .append("</").append(field.getName()).append('>');
+                        appendField(builder, field.getName(), String.valueOf(item));
                     }
                 } catch (Exception ignored) {
                     // 复杂字段留给接入方扩展。
@@ -157,18 +173,42 @@ public class XmlMessageCodec implements MessageCodec {
         }
     }
 
-    private String findText(Element element, String name) {
-        if (element.getNodeName().equalsIgnoreCase(name)) {
-            return element.getTextContent().trim();
+    private void appendField(StringBuilder builder, String name, String value) {
+        builder.append('<').append(FIELD).append(' ')
+                .append(NAME_ATTRIBUTE).append("=\"")
+                .append(escape(name)).append("\">")
+                .append(escape(value))
+                .append("</").append(FIELD).append('>');
+    }
+
+    private Element findChild(Element parent, String name) {
+        if (parent == null) {
+            return null;
         }
-        NodeList children = element.getChildNodes();
+        NodeList children = parent.getChildNodes();
         for (int index = 0; index < children.getLength(); index++) {
             Node node = children.item(index);
-            if (node instanceof Element) {
-                String found = findText((Element) node, name);
-                if (found != null) {
-                    return found;
-                }
+            if (node instanceof Element && name.equals(node.getNodeName())) {
+                return (Element) node;
+            }
+        }
+        return null;
+    }
+
+    private String fieldValue(Element parent, String name) {
+        if (parent == null) {
+            return null;
+        }
+        NodeList children = parent.getChildNodes();
+        for (int index = 0; index < children.getLength(); index++) {
+            Node node = children.item(index);
+            if (!(node instanceof Element)) {
+                continue;
+            }
+            Element child = (Element) node;
+            if (FIELD.equals(child.getNodeName())
+                    && name.equalsIgnoreCase(child.getAttribute(NAME_ATTRIBUTE))) {
+                return child.getTextContent().trim();
             }
         }
         return null;

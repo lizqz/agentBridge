@@ -7,14 +7,125 @@ Versions stay on the Java 8 compatible train (Spring Framework 5.3.x).
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
 
 JACKSON_VERSION = "2.17.2"
 SPRING_WEB_VERSION = "5.3.39"
+HUTOOL_VERSION = "5.8.32"
 # Spring Boot 2.7.x is the last Java 8 compatible train.
 SPRING_BOOT_VERSION = "2.7.18"
+
+
+def _application_yaml(ir: dict[str, Any]) -> str:
+    """Render ``application.yml`` from the confirmed IR.
+
+    The old constant defaulted to ``socket.enabled=true``, ``message-format:
+    XML`` and ``charset: GBK`` for every project, which contradicted HTTP/JSON
+    documents and produced socket wiring that the document never asked for.
+    """
+    communications = [
+        item
+        for item in (ir.get("communications") or [])
+        if isinstance(item, dict)
+    ]
+    has_socket = any(
+        str(item.get("entryType") or "").upper() == "SOCKET"
+        for item in communications
+    )
+    has_http = any(
+        str(item.get("entryType") or "").upper() == "HTTP"
+        for item in communications
+    )
+    formats = sorted(
+        {
+            str(item.get("messageFormat"))
+            for item in communications
+            if item.get("messageFormat")
+        }
+    )
+    charsets = sorted(
+        {
+            str(item.get("characterEncoding"))
+            for item in communications
+            if item.get("characterEncoding")
+        }
+    )
+    message_format = formats[0] if formats else "JSON"
+    charset = charsets[0] if charsets else "UTF-8"
+    policies = (ir.get("cryptography") or {}).get("policies") or []
+    encryption_enabled = "true" if policies else "false"
+    web_type = "none" if has_socket and not has_http else "servlet"
+    schemes = {
+        str(policy.get("schemeId") or "").upper()
+        for policy in policies
+        if isinstance(policy, dict)
+    }
+    encodings = sorted(
+        str(policy.get("ciphertextEncoding"))
+        for policy in policies
+        if isinstance(policy, dict) and policy.get("ciphertextEncoding")
+    )
+    ciphertext_encoding = encodings[0] if encodings else None
+
+    lines = [
+        "server:",
+        "  port: ${ADAPTER_HTTP_PORT:8080}",
+        "",
+        "spring:",
+        "  main:",
+        f"    web-application-type: ${{ADAPTER_WEB_TYPE:{web_type}}}",
+        "",
+        "adapter:",
+        "  region-id: ${ADAPTER_REGION_ID:default}",
+        f"  charset: ${{ADAPTER_CHARSET:{charset}}}",
+        f"  message-format: {message_format}",
+        f"  encryption-enabled: ${{ADAPTER_CRYPTO_ENABLED:{encryption_enabled}}}",
+    ]
+    if "STATIC_SM4_ECB" in schemes:
+        lines += [
+            "  crypto:",
+            "    scheme: STATIC_SM4_ECB",
+            f"    ciphertext-encoding: ${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding or 'HEX'}}}",
+            "    static-sm4-key: ${ADAPTER_SM4_USER_KEY:}",
+        ]
+    elif "ENVELOPE_SM2_SM4" in schemes:
+        lines += [
+            "  crypto:",
+            "    scheme: ENVELOPE_SM2_SM4",
+            f"    ciphertext-encoding: ${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding or 'HEX'}}}",
+            "    peer-public-key: ${ADAPTER_SM2_PEER_PUBLIC_KEY:}",
+            "    self-private-key: ${ADAPTER_SM2_SELF_PRIVATE_KEY:}",
+        ]
+    if any(
+        str(field.get("name") or "").casefold() == "token"
+        for table in ir.get("fieldTables") or []
+        for direction in ("requestFields", "responseFields")
+        for field in table.get(direction) or []
+        if isinstance(field, dict)
+    ):
+        lines += [
+            "  token:",
+            "    ttl-seconds: ${ADAPTER_TOKEN_TTL:3600}",
+        ]
+    if has_socket:
+        lines += [
+            "  socket:",
+            "    enabled: ${ADAPTER_SOCKET_ENABLED:true}",
+            "    port: ${ADAPTER_SOCKET_PORT:9000}",
+            "    node-number: ${ADAPTER_SOCKET_NODE:}",
+            "    timeout-seconds: ${ADAPTER_SOCKET_TIMEOUT:30}",
+            "    # 帧布局由 IR 生成：header(16) + length(4, 大端) + data，短连接。",
+            "    # 长度是否包含 header、节点号等歧义项在生成前通过 IR 确认。",
+        ]
+    lines += [
+        "  downstream:",
+        "    address: ${ADAPTER_DOWNSTREAM_ADDRESS:}",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 class SpringBootProfile(EmitterProfile):
@@ -23,7 +134,13 @@ class SpringBootProfile(EmitterProfile):
         super().__init__(
             name="spring-boot",
             template_subdir="spring-boot",
-            template_overrides={"dto": "dto.java.tpl.j2", "entry": "entry.java.tpl"},
+            template_overrides={
+                "dto": "dto.java.tpl.j2",
+                "entry": "entry.java.tpl",
+                "manager": "manager.java.tpl",
+                "interact": "interact.java.tpl",
+
+            },
         )
 
     # -- Maven -------------------------------------------------------------
@@ -52,35 +169,101 @@ class SpringBootProfile(EmitterProfile):
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <dependency>
+                <groupId>cn.hutool</groupId>
+                <artifactId>hutool-crypto</artifactId>
+                <version>{HUTOOL_VERSION}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>"""
 
     def module_dependency_xml(
-        self, module_key: str, project: dict[str, Any]
+        self,
+        module_key: str,
+        project: dict[str, Any],
+        *,
+        ir: dict[str, Any] | None = None,
     ) -> str:
         if module_key == "api":
             return (
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
                 "            <artifactId>jackson-annotations</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>javax.validation</groupId>\n"
+                "            <artifactId>validation-api</artifactId>\n"
                 "        </dependency>"
             )
         if module_key == "impl":
-            return (
+            dependencies = (
                 "        <dependency>\n"
-                "            <groupId>org.springframework</groupId>\n"
-                "            <artifactId>spring-web</artifactId>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter-web</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
+                "            <groupId>org.springframework.boot</groupId>\n"
+                "            <artifactId>spring-boot-starter-validation</artifactId>\n"
                 "        </dependency>\n"
                 "        <dependency>\n"
                 "            <groupId>com.fasterxml.jackson.core</groupId>\n"
                 "            <artifactId>jackson-databind</artifactId>\n"
                 "        </dependency>\n"
                 "        <dependency>\n"
+                "            <groupId>org.springframework</groupId>\n"
+                "            <artifactId>spring-web</artifactId>\n"
+                "        </dependency>\n"
+                "        <dependency>\n"
                 "            <groupId>org.springframework.boot</groupId>\n"
-                "            <artifactId>spring-boot-starter</artifactId>\n"
+                "            <artifactId>spring-boot-starter-test</artifactId>\n"
+                "            <scope>test</scope>\n"
                 "        </dependency>"
             )
+            policies = ((ir or {}).get("cryptography") or {}).get("policies") or []
+            schemes = {
+                str(policy.get("schemeId") or "").upper()
+                for policy in policies
+                if isinstance(policy, dict)
+            }
+            if "STATIC_SM4_ECB" in schemes:
+                dependencies += (
+                    "\n        <dependency>\n"
+                    "            <groupId>cn.hutool</groupId>\n"
+                    "            <artifactId>hutool-crypto</artifactId>\n"
+                    "        </dependency>"
+                )
+            return dependencies
         return ""
+
+    def scaffold_resource_overrides(
+        self,
+        *,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str | None]:
+        return {
+            "application.properties": None,
+            "application.yml": _application_yaml(ir or {}),
+        }
+
+    def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
+        if module_key != "impl":
+            return ""
+        main_class = f"{project['basePackage']}.boot.Application"
+        return (
+            "    <build>\n"
+            "        <plugins>\n"
+            "            <plugin>\n"
+            "                <groupId>org.springframework.boot</groupId>\n"
+            "                <artifactId>spring-boot-maven-plugin</artifactId>\n"
+            f"                <version>{SPRING_BOOT_VERSION}</version>\n"
+            "                <configuration>\n"
+            f"                    <mainClass>{main_class}</mainClass>\n"
+            "                </configuration>\n"
+            "            </plugin>\n"
+            "        </plugins>\n"
+            "    </build>"
+        )
 
     # -- Java annotations --------------------------------------------------
 
@@ -95,10 +278,43 @@ class SpringBootProfile(EmitterProfile):
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         name = field_def["name"]
         required = "true" if field_def.get("required") else "false"
-        return (
-            (f'@JsonProperty(value = "{name}", required = {required})',),
-            ("com.fasterxml.jackson.annotation.JsonProperty",),
-        )
+        annotations = [f'@JsonProperty(value = "{name}", required = {required})']
+        imports = ["com.fasterxml.jackson.annotation.JsonProperty"]
+        type_info = field_def.get("type") or {}
+        target = str(type_info.get("targetType") or "").upper()
+        if field_def.get("required"):
+            if target == "STRING":
+                annotations.append("@NotBlank")
+                imports.append("javax.validation.constraints.NotBlank")
+            else:
+                annotations.append("@NotNull")
+                imports.append("javax.validation.constraints.NotNull")
+        length = type_info.get("length")
+        if target == "STRING" and isinstance(length, int) and length > 0:
+            annotations.append(f"@Size(max = {length})")
+            imports.append("javax.validation.constraints.Size")
+        hint = str(field_def.get("formatHint") or "")
+        patterns = {
+            "yyyy-MM-dd HH:mm:ss": r"^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+            "yyyyMMddHHmmssSSS": r"^\\d{17}$",
+            "yyyy-MM-dd": r"^\\d{4}-\\d{2}-\\d{2}$",
+            "yyyyMMdd": r"^\\d{8}$",
+        }
+        regex = next((value for key, value in patterns.items() if key in hint), None)
+        if regex:
+            annotations.append(f'@Pattern(regexp = "{regex}")')
+            imports.append("javax.validation.constraints.Pattern")
+        note = str(field_def.get("note") or "")
+        numeric = target in {"INTEGER", "LONG", "DECIMAL"}
+        maximum = re.search(r"最大值为\s*(\d+)", note)
+        if numeric and maximum:
+            annotations.append(f"@Max({maximum.group(1)})")
+            imports.append("javax.validation.constraints.Max")
+        minimum = re.search(r"最小值为\s*(\d+)", note)
+        if numeric and minimum:
+            annotations.append(f"@Min({minimum.group(1)})")
+            imports.append("javax.validation.constraints.Min")
+        return tuple(annotations), tuple(imports)
 
     def entry_annotations(
         self,

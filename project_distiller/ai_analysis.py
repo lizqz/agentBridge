@@ -7,10 +7,11 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from core.dataio import DataFormatError, parse_json_document
 from core.llm import (
     LLMConfigurationError,
     LLMResponse,
@@ -42,6 +43,7 @@ class AIClassDecision:
 class AIAnalysisResult:
     decisions: dict[str, AIClassDecision]
     batch_count: int
+    failed_classes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,7 @@ def analyze_classes_with_ai(
     llm_callable: LLMCallable = call_chat_completion,
     max_batch_classes: int = 20,
     max_batch_chars: int = 30_000,
+    max_single_class_chars: int = 200_000,
     max_attempts: int = 2,
     progress_callback: Callable[[int, int, int, int, int], None] | None = None,
 ) -> AIAnalysisResult:
@@ -69,6 +72,7 @@ def analyze_classes_with_ai(
 
     _validate_positive_limit("max_batch_classes", max_batch_classes)
     _validate_positive_limit("max_batch_chars", max_batch_chars)
+    _validate_positive_limit("max_single_class_chars", max_single_class_chars)
     _validate_positive_limit("max_attempts", max_attempts)
 
     root = Path(project_root).expanduser().resolve()
@@ -86,13 +90,16 @@ def analyze_classes_with_ai(
     evidence_items = [
         _build_class_evidence(root, java_class, edge_list) for java_class in class_list
     ]
+    request_id = uuid.uuid4().hex
     batches = _pack_batches(
         evidence_items,
         max_batch_classes=max_batch_classes,
         max_batch_chars=max_batch_chars,
+        max_single_class_chars=max_single_class_chars,
+        request_id=request_id,
     )
-    request_id = uuid.uuid4().hex
     decisions: dict[str, AIClassDecision] = {}
+    failed_classes: dict[str, str] = {}
     started = time.perf_counter()
     LOGGER.info(
         "AI 分层分析开始 requestId=%s projectRoot=%s classes=%d edges=%d batches=%d "
@@ -105,12 +112,13 @@ def analyze_classes_with_ai(
         max_attempts,
     )
 
-    for batch_index, batch in enumerate(batches, start=1):
-        batch_id = f"{batch_index}/{len(batches)}"
+    def classify_batch(
+        batch: list[dict[str, Any]],
+        batch_id: str,
+        batch_index: int,
+    ) -> dict[str, AIClassDecision]:
         expected_names = [str(item["className"]) for item in batch]
         previous_errors: list[str] = []
-        validated: dict[str, AIClassDecision] | None = None
-
         for attempt in range(1, max_attempts + 1):
             if progress_callback is not None:
                 progress_callback(
@@ -137,6 +145,26 @@ def analyze_classes_with_ai(
             except LLMConfigurationError as error:
                 raise AIAnalysisError(f"AI 服务未配置：{error}") from error
             except Exception as error:
+                if _is_timeout_error(error) and len(batch) > 1:
+                    LOGGER.warning(
+                        "AI 分层批次超时，拆分后各自重试 requestId=%s batch=%s "
+                        "classes=%d attempt=%d/%d error=%s",
+                        request_id,
+                        batch_id,
+                        len(batch),
+                        attempt,
+                        max_attempts,
+                        error,
+                    )
+                    midpoint = len(batch) // 2
+                    split_decisions: dict[str, AIClassDecision] = {}
+                    split_decisions.update(
+                        classify_batch(batch[:midpoint], f"{batch_id}a", batch_index)
+                    )
+                    split_decisions.update(
+                        classify_batch(batch[midpoint:], f"{batch_id}b", batch_index)
+                    )
+                    return split_decisions
                 previous_errors = [str(error)]
                 LOGGER.warning(
                     "AI 分层批次失败 requestId=%s batch=%s attempt=%d/%d error=%s",
@@ -147,36 +175,56 @@ def analyze_classes_with_ai(
                     previous_errors[0],
                 )
                 if attempt == max_attempts:
+                    if len(batch) == 1 and _is_timeout_error(error):
+                        class_name = str(batch[0]["className"])
+                        failed_classes[class_name] = str(error)
+                        LOGGER.warning(
+                            "AI 分层单类超时，转规则兜底 requestId=%s className=%s "
+                            "batch=%s error=%s",
+                            request_id,
+                            class_name,
+                            batch_id,
+                            error,
+                        )
+                        return {}
                     raise AIAnalysisError(
                         f"AI 分类批次 {batch_id} 在 {max_attempts} 次尝试后仍失败："
                         f"{previous_errors[0]}"
                     ) from error
                 continue
-            break
+            LOGGER.info(
+                "AI 分层批次完成 requestId=%s batch=%s classes=%d",
+                request_id,
+                batch_id,
+                len(validated),
+            )
+            return validated
+        raise AIAnalysisError(f"AI 分类批次 {batch_id} 没有产生有效结果。")
 
-        if validated is None:
-            raise AIAnalysisError(f"AI 分类批次 {batch_id} 没有产生有效结果。")
-        LOGGER.info(
-            "AI 分层批次完成 requestId=%s batch=%s classes=%d",
-            request_id,
-            batch_id,
-            len(validated),
+    for batch_index, batch in enumerate(batches, start=1):
+        decisions.update(
+            classify_batch(batch, f"{batch_index}/{len(batches)}", batch_index)
         )
-        decisions.update(validated)
 
     expected = set(class_names)
-    if set(decisions) != expected:
-        missing = sorted(expected - set(decisions))
+    covered = set(decisions) | set(failed_classes)
+    if covered != expected:
+        missing = sorted(expected - covered)
         extra = sorted(set(decisions) - expected)
         raise AIAnalysisError(f"AI 分类总结果不完整：missing={missing}, extra={extra}")
     LOGGER.info(
-        "AI 分层分析完成 requestId=%s classes=%d batches=%d durationMs=%.1f",
+        "AI 分层分析完成 requestId=%s classes=%d failed=%d batches=%d durationMs=%.1f",
         request_id,
         len(decisions),
+        len(failed_classes),
         len(batches),
         (time.perf_counter() - started) * 1000,
     )
-    return AIAnalysisResult(decisions=decisions, batch_count=len(batches))
+    return AIAnalysisResult(
+        decisions=decisions,
+        batch_count=len(batches),
+        failed_classes=failed_classes,
+    )
 
 
 def generate_ai_interpretation(
@@ -363,6 +411,16 @@ def render_architecture_fit_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _is_timeout_error(error: BaseException) -> bool:
+    current: BaseException | None = error
+    while current is not None:
+        text = str(current).lower()
+        if "timed out" in text or "timeout" in text:
+            return True
+        current = current.__cause__
+    return False
+
+
 def _validate_positive_limit(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise AIAnalysisError(f"{name} 必须是大于等于 1 的整数。")
@@ -432,6 +490,8 @@ def _pack_batches(
     *,
     max_batch_classes: int,
     max_batch_chars: int,
+    max_single_class_chars: int,
+    request_id: str,
 ) -> list[list[dict[str, Any]]]:
     batches: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
@@ -439,11 +499,28 @@ def _pack_batches(
     for item in items:
         item_chars = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
         class_name = str(item["className"])
-        if item_chars > max_batch_chars:
+        if item_chars > max_single_class_chars:
             raise AIAnalysisError(
                 f"类 {class_name} 的完整源码与依赖证据过大（{item_chars} 字符），"
-                f"超过单批限制 {max_batch_chars}；为避免静默截断，已停止 AI 分析。"
+                f"超过单类硬上限 {max_single_class_chars}；为避免静默截断，"
+                f"已停止 AI 分析。"
             )
+        if item_chars > max_batch_chars:
+            LOGGER.warning(
+                "AI 分析遇到超大单类 requestId=%s className=%s evidenceChars=%d "
+                "softBatchLimit=%d hardClassLimit=%d，已独占一批完整发送",
+                request_id,
+                class_name,
+                item_chars,
+                max_batch_chars,
+                max_single_class_chars,
+            )
+            if current:
+                batches.append(current)
+                current = []
+                current_chars = 0
+            batches.append([item])
+            continue
         would_exceed_count = len(current) >= max_batch_classes
         would_exceed_chars = current and current_chars + item_chars > max_batch_chars
         if would_exceed_count or would_exceed_chars:
@@ -490,18 +567,20 @@ def _call_and_parse(
     messages: list[dict[str, str]],
 ) -> dict[str, Any]:
     response = llm_callable(messages)
+    if isinstance(response, dict):
+        return response
     if isinstance(response, LLMResponse):
+        if isinstance(response.data, dict):
+            return response.data
         content = response.content
     elif isinstance(response, str):
         content = strip_think_blocks(response)
-    elif isinstance(response, dict):
-        return response
     else:
         raise TypeError("AI 调用必须返回 LLMResponse、JSON 文本或 dict。")
     try:
-        payload = json.loads(content.strip())
-    except json.JSONDecodeError as error:
-        raise ValueError(f"AI 返回不是严格 JSON：{error.msg}") from error
+        payload = parse_json_document(content)
+    except DataFormatError as error:
+        raise ValueError(f"AI 返回不是严格 JSON：{error}") from error
     if not isinstance(payload, dict):
         raise TypeError("AI JSON 顶层必须是对象。")
     return payload
@@ -514,10 +593,19 @@ def _validate_classification_payload(
     batch_id: str,
     expected_names: list[str],
 ) -> dict[str, AIClassDecision]:
-    if set(payload) != {"requestId", "batchId", "results"}:
-        raise ValueError("AI 分类 JSON 顶层字段必须严格为 requestId/batchId/results。")
-    if payload["requestId"] != request_id or payload["batchId"] != batch_id:
-        raise ValueError("AI 分类未正确回显 requestId 或 batchId。")
+    if "results" not in payload:
+        raise ValueError("AI 分类 JSON 缺少 results 字段。")
+    echo_request_id = payload.get("requestId")
+    echo_batch_id = payload.get("batchId")
+    if echo_request_id != request_id or echo_batch_id != batch_id:
+        LOGGER.warning(
+            "AI 分类回显 id 不一致，已按 warning 继续 requestIdExpected=%s "
+            "requestIdActual=%r batchIdExpected=%s batchIdActual=%r",
+            request_id,
+            echo_request_id,
+            batch_id,
+            echo_batch_id,
+        )
     results = payload["results"]
     if not isinstance(results, list):
         raise TypeError("AI 分类 results 必须是数组。")

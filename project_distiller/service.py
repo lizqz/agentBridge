@@ -15,6 +15,8 @@ from pathlib import Path
 from core.llm import call_chat_completion, get_configured_model
 
 from .ai_analysis import (
+    AIAnalysisError,
+    AIAnalysisResult,
     LLMCallable,
     analyze_classes_with_ai,
     generate_ai_interpretation,
@@ -24,7 +26,13 @@ from .classifier import classify_classes
 from .contract_io import SKELETON_TEMPLATE_SCHEMA, sha256_file, write_contract
 from .depends_runner import DependsRunner
 from .ground_truth import HumanLayerMapping
-from .models import LAYERS, DistillationReport, DistillationSummary
+from .models import (
+    LAYERS,
+    ClassResult,
+    DistillationReport,
+    DistillationSummary,
+    JavaClass,
+)
 from .reporting import write_reports
 from .template_extractor import extract_skeleton_template
 
@@ -71,6 +79,9 @@ class ProjectDistiller:
             get_configured_model(),
         )
 
+        classification_degraded = False
+        interpretation_degraded = False
+        degradation_reason = ""
         try:
             _emit_progress(
                 progress_callback,
@@ -157,34 +168,36 @@ class ProjectDistiller:
                     ),
                 )
 
-            ai_analysis = analyze_classes_with_ai(
-                project_root,
-                graphs.classes,
-                graphs.edges,
-                llm_callable=self.llm_callable,
-                progress_callback=report_ai_progress,
-            )
-            _emit_progress(
-                progress_callback,
-                0.85,
-                "AI 逐类分析完成，正在与规则结果交叉核验",
-            )
-            merged_results = []
-            for rule_result in rule_results:
-                ai_decision = ai_analysis.decisions[rule_result.class_name]
-                verification_status = (
-                    "高置信度"
-                    if rule_result.layer == ai_decision.layer
-                    else "存在分歧，建议人工复核"
+            try:
+                ai_analysis = analyze_classes_with_ai(
+                    project_root,
+                    graphs.classes,
+                    graphs.edges,
+                    llm_callable=self.llm_callable,
+                    progress_callback=report_ai_progress,
                 )
-                merged_results.append(
-                    replace(
-                        rule_result,
-                        ai_layer=ai_decision.layer,
-                        ai_rationale=ai_decision.rationale,
-                        verification_status=verification_status,
-                    )
+            except AIAnalysisError as error:
+                classification_degraded = True
+                degradation_reason = str(error)
+                ai_analysis = _degraded_ai_analysis(graphs.classes, error)
+                LOGGER.warning(
+                    "AI 分层分类不可用，已降级为规则核验 project=%s classes=%d error=%s",
+                    project_root,
+                    len(graphs.classes),
+                    error,
                 )
+                _emit_progress(
+                    progress_callback,
+                    0.85,
+                    "AI 逐类分析不可用，已改用规则核验结果继续",
+                )
+            else:
+                _emit_progress(
+                    progress_callback,
+                    0.85,
+                    "AI 逐类分析完成，正在与规则结果交叉核验",
+                )
+            merged_results = _merge_layer_results(rule_results, ai_analysis)
 
             layer_counts = {layer: 0 for layer in LAYERS}
             for item in merged_results:
@@ -216,14 +229,32 @@ class ProjectDistiller:
                 0.89,
                 "正在生成专业骨架解读报告",
             )
-            ai_interpretation = generate_ai_interpretation(
-                project_name,
-                total_classes=summary.total_classes,
-                layer_counts=summary.layer_counts,
-                review_count=summary.review_classes,
-                class_results=merged_results,
-                llm_callable=self.llm_callable,
-            )
+            interpretation_calls = 0
+            if classification_degraded:
+                ai_interpretation = _degraded_interpretation(
+                    summary, degradation_reason
+                )
+            else:
+                try:
+                    ai_interpretation = generate_ai_interpretation(
+                        project_name,
+                        total_classes=summary.total_classes,
+                        layer_counts=summary.layer_counts,
+                        review_count=summary.review_classes,
+                        class_results=merged_results,
+                        llm_callable=self.llm_callable,
+                    )
+                    interpretation_calls = 1
+                except AIAnalysisError as error:
+                    interpretation_degraded = True
+                    if not degradation_reason:
+                        degradation_reason = str(error)
+                    ai_interpretation = _degraded_interpretation(summary, error)
+                    LOGGER.warning(
+                        "AI 架构解读不可用，已改用本地确定性摘要 project=%s error=%s",
+                        project_root,
+                        error,
+                    )
             _emit_progress(
                 progress_callback,
                 0.94,
@@ -239,6 +270,19 @@ class ProjectDistiller:
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
         warnings = []
+        if classification_degraded:
+            warnings.append("AI 分层分类整体不可用，已全部采用规则核验层级兜底。")
+        if interpretation_degraded:
+            warnings.append("AI 架构解读不可用，已改用本地统计摘要。")
+        if ai_analysis.failed_classes:
+            failed_names = sorted(ai_analysis.failed_classes)
+            preview = "、".join(failed_names[:20])
+            if len(failed_names) > 20:
+                preview += f" 等 {len(failed_names)} 个"
+            warnings.append(
+                f"{len(failed_names)} 个类未获得 AI 结论，"
+                f"已采用规则核验层级兜底：{preview}。"
+            )
         if not human_mapping.source_name:
             warnings.append("项目内未找到 LOGICAL_LAYER_MAPPING.md，人工标注对照列显示为“未提供”。")
         report = DistillationReport(
@@ -254,10 +298,12 @@ class ProjectDistiller:
                 "model": get_configured_model(),
                 "analyzed_classes": len(merged_results),
                 "classification_batches": ai_analysis.batch_count,
-                "interpretation_calls": 1,
+                "interpretation_calls": interpretation_calls,
                 "complete_class_coverage": (
                     len(ai_analysis.decisions) == len(merged_results)
                 ),
+                "classification_degraded": classification_degraded,
+                "interpretation_degraded": interpretation_degraded,
             },
             warnings=warnings,
         )
@@ -343,6 +389,79 @@ def analyze_project_zip(
         llm_callable=llm_callable,
         progress_callback=progress_callback,
     )
+
+
+def _degraded_ai_analysis(
+    classes: list[JavaClass], error: Exception
+) -> AIAnalysisResult:
+    reason = f"AI 分析不可用：{error}"
+    return AIAnalysisResult(
+        decisions={},
+        batch_count=0,
+        failed_classes={item.qualified_name: reason for item in classes},
+    )
+
+
+def _degraded_interpretation(
+    summary: DistillationSummary, error: Exception | str
+) -> str:
+    return (
+        "AI 架构解读不可用，已保留规则核验与逐类结论。"
+        f"本次共分析 {summary.total_classes} 个生产类，"
+        f"其中 {summary.high_confidence_classes} 个为高置信度，"
+        f"{summary.review_classes} 个建议人工复核。"
+        f"（原因：{error}）"
+    )
+
+
+def _merge_layer_results(
+    rule_results: list[ClassResult],
+    ai_analysis: AIAnalysisResult,
+) -> list[ClassResult]:
+    merged_results: list[ClassResult] = []
+    for rule_result in rule_results:
+        ai_decision = ai_analysis.decisions.get(rule_result.class_name)
+        if ai_decision is None:
+            failure = ai_analysis.failed_classes.get(
+                rule_result.class_name, "AI 未返回结论"
+            )
+            lowered = failure.lower()
+            if "timed out" in lowered or "timeout" in lowered:
+                verification_status = "AI 未分析（超时）"
+            elif "不可用" in failure:
+                verification_status = "AI 未分析（服务不可用）"
+            else:
+                verification_status = "AI 未分析"
+            merged_results.append(
+                replace(
+                    rule_result,
+                    ai_layer=rule_result.layer,
+                    ai_rationale=(
+                        f"AI 未分析（{failure}），已采用规则核验层级"
+                        + (
+                            f"：{rule_result.rationale}"
+                            if rule_result.rationale
+                            else ""
+                        )
+                    ),
+                    verification_status=verification_status,
+                )
+            )
+            continue
+        verification_status = (
+            "高置信度"
+            if rule_result.layer == ai_decision.layer
+            else "存在分歧，建议人工复核"
+        )
+        merged_results.append(
+            replace(
+                rule_result,
+                ai_layer=ai_decision.layer,
+                ai_rationale=ai_decision.rationale,
+                verification_status=verification_status,
+            )
+        )
+    return merged_results
 
 
 def _emit_progress(

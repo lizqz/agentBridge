@@ -19,6 +19,12 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     "context": "context.java.tpl",
     "manager": "manager.java.tpl",
     "interact": "interact.java.tpl",
+    "repository": "repository.java.tpl",
+    "repository-inmemory": "repository_inmemory.java.tpl",
+    "exception-handler": "exception_handler.java.tpl",
+    "token-service": "token_service.java.tpl",
+    "token-store": "token_store.java.tpl",
+    "controller-test": "controller_test.java.tpl",
     "entry": "entry.java.tpl",
     "constants": "constants.java.tpl",
     "code-table": "code-table.java.tpl",
@@ -57,9 +63,32 @@ class EmitterProfile:
         return ""
 
     def module_dependency_xml(
-        self, module_key: str, project: dict[str, Any]
+        self,
+        module_key: str,
+        project: dict[str, Any],
+        *,
+        ir: dict[str, Any] | None = None,
     ) -> str:
         """Extra <dependency> elements (already indented) for a module pom."""
+        return ""
+
+    # -- Scaffold resources -------------------------------------------------
+
+    def scaffold_resource_overrides(
+        self,
+        *,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str | None]:
+        """Override scaffold resources; a ``None`` value removes the default file.
+
+        ``ir`` lets a profile render resources such as ``application.yml`` from
+        the confirmed IR instead of hardcoding socket/XML/GBK defaults.
+        """
+        return {}
+
+    def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
+        """Extra <build> block for a module pom (for example packaging plugins)."""
         return ""
 
     # -- Java annotations --------------------------------------------------

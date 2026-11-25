@@ -92,7 +92,12 @@ def _field_dimensions(fields: list[dict[str, Any]]) -> list[str]:
 
 
 def referenced_code_tables(ir: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return every code table whose dimension is referenced by an IR field."""
+    """Return code tables referenced by a field, plus every GLOBAL code table.
+
+    GLOBAL tables (for example a business-type dictionary declared inline in
+    prose) have no field ``codeDimension`` to point at them; dropping them
+    silently loses document enums, so they are always kept.
+    """
     referenced_dimensions = {
         dimension
         for table in ir["fieldTables"]
@@ -103,6 +108,7 @@ def referenced_code_tables(ir: dict[str, Any]) -> list[dict[str, Any]]:
         table
         for table in ir["codeTables"]
         if table["dimensionName"] in referenced_dimensions
+        or str(table.get("scope") or "").upper() == "GLOBAL"
     ]
 
 
