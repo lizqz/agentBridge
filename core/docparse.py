@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -201,12 +201,21 @@ class JsonSample:
 
 
 @dataclass(frozen=True)
+class CodeSnippet:
+    language: str
+    code: str
+    context_heading: str
+    source_location: str
+
+
+@dataclass(frozen=True)
 class DocumentParseResult:
     source_name: str
     table_count: int
     tables: List[ParsedTable]
     samples: List[JsonSample]
     skipped_table_indices: List[int]
+    code_snippets: List[CodeSnippet] = field(default_factory=list)
 
     @property
     def field_tables(self) -> List[ParsedTable]:
@@ -647,6 +656,108 @@ def _parse_sample(
         )
 
 
+_MONOSPACE_FONT_NAMES = frozenset(
+    {
+        "consolas",
+        "courier new",
+        "courier",
+        "menlo",
+        "monaco",
+        "source code pro",
+        "jetbrains mono",
+        "dejavu sans mono",
+    }
+)
+_CODE_HEADING_KEYWORDS = frozenset(
+    {
+        "示例代码",
+        "代码示例",
+        "调用示例",
+        "加解密示例",
+        "加密示例",
+        "解密示例",
+        "demo",
+        "示例 demo",
+        "参考代码",
+        "参考实现",
+    }
+)
+_CODE_STYLE_MARKERS = ("code", "代码", "source code")
+_CODE_FEATURE_MARKERS = (
+    ";",
+    "{",
+    "}",
+    "=",
+    "import",
+    "def",
+    "func",
+    "public",
+    "class",
+    "return",
+)
+_FENCED_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*")
+_FENCED_CLOSE_RE = re.compile(r"\s*```\s*$")
+
+
+def _detect_language(text: str) -> str:
+    if any(
+        marker in text
+        for marker in (
+            "import cn.hutool",
+            "SM4Utils",
+            "public class",
+            "package com.",
+            "javax.",
+        )
+    ):
+        return "java"
+    if "def " in text and any(
+        marker in text for marker in ("import", "self", "__init__")
+    ):
+        return "python"
+    if any(
+        marker in text for marker in ("require(", "module.exports", "const ")
+    ) and "=>" in text:
+        return "node"
+    if "func " in text and "package main" in text:
+        return "go"
+    return "unknown"
+
+
+def _is_monospace_run(paragraph: Paragraph) -> bool:
+    runs = [run for run in paragraph.runs if (run.text or "").strip()]
+    if not runs:
+        return False
+    for run in runs:
+        font_name = getattr(run.font, "name", None)
+        if not font_name or font_name.casefold() not in _MONOSPACE_FONT_NAMES:
+            return False
+    return True
+
+
+def _strip_fenced(text: str) -> str:
+    result = _FENCED_OPEN_RE.sub("", text, count=1)
+    result = _FENCED_CLOSE_RE.sub("", result, count=1)
+    return result.strip()
+
+
+def _is_code_paragraph(
+    paragraph: Paragraph, text: str, code_heading_active: bool = False
+) -> bool:
+    style_name = _clean_text(getattr(paragraph.style, "name", "")).casefold()
+    if any(marker in style_name for marker in _CODE_STYLE_MARKERS):
+        return True
+    if _is_monospace_run(paragraph):
+        return True
+    if "```" in text:
+        return True
+    if code_heading_active and any(
+        marker in text for marker in _CODE_FEATURE_MARKERS
+    ):
+        return True
+    return False
+
+
 def parse_docx(value: DocxInput) -> DocumentParseResult:
     """Read a DOCX and retain only recognized field and code-value tables."""
     document, source_name = _read_document(value)
@@ -661,6 +772,32 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
     sample_lines: Optional[List[str]] = None
     fallback_service_code = _fallback_service_code(document)
     has_explicit_codes = _document_has_explicit_codes(document)
+    code_snippets: List[CodeSnippet] = []
+    code_buffer: Optional[List[str]] = None
+    code_start_index: Optional[int] = None
+    code_end_index: Optional[int] = None
+    code_heading_active = False
+    paragraph_index = -1
+
+    def flush_code_buffer() -> None:
+        nonlocal code_buffer, code_start_index, code_end_index
+        if not code_buffer:
+            code_buffer = None
+            code_start_index = None
+            code_end_index = None
+            return
+        joined = "\n".join(code_buffer)
+        code_snippets.append(
+            CodeSnippet(
+                language=_detect_language(joined),
+                code=joined,
+                context_heading=current_section,
+                source_location=f"{source_name}#p{code_start_index}-p{code_end_index}",
+            )
+        )
+        code_buffer = None
+        code_start_index = None
+        code_end_index = None
 
     for block in document.iter_inner_content():
         if isinstance(block, Paragraph):
@@ -668,7 +805,10 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
             if not text:
                 continue
 
+            paragraph_index += 1
+
             if sample_lines is not None:
+                flush_code_buffer()
                 sample_lines.append(text)
                 if text == "}":
                     parsed = _parse_sample(
@@ -700,6 +840,9 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
 
             if is_heading:
                 current_section = text
+                code_heading_active = any(
+                    keyword in text.casefold() for keyword in _CODE_HEADING_KEYWORDS
+                )
                 section_kind = _section_kind(text)
                 if section_kind == "code":
                     current_direction = None
@@ -718,23 +861,39 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
 
             detected_sample_direction = _sample_direction_from_text(text)
             if detected_sample_direction:
+                flush_code_buffer()
                 sample_direction = detected_sample_direction
                 sample_lines = None
                 continue
 
             if text == "{" and sample_direction:
+                flush_code_buffer()
                 sample_lines = [text]
                 continue
 
             if "未加密前内容" in text and sample_direction:
+                flush_code_buffer()
                 parsed = _parse_sample(
                     current_interface, sample_direction, "DATA 明文样例", text
                 )
                 if parsed:
                     samples.append(parsed)
+                continue
+
+            if _is_code_paragraph(block, text, code_heading_active):
+                stripped = _strip_fenced(text) if "```" in text else text
+                if stripped:
+                    if code_buffer is None:
+                        code_buffer = []
+                        code_start_index = paragraph_index
+                    code_buffer.append(stripped)
+                    code_end_index = paragraph_index
+            else:
+                flush_code_buffer()
             continue
 
         if isinstance(block, Table):
+            flush_code_buffer()
             headers, rows = _table_values(block)
             kind = classify_table(headers)
             if kind == IRRELEVANT_TABLE:
@@ -777,6 +936,8 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
             )
             table_index += 1
 
+    flush_code_buffer()
+
     sample_fields: Dict[Tuple[str, str], List[str]] = {}
     for sample in samples:
         key = (sample.interface_code, sample.direction)
@@ -798,4 +959,5 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
         tables=tables,
         samples=samples,
         skipped_table_indices=skipped,
+        code_snippets=code_snippets,
     )
