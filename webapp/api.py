@@ -69,7 +69,10 @@ from ir_pipeline.document_format import (
     describe_document_format,
     sniff_document_format,
 )
-from ir_pipeline.validation import validate_group
+from ir_pipeline.validation import (
+    reference_integrity_errors,
+    validate_group,
+)
 from project_distiller import DistillationError, analyze_project_archive
 from webapp.analysis_cache import CachedDistillation, DistillationCache, sha256_path
 from webapp.auth import (
@@ -86,6 +89,7 @@ from webapp.confirmation_forms import (
     apply_communication_form,
     apply_crypto_form,
     apply_transaction_form,
+    reconcile_transaction_code_changes_with_summary,
     transaction_codes,
 )
 from webapp.doc_conversion import convert_doc_to_docx
@@ -1679,6 +1683,18 @@ def _selected_communication_bindings(
         if isinstance(item, dict)
         and selected.intersection(item.get("transactionCodes", []))
     ]
+
+
+def _group_entry_count(partial_ir: dict[str, Any], group_name: str) -> int:
+    value = partial_ir.get(group_name)
+    if group_name == "cryptography" and isinstance(value, dict):
+        policies = value.get("policies")
+        return len(policies) if isinstance(policies, list) else 0
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, dict):
+        return len(value)
+    return 0
 
 
 def _agent_payload(session_id: str, record: AgentRecord) -> dict[str, Any]:
@@ -3399,25 +3415,75 @@ def create_app(
                     "message": f"{_MODULE_CONFIRMATION_COPY[group_name][0]}需要通过引导式预览并显式确认。"
                 },
             )
+        before_codes = transaction_codes(record.partial_ir)
+        LOGGER.info(
+            "确认分组写入开始 sessionId=%s group=%s transactionCodes=%s entryCount=%d",
+            session_id,
+            group_name,
+            before_codes,
+            _group_entry_count(record.partial_ir, group_name),
+        )
         errors = validate_group(group_name, payload.value)
         if errors:
+            LOGGER.warning(
+                "确认分组写入被拒绝 sessionId=%s group=%s reasons=%s",
+                session_id,
+                group_name,
+                errors,
+            )
             raise HTTPException(
                 status_code=422,
                 detail={"message": "分组校验失败", "issues": errors},
             )
-        record.partial_ir[group_name] = copy.deepcopy(payload.value)
+        candidate = copy.deepcopy(record.partial_ir)
+        candidate[group_name] = copy.deepcopy(payload.value)
+        summary: dict[str, Any] = {}
+        if group_name == "transactions":
+            candidate, summary = reconcile_transaction_code_changes_with_summary(
+                record.partial_ir, candidate
+            )
+            if summary.get("renamed") or summary.get("removed"):
+                LOGGER.info(
+                    "交易码引用级联 sessionId=%s renamed=%s removed=%s affected=%s",
+                    session_id,
+                    summary["renamed"],
+                    summary["removed"],
+                    summary["affected"],
+                )
+        reference_errors = reference_integrity_errors(candidate)
+        if reference_errors:
+            LOGGER.warning(
+                "确认分组写入被拒绝 sessionId=%s group=%s reasons=%s",
+                session_id,
+                group_name,
+                reference_errors,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "交易码引用校验失败，请检查其它分组中的旧交易码",
+                    "issues": reference_errors,
+                },
+            )
+        record.partial_ir = candidate
         record.pending = finalize_pending_group(
             record.partial_ir,
             record.pending,
             group_name,
         )
         LOGGER.info(
-            "确认分组已更新 sessionId=%s group=%s remainingPending=%d",
+            "确认分组写入完成 sessionId=%s group=%s transactionCodes=%s "
+            "entryCount=%d remainingPending=%d",
             session_id,
             group_name,
+            transaction_codes(record.partial_ir),
+            _group_entry_count(record.partial_ir, group_name),
             len(record.pending),
         )
-        return _agent_payload(session_id, record)
+        payload_result = _agent_payload(session_id, record)
+        if summary.get("renamed") or summary.get("removed"):
+            payload_result["changeSummary"] = summary
+        return payload_result
 
     @app.post("/api/agent/{session_id}/continue")
     def continue_agent(

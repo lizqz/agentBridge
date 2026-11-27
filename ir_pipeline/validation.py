@@ -84,6 +84,106 @@ def _walk_fields(fields: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
         yield from _walk_fields(field.get("subFields") or [])
 
 
+def reference_integrity_errors(partial_ir: dict[str, Any]) -> list[str]:
+    """Check transaction-code references without requiring every group to be complete.
+
+    Saving one group must not be blocked by groups that are still being edited,
+    so this only rejects states that would break downstream generation:
+    duplicate codes, references to unknown codes, and entry-type mismatches.
+    """
+    transactions = partial_ir.get("transactions")
+    if not isinstance(transactions, list):
+        return []
+    codes = [
+        str(item.get("transactionCode") or "")
+        for item in transactions
+        if isinstance(item, dict)
+    ]
+    known = {code for code in codes if code}
+    failures: list[str] = []
+    duplicates = _duplicates([code for code in codes if code])
+    if duplicates:
+        failures.append("transactions.transactionCode 重复: " + ", ".join(duplicates))
+
+    def unknown(label: str, actual: list[str]) -> None:
+        unknown_codes = sorted(set(actual) - known)
+        duplicated = _duplicates(actual)
+        if unknown_codes:
+            failures.append(f"{label} 引用未知交易: {', '.join(unknown_codes)}")
+        if duplicated:
+            failures.append(f"{label} 重复交易: {', '.join(duplicated)}")
+
+    field_tables = partial_ir.get("fieldTables")
+    if isinstance(field_tables, list):
+        unknown(
+            "fieldTables",
+            [
+                str(item.get("transactionCode") or "")
+                for item in field_tables
+                if isinstance(item, dict) and item.get("transactionCode")
+            ],
+        )
+
+    cryptography = partial_ir.get("cryptography")
+    if isinstance(cryptography, dict):
+        policies = cryptography.get("policies")
+        if isinstance(policies, list):
+            unknown(
+                "cryptography.policies",
+                [
+                    str(item.get("transactionCode") or "")
+                    for item in policies
+                    if isinstance(item, dict) and item.get("transactionCode")
+                ],
+            )
+
+    communications = partial_ir.get("communications")
+    if isinstance(communications, list):
+        unknown(
+            "communications",
+            [
+                str(code)
+                for item in communications
+                if isinstance(item, dict)
+                for code in (item.get("transactionCodes") or [])
+            ],
+        )
+
+    code_tables = partial_ir.get("codeTables")
+    if isinstance(code_tables, list):
+        for table in code_tables:
+            if not isinstance(table, dict):
+                continue
+            unknown_codes = sorted(
+                set(str(code) for code in (table.get("transactionCodes") or []))
+                - known
+            )
+            if unknown_codes:
+                failures.append(
+                    f"码表 {table.get('codeSetId')} 引用未知交易: "
+                    + ", ".join(unknown_codes)
+                )
+
+    transaction_by_code = {
+        str(item.get("transactionCode")): item
+        for item in transactions
+        if isinstance(item, dict) and item.get("transactionCode")
+    }
+    if isinstance(communications, list):
+        for communication in communications:
+            if not isinstance(communication, dict):
+                continue
+            for code in communication.get("transactionCodes") or []:
+                transaction = transaction_by_code.get(str(code))
+                if (
+                    transaction
+                    and transaction.get("entryType")
+                    != communication.get("entryType")
+                ):
+                    failures.append(f"交易 {code} 的入口类型前后不一致")
+    return failures
+
+
 def validate_predecision_ir(partial_ir: dict[str, Any]) -> list[str]:
     """Validate the official first five groups without inventing decisions."""
     failures: list[str] = []

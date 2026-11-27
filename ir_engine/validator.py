@@ -22,10 +22,9 @@ from ir_engine.common import (
     IRValidationError,
     canonical_ir_hash,
     canonical_json,
-
+    code_tables_for_generation,
     java_comment,
     package_path,
-    referenced_code_tables,
     sha256_file,
     transaction_contract_class,
     upper_first,
@@ -1125,11 +1124,7 @@ def check_ir_landing(
         manager_path = impl_root / "manager" / f"{artifact['managerClassName']}.java"
         context_path = impl_root / "manager" / f"{artifact['contextClassName']}.java"
         interact_path = impl_root / "impl" / f"{artifact['interactClassName']}.java"
-        repository_class = artifact["classBaseName"] + "Repository"
-        repository_path = impl_root / "repository" / f"{repository_class}.java"
-        repository_impl_path = (
-            impl_root / "repository" / f"InMemory{repository_class}.java"
-        )
+
         entry_name = artifact["classBaseName"] + (
             "Controller" if transactions[tx]["entryType"] == "HTTP" else "SocketHandler"
         )
@@ -1142,14 +1137,7 @@ def check_ir_landing(
             ("interact", interact_path),
             ("entry", entry_path),
         ]
-        if layered:
-            checks.extend(
-                [
-                    ("repository", repository_path),
-                    ("repository implementation", repository_impl_path),
-                ]
-            )
-        else:
+        if not layered:
             checks.insert(3, ("context", context_path))
         for label, path in checks:
             if not path.is_file():
@@ -1393,7 +1381,7 @@ def check_ir_landing(
     )
 
     code_tables = sorted(
-        referenced_code_tables(ir), key=lambda item: item["codeSetId"]
+        code_tables_for_generation(ir), key=lambda item: item["codeSetId"]
     )
     enum_path = impl_root / "constant" / "GeneratedCodeEnum.java"
     expected_code_files: set[Path] = set()
@@ -1534,12 +1522,7 @@ def check_ir_landing(
     if layered:
         for artifact in decisions["artifactNames"]:
             base = artifact["classBaseName"]
-            expected_files.add(
-                impl_root / "repository" / f"{base}Repository.java"
-            )
-            expected_files.add(
-                impl_root / "repository" / f"InMemory{base}Repository.java"
-            )
+
             tx = artifact["transactionCode"]
             if transactions[tx]["entryType"] == "HTTP":
                 expected_files.add(

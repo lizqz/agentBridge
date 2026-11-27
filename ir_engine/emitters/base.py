@@ -19,8 +19,7 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     "context": "context.java.tpl",
     "manager": "manager.java.tpl",
     "interact": "interact.java.tpl",
-    "repository": "repository.java.tpl",
-    "repository-inmemory": "repository_inmemory.java.tpl",
+
     "exception-handler": "exception_handler.java.tpl",
     "token-service": "token_service.java.tpl",
     "token-store": "token_store.java.tpl",

@@ -38,12 +38,13 @@ from ir_engine.common import (
     IRValidationError,
     canonical_ir_hash,
     canonical_json,
+    code_tables_for_generation,
     java_class_from_id,
     java_comment,
     java_constant,
     java_string,
     package_path,
-    referenced_code_tables,
+
     require_java_field_names,
     sha256_file,
     transaction_contract_class,
@@ -54,13 +55,15 @@ from ir_engine.common import (
 from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
 from ir_engine.code_enum import render_code_enum_source
 from ir_engine.rendering import (
-
+    RESULT_MESSAGE_FIELD_NAMES,
+    RESULT_STATUS_FIELD_NAMES,
     accessor_lines,
     collect_type_imports,
     field_java_type,
     field_javadoc,
     nested_dto_class_name,
     nested_key,
+    response_initializer_lines,
 )
 from ir_engine.managed import (
     IGNORE_FILE,
@@ -208,7 +211,7 @@ def _validate_generation_contract(ir: dict[str, Any]) -> None:
 
     code_classes = [
         java_class_from_id(item["codeSetId"], "Code")
-        for item in referenced_code_tables(ir)
+        for item in code_tables_for_generation(ir)
     ]
     duplicate_code_classes = sorted(
         {name for name in code_classes if code_classes.count(name) > 1}
@@ -649,19 +652,8 @@ def _error_field_names(ctx: GenerationContext) -> tuple[str, str]:
     return status or "code", message or "message"
 
 
-_INTERACT_STATUS_NAMES = {
-    *_ERROR_STATUS_NAMES,
-    "responsecode",
-    "respcode",
-    "returnstatus",
-    "errorno",
-}
-_INTERACT_MESSAGE_NAMES = {
-    *_ERROR_MESSAGE_NAMES,
-    "responsemessage",
-    "respmsg",
-    "returnmessage",
-}
+_INTERACT_STATUS_NAMES = RESULT_STATUS_FIELD_NAMES
+_INTERACT_MESSAGE_NAMES = RESULT_MESSAGE_FIELD_NAMES
 _INTERACT_STATUS_HINTS = ("状态码", "返回码", "返回代码", "响应码", "状态")
 _INTERACT_MESSAGE_HINTS = ("响应说明", "返回信息", "错误信息", "错误描述", "说明", "信息")
 
@@ -763,6 +755,7 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
         item["transactionCode"]: item for item in ctx.manifest["transactions"]
     }
     layered = ctx.profile.name == "spring-boot"
+    generation_code_tables = code_tables_for_generation(ctx.ir) if layered else []
     if layered:
         _write_service_infrastructure(ctx, java_root, base_package)
 
@@ -775,41 +768,7 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
         transaction_contract = transaction_contract_class(artifact["classBaseName"])
         manager_path = java_root / "manager" / f"{artifact['managerClassName']}.java"
         interact_path = java_root / "impl" / f"{artifact['interactClassName']}.java"
-        repository_class = artifact["classBaseName"] + "Repository"
-        repository_inmemory_class = "InMemory" + repository_class
-        if layered:
-            repository_path = java_root / "repository" / f"{repository_class}.java"
-            repository_impl_path = (
-                java_root / "repository" / f"{repository_inmemory_class}.java"
-            )
-            ctx.writer.write(
-                repository_path,
-                ctx.engine.render(
-                    ctx.profile.template("repository"),
-                    {
-                        "package": f"{base_package}.repository",
-                        "base_package": base_package,
-                        "repository_class": repository_class,
-                        "request_class": artifact["requestClassName"],
-                        "response_class": artifact["responseClassName"],
-                    },
-                ),
-            )
-            ctx.writer.write(
-                repository_impl_path,
-                ctx.engine.render(
-                    ctx.profile.template("repository-inmemory"),
-                    {
-                        "package": f"{base_package}.repository",
-                        "base_package": base_package,
-                        "repository_class": repository_class,
-                        "repository_inmemory_class": repository_inmemory_class,
-                        "request_class": artifact["requestClassName"],
-                        "response_class": artifact["responseClassName"],
-                    },
-                ),
-            )
-        else:
+        if not layered:
             context_path = (
                 java_root / "manager" / f"{artifact['contextClassName']}.java"
             )
@@ -829,14 +788,21 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
         if layered:
             token_field = _token_request_field(ctx, tx)
             has_token = _has_token_field(ctx)
+            initializers = response_initializer_lines(
+                field_by_tx[tx]["responseFields"],
+                generation_code_tables,
+                tx,
+            )
             manager_values = {
                 "package": f"{base_package}.manager",
                 "base_package": base_package,
                 "manager_class": artifact["managerClassName"],
-                "repository_class": repository_class,
                 "request_class": artifact["requestClassName"],
                 "response_class": artifact["responseClassName"],
                 "transaction_code_java": java_string(tx),
+                "response_initializers": (
+                    "\n".join(initializers) + "\n" if initializers else ""
+                ),
                 "token_imports": (
                     f"\nimport {base_package}.security.TokenService;"
                     if has_token
@@ -847,11 +813,10 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                     if has_token
                     else ""
                 ),
-                "token_ctor_params": (
-                    ", TokenService tokenService" if has_token else ""
-                ),
-                "token_ctor_assign": (
-                    "\n        this.tokenService = tokenService;"
+                "constructor_block": (
+                    f"\n\n    public {artifact['managerClassName']}(TokenService tokenService) {{\n"
+                    "        this.tokenService = tokenService;\n"
+                    "    }"
                     if has_token
                     else ""
                 ),
@@ -980,14 +945,7 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
             "entrySource": str(entry_path.relative_to(ctx.output_dir)),
             "entryClassName": entry_class,
         }
-        if layered:
-            update["repositorySource"] = str(
-                repository_path.relative_to(ctx.output_dir)
-            )
-            update["repositoryImplementationSource"] = str(
-                repository_impl_path.relative_to(ctx.output_dir)
-            )
-        else:
+        if not layered:
             update["contextSource"] = str(
                 context_path.relative_to(ctx.output_dir)
             )
@@ -1169,7 +1127,7 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
     )
 
     code_tables = sorted(
-        referenced_code_tables(ctx.ir), key=lambda item: item["codeSetId"]
+        code_tables_for_generation(ctx.ir), key=lambda item: item["codeSetId"]
     )
     if code_tables:
         enum_path = java_root / "constant" / "GeneratedCodeEnum.java"

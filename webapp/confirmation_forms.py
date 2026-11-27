@@ -147,6 +147,179 @@ def apply_transaction_form(
     return updated
 
 
+def _transaction_code_changes(
+    previous: list[dict[str, Any]], current: list[dict[str, Any]]
+) -> tuple[dict[str, str], list[str]]:
+    """Detect renames by position plus an unchanged ``transactionName``.
+
+    A code change with a renamed interface cannot be distinguished from a
+    delete plus an add, so it is treated as a deletion and stale references are
+    cleaned instead of being silently carried over.
+    """
+    renamed: dict[str, str] = {}
+    removed: list[str] = []
+    for index, old in enumerate(previous):
+        if not isinstance(old, dict):
+            continue
+        old_code = str(old.get("transactionCode") or "")
+        if not old_code:
+            continue
+        new = current[index] if index < len(current) else None
+        if isinstance(new, dict):
+            new_code = str(new.get("transactionCode") or "")
+            if new_code == old_code:
+                continue
+            if (
+                new_code
+                and old.get("transactionName") == new.get("transactionName")
+            ):
+                renamed[old_code] = new_code
+                continue
+        removed.append(old_code)
+    return renamed, removed
+
+
+def reconcile_transaction_code_changes(
+    previous_ir: dict[str, Any], candidate_ir: dict[str, Any]
+) -> dict[str, Any]:
+    """Rewrite transaction-code references after a rename or deletion."""
+    reconciled, _ = reconcile_transaction_code_changes_with_summary(
+        previous_ir, candidate_ir
+    )
+    return reconciled
+
+
+def reconcile_transaction_code_changes_with_summary(
+    previous_ir: dict[str, Any], candidate_ir: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rewrite references and return a compact, log-safe change summary.
+
+    ``candidate_ir`` is mutated in place. Renamed codes keep their configured
+    bindings; removed codes have every reference dropped so a stale
+    communication can never reach the generation gate. The summary only holds
+    counts and code mappings, so it is safe to log without payload dumps.
+    """
+    summary: dict[str, Any] = {
+        "renamed": {},
+        "removed": [],
+        "affected": {
+            "fieldTables": {"renamed": 0, "removed": 0},
+            "codeTables": {"rewritten": 0, "droppedCodes": 0},
+            "policies": {"renamed": 0, "removed": 0},
+            "communications": {"renamed": 0, "removed": 0, "idsRewritten": 0},
+        },
+    }
+    previous = previous_ir.get("transactions")
+    current = candidate_ir.get("transactions")
+    if not isinstance(previous, list) or not isinstance(current, list):
+        return candidate_ir, summary
+    renamed, removed = _transaction_code_changes(previous, current)
+    summary["renamed"] = dict(renamed)
+    summary["removed"] = list(removed)
+    if not renamed and not removed:
+        return candidate_ir, summary
+    removed_set = set(removed)
+    affected = summary["affected"]
+
+    def rewrite(code: Any) -> str | None:
+        rendered = str(code or "")
+        if rendered in removed_set:
+            return None
+        return renamed.get(rendered, rendered)
+
+    def rewrite_codes(values: Any) -> list[str]:
+        result: list[str] = []
+        for code in values or []:
+            rendered = rewrite(code)
+            if rendered is not None and rendered not in result:
+                result.append(rendered)
+        return result
+
+    field_tables = candidate_ir.get("fieldTables")
+    if isinstance(field_tables, list):
+        retained_tables: list[Any] = []
+        for table in field_tables:
+            if not isinstance(table, dict):
+                retained_tables.append(table)
+                continue
+            original = str(table.get("transactionCode") or "")
+            rendered = rewrite(original)
+            if rendered is None:
+                affected["fieldTables"]["removed"] += 1
+                continue
+            if rendered != original:
+                affected["fieldTables"]["renamed"] += 1
+            retained_tables.append({**table, "transactionCode": rendered})
+        candidate_ir["fieldTables"] = retained_tables
+
+    cryptography = candidate_ir.get("cryptography")
+    if isinstance(cryptography, dict):
+        policies = cryptography.get("policies")
+        if isinstance(policies, list):
+            retained_policies: list[Any] = []
+            for policy in policies:
+                if not isinstance(policy, dict):
+                    retained_policies.append(policy)
+                    continue
+                original = str(policy.get("transactionCode") or "")
+                rendered = rewrite(original)
+                if rendered is None:
+                    affected["policies"]["removed"] += 1
+                    continue
+                if rendered != original:
+                    affected["policies"]["renamed"] += 1
+                retained_policies.append({**policy, "transactionCode": rendered})
+            cryptography["policies"] = retained_policies
+
+    communications = candidate_ir.get("communications")
+    if isinstance(communications, list):
+        retained_bindings: list[Any] = []
+        for item in communications:
+            if not isinstance(item, dict):
+                retained_bindings.append(item)
+                continue
+            original_codes = [str(code) for code in (item.get("transactionCodes") or [])]
+            codes = rewrite_codes(original_codes)
+            if not codes:
+                affected["communications"]["removed"] += 1
+                continue
+            if codes != original_codes:
+                affected["communications"]["renamed"] += 1
+            binding = {**item, "transactionCodes": codes}
+            communication_id = str(item.get("communicationId") or "")
+            for old_code, new_code in renamed.items():
+                if communication_id == f"{old_code}_COMMUNICATION":
+                    binding["communicationId"] = f"{new_code}_COMMUNICATION"
+                    affected["communications"]["idsRewritten"] += 1
+                    break
+            else:
+                for old_code in removed_set:
+                    if communication_id == f"{old_code}_COMMUNICATION":
+                        binding["communicationId"] = f"{codes[0]}_COMMUNICATION"
+                        affected["communications"]["idsRewritten"] += 1
+                        break
+            retained_bindings.append(binding)
+        candidate_ir["communications"] = retained_bindings
+
+    code_tables = candidate_ir.get("codeTables")
+    if isinstance(code_tables, list):
+        for table in code_tables:
+            if not isinstance(table, dict):
+                continue
+            original_codes = [
+                str(code) for code in (table.get("transactionCodes") or [])
+            ]
+            rewritten = rewrite_codes(original_codes)
+            if rewritten != original_codes:
+                affected["codeTables"]["rewritten"] += 1
+                affected["codeTables"]["droppedCodes"] += len(
+                    set(original_codes) - set(rewritten) - set(renamed)
+                )
+            table["transactionCodes"] = rewritten
+
+    return candidate_ir, summary
+
+
 def _optional_int(value: Any, label: str, *, minimum: int = 1) -> int | None:
     if value in (None, ""):
         return None

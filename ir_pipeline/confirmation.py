@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any
 
 from ir_engine.common import write_text
 from ir_pipeline.validation import validate_group, validate_predecision_ir
+
+LOGGER = logging.getLogger(__name__)
 
 PREDECISION_GROUPS = (
     "transactions",
@@ -159,11 +162,52 @@ def _group_from_cross_error(error: str) -> str:
     return "communications"
 
 
+def prune_stale_pending(
+    partial_ir: dict[str, Any], pending: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop ``group:transactionCode`` items whose transaction code is gone.
+
+    Renaming or deleting a transaction rewrites the IR but cannot rewrite task
+    ids captured during extraction. Keeping them would make ``canContinue``
+    false forever because the frontend can no longer locate a matching
+    transaction.
+    """
+    transactions = partial_ir.get("transactions")
+    if not isinstance(transactions, list):
+        return copy.deepcopy(pending)
+    known = {
+        str(item.get("transactionCode") or "")
+        for item in transactions
+        if isinstance(item, dict) and item.get("transactionCode")
+    }
+    retained: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for item in pending:
+        task_id = str(item.get("taskId", ""))
+        group, separator, code = task_id.partition(":")
+        if (
+            separator
+            and code
+            and group in PREDECISION_GROUPS
+            and code not in known
+        ):
+            dropped.append(task_id)
+            continue
+        retained.append(copy.deepcopy(item))
+    if dropped:
+        LOGGER.info(
+            "已清理失效待确认项 count=%d taskIds=%s",
+            len(dropped),
+            dropped,
+        )
+    return retained
+
+
 def reconcile_pending_confirmations(
     partial_ir: dict[str, Any], pending: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Refresh the automatic cross-group item without asking for a JSON patch."""
-    actionable = actionable_pending(pending)
+    actionable = actionable_pending(prune_stale_pending(partial_ir, pending))
     cross_errors = validate_predecision_ir(partial_ir)
     if not cross_errors:
         return actionable

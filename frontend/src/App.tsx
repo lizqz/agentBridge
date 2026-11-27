@@ -141,6 +141,12 @@ type ConfirmationItem = {
   } | null
 }
 
+type ChangeSummary = {
+  renamed: Record<string, string>
+  removed: string[]
+  affected: Record<string, Record<string, number>>
+}
+
 type AgentSession = {
   sessionId: string
   stage: string
@@ -154,6 +160,31 @@ type AgentSession = {
     items?: PendingItem[]
   } | null
   canContinue: boolean
+  changeSummary?: ChangeSummary
+}
+
+function describeChangeSummary(summary?: ChangeSummary): string {
+  if (!summary) return ''
+  const renamed = Object.entries(summary.renamed || {})
+  const removed = summary.removed || []
+  if (!renamed.length && !removed.length) return ''
+  const affected = summary.affected || {}
+  const count = Object.values(affected).reduce((total, group) => {
+    if (!group || typeof group !== 'object') return total
+    return total + Object.values(group).reduce(
+      (sum, value) => sum + (typeof value === 'number' ? value : 0),
+      0,
+    )
+  }, 0)
+  const parts: string[] = []
+  if (renamed.length) {
+    parts.push(`交易码 ${renamed.map(([before, after]) => `${before} → ${after}`).join('、')} 的引用已同步`)
+  }
+  if (removed.length) {
+    parts.push(`已清理 ${removed.join('、')} 的残留引用`)
+  }
+  parts.push(`共处理 ${count} 处`)
+  return `已保存：${parts.join('；')}。`
 }
 
 type ConfirmationPreview = {
@@ -405,6 +436,7 @@ function confirmationTargetPath(item: PendingItem, partialIr: Record<string, unk
         return itemPath.replace(taskPath, `${group}.${itemIndex}`)
       }
     }
+    if (taskKey && itemIndex < 0) return group
     return itemPath
   }
 
@@ -1225,6 +1257,8 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
   const [draft, setDraft] = useState(() => JSON.stringify(sessionGroupValue(session, initial), null, 2))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [groupWriteNotice, setGroupWriteNotice] = useState('')
+  useEffect(() => { setGroupWriteNotice('') }, [active])
   const [expanded, setExpanded] = useState(false)
   const [attentionMessage, setAttentionMessage] = useState('')
   const [focusRequest, setFocusRequest] = useState<{ id: number; group: string; path: string; message: string } | null>(null)
@@ -1521,6 +1555,7 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
       })
       clearAttention()
       syncCommittedGroup(response, active)
+      setGroupWriteNotice(describeChangeSummary(response.changeSummary))
     } catch (requestError) {
       setError((requestError as Error).message)
     } finally { setSaving(false) }
@@ -1560,6 +1595,7 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
             <button type="button" onClick={clearAttention} aria-label="关闭校对提示" title="关闭提示"><X size={15} /></button>
           </div>
         ) : null}
+        {groupWriteNotice ? <StatusLine type="success">{groupWriteNotice}</StatusLine> : null}
         <div className="confirmation-content">
           <div className={`confirmation-layout ${pendingConfirmations.length === 0 ? 'is-confirmed' : ''}`}>
           <aside className="pending-panel" aria-label="待确认项导航">

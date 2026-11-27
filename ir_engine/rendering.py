@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ir_engine.common import java_comment, upper_first
+from ir_engine.common import java_comment, java_string, upper_first
 
 TARGET_TYPES: dict[str, tuple[str, str | None]] = {
     "STRING": ("String", None),
@@ -167,3 +167,100 @@ def accessor_lines(java_type: str, name: str) -> list[str]:
         "    }",
         "",
     ]
+
+DEFAULT_SUCCESS_CODE = "000000"
+DEFAULT_SUCCESS_MESSAGE = "成功"
+
+RESULT_STATUS_FIELD_NAMES = {
+    "status",
+    "code",
+    "retcode",
+    "resultcode",
+    "returncode",
+    "responsecode",
+    "respcode",
+    "returnstatus",
+    "errorno",
+}
+RESULT_MESSAGE_FIELD_NAMES = {
+    "message",
+    "msg",
+    "retmsg",
+    "errmsg",
+    "errormessage",
+    "responsemessage",
+    "respmsg",
+    "returnmessage",
+}
+_RESULT_SCALAR_TYPES = {"STRING", "INTEGER", "LONG"}
+
+
+def _result_literal(code: str, target_type: str) -> str:
+    if target_type in {"INTEGER", "LONG"}:
+        return code.lstrip("0") or "0"
+    return java_string(code)
+
+
+def success_code_for_field(
+    field: dict[str, Any],
+    code_tables: list[dict[str, Any]],
+    transaction_code: str,
+) -> str | None:
+    """Return the document success code for a field, if a TARGET table declares it."""
+    dimension = str(field.get("codeDimension") or "").strip()
+    if not dimension:
+        return None
+    for table in code_tables:
+        if str(table.get("dimensionName") or "").strip() != dimension:
+            continue
+        if str(table.get("codeSetRole") or "").upper() != "TARGET":
+            continue
+        if str(table.get("scope") or "").upper() == "TRANSACTION":
+            codes = {
+                str(item) for item in (table.get("transactionCodes") or [])
+            }
+            if codes and transaction_code not in codes:
+                continue
+        for value in table.get("values") or []:
+            if "成功" in str(value.get("meaning") or ""):
+                return str(value.get("code") or "")
+    return None
+
+
+def response_initializer_lines(
+    fields: list[dict[str, Any]],
+    code_tables: list[dict[str, Any]],
+    transaction_code: str,
+    *,
+    indent: str = "        ",
+) -> list[str]:
+    """Render deterministic success defaults for a response DTO.
+
+    Only top-level scalar result fields are initialised. A transaction-level
+    TARGET code table wins; the public result table is the fallback for fields
+    that declare no code dimension. Message fields are text-only.
+    """
+    lines: list[str] = []
+    for field in fields or []:
+        if not isinstance(field, dict) or field.get("subFields"):
+            continue
+        target_type = str(
+            (field.get("type") or {}).get("targetType") or ""
+        ).upper()
+        if target_type not in _RESULT_SCALAR_TYPES:
+            continue
+        name = str(field.get("name") or "")
+        folded = name.casefold()
+        accessor = upper_first(name)
+        if folded in RESULT_STATUS_FIELD_NAMES:
+            code = success_code_for_field(field, code_tables, transaction_code)
+            if code is None:
+                code = DEFAULT_SUCCESS_CODE
+            literal = _result_literal(code, target_type)
+            lines.append(f"{indent}response.set{accessor}({literal});")
+        elif folded in RESULT_MESSAGE_FIELD_NAMES:
+            lines.append(
+                f"{indent}response.set{accessor}("
+                f"{java_string(DEFAULT_SUCCESS_MESSAGE)});"
+            )
+    return lines

@@ -22,8 +22,8 @@ from ir_engine.artifact_contract import (
 from ir_engine.code_enum import render_code_enum_source
 from ir_engine.common import (
     canonical_json,
+    code_tables_for_generation,
     java_comment,
-    referenced_code_tables,
     require_java_field_names,
     sha256_file,
     validate_and_load_ir,
@@ -139,7 +139,7 @@ def extend_project_copy(
     base_package = str((plan.template.get("basePackage") or {}).get("value") or "")
     skipped_artifacts: list[dict[str, Any]] = []
     code_tables = sorted(
-        referenced_code_tables(plan.ir), key=lambda item: item["codeSetId"]
+        code_tables_for_generation(plan.ir), key=lambda item: item["codeSetId"]
     )
     if code_enum_relative and code_tables and base_package:
         code_enum_target = plan.project_dir / code_enum_relative

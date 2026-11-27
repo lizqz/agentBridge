@@ -205,17 +205,17 @@ class IrTemplateEngineTests(unittest.TestCase):
         report = validate_project(ir_path, project)
 
         self.assertEqual(
-            ["CATEGORY_SOURCE", "CATEGORY_TARGET"],
+            ["CATEGORY_SOURCE", "CATEGORY_TARGET", "COMMON_RESULT"],
             [item["codeSetId"] for item in manifest["codeTables"]],
         )
         self.assertFalse(list(project.rglob("UnusedSourceCode.java")))
         ir_landing = next(
             item for item in report["checks"] if item["id"] == "ir_landing"
         )
-        self.assertEqual(2, ir_landing["details"]["codeSetCount"])
+        self.assertEqual(3, ir_landing["details"]["codeSetCount"])
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
-    def test_zero_referenced_dimensions_generate_no_code_enums(self) -> None:
+    def test_zero_referenced_dimensions_generate_only_public_result_enum(self) -> None:
         ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
         for table in ir["fieldTables"]:
             for direction in ("requestFields", "responseFields"):
@@ -235,18 +235,21 @@ class IrTemplateEngineTests(unittest.TestCase):
         manifest = generate_project(ir_path, project)
         report = validate_project(ir_path, project)
 
-        self.assertEqual([], manifest["codeTables"])
+        self.assertEqual(
+            ["COMMON_RESULT"],
+            [item["codeSetId"] for item in manifest["codeTables"]],
+        )
         enum_path = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
             / "constant/GeneratedCodeEnum.java"
         )
-        self.assertFalse(enum_path.exists())
+        self.assertTrue(enum_path.exists())
         ir_landing = next(
             item for item in report["checks"] if item["id"] == "ir_landing"
         )
-        self.assertEqual(0, ir_landing["details"]["codeSetCount"])
-        self.assertEqual(0, ir_landing["details"]["codeValueCount"])
+        self.assertEqual(1, ir_landing["details"]["codeSetCount"])
+        self.assertEqual(2, ir_landing["details"]["codeValueCount"])
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
     def test_referenced_dimension_keeps_source_and_target_code_tables(self) -> None:
@@ -256,7 +259,7 @@ class IrTemplateEngineTests(unittest.TestCase):
         report = validate_project(IR_PATH, project)
 
         self.assertEqual(
-            {"CATEGORY_SOURCE", "CATEGORY_TARGET"},
+            {"CATEGORY_SOURCE", "CATEGORY_TARGET", "COMMON_RESULT"},
             {item["codeSetId"] for item in manifest["codeTables"]},
         )
         enum_path = next(project.rglob("GeneratedCodeEnum.java"))
