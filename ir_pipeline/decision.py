@@ -133,8 +133,76 @@ def _java_name(value: str) -> str:
     return result
 
 
+_JAVA_METHOD_KEYWORDS = frozenset(
+    {
+        "abstract",
+        "assert",
+        "boolean",
+        "break",
+        "byte",
+        "case",
+        "catch",
+        "char",
+        "class",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extends",
+        "final",
+        "finally",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "implements",
+        "import",
+        "instanceof",
+        "int",
+        "interface",
+        "long",
+        "native",
+        "new",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "short",
+        "static",
+        "strictfp",
+        "super",
+        "switch",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "transient",
+        "try",
+        "void",
+        "volatile",
+        "while",
+        "true",
+        "false",
+        "null",
+        "var",
+        "record",
+        "sealed",
+        "permits",
+        "yield",
+        "_",
+    }
+)
+
+
 def _method_name(class_name: str) -> str:
-    return class_name[:1].lower() + class_name[1:]
+    result = class_name[:1].lower() + class_name[1:]
+    if result in _JAVA_METHOD_KEYWORDS:
+        return "do" + class_name[:1].upper() + class_name[1:]
+    return result
 
 
 def _identifier(value: str) -> str:
@@ -223,6 +291,7 @@ def _artifact_names(partial_ir: dict[str, Any]) -> list[dict[str, Any]]:
     endpoints_by_code = _endpoint_by_code(partial_ir)
     results: list[dict[str, Any]] = []
     used_classes: set[str] = set()
+    used_methods: set[str] = set()
     for transaction in partial_ir["transactions"]:
         transaction_code = transaction["transactionCode"]
         identifier_source = str(transaction.get("identifierSource") or "").strip()
@@ -237,12 +306,19 @@ def _artifact_names(partial_ir: dict[str, Any]) -> list[dict[str, Any]]:
             if class_base in used_classes:
                 raise ValueError(f"交易码生成 Java 类名冲突: {class_base}")
         used_classes.add(class_base)
+        api_method = _method_name(class_base)
+        if api_method in used_methods:
+            suffix = 2
+            while f"{api_method}{suffix}" in used_methods:
+                suffix += 1
+            api_method = f"{api_method}{suffix}"
+        used_methods.add(api_method)
         results.append(
             {
                 "transactionCode": transaction_code,
                 "apiContract": _api_contract(transaction, field_by_tx[transaction_code]),
                 "classBaseName": class_base,
-                "apiMethodName": _method_name(class_base),
+                "apiMethodName": api_method,
                 "requestClassName": class_base + "Request",
                 "responseClassName": class_base + "Response",
                 "interactClassName": class_base + "InteractImpl",
