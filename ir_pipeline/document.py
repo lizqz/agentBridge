@@ -836,8 +836,77 @@ def _raw_docx_tables(path: Path) -> list[dict[str, Any]]:
     return result
 
 
-def _field_table_evidence(table: ParsedTable) -> list[dict[str, Any]]:
+_SECTION_CODE_RE = re.compile(r"(?<!\d)(\d+)\.(\d+)(?!\d)")
+_SECTION_TITLE_RE = re.compile(r"^\s*(\d+)\.(\d+)\s*[.．、]?\s*\S")
+_HTTP_PATH_SEGMENT_RE = re.compile(
+    r"https?://[^\s/]+/(?:[^\s/?#]+/)*([A-Za-z][A-Za-z0-9_.-]{1,31})(?=[/?#\s]|$)",
+    re.IGNORECASE,
+)
+_NON_CODE_PATH_TOKENS = frozenset(
+    {"api", "apis", "rest", "http", "https", "port", "index", "v1", "v2", "v3", "xxx"}
+)
+
+
+def _section_id(title: str) -> str | None:
+    match = _SECTION_CODE_RE.search(title or "")
+    if not match:
+        return None
+    return f"{match.group(1)}.{match.group(2)}"
+
+
+def _section_transaction_code(title: str) -> str | None:
+    section = _section_id(title)
+    return f"SECTION_{section.replace('.', '_')}" if section else None
+
+
+def document_http_tokens(paragraphs: list[str]) -> list[str]:
+    tokens: list[str] = []
+    for text in paragraphs:
+        for match in _HTTP_PATH_SEGMENT_RE.finditer(str(text)):
+            token = match.group(1)
+            if token.casefold() in _NON_CODE_PATH_TOKENS:
+                continue
+            if token not in tokens:
+                tokens.append(token)
+    return tokens
+
+
+def _section_http_tokens(paragraphs: list[str]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    current: str | None = None
+    for text in paragraphs:
+        title_match = _SECTION_TITLE_RE.match(str(text))
+        if title_match:
+            current = f"{title_match.group(1)}.{title_match.group(2)}"
+        if not current:
+            continue
+        for match in _HTTP_PATH_SEGMENT_RE.finditer(str(text)):
+            token = match.group(1)
+            if token.casefold() in _NON_CODE_PATH_TOKENS:
+                continue
+            mapping.setdefault(current, token)
+    return mapping
+
+
+def _field_table_evidence(
+    table: ParsedTable,
+    section_http_tokens: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     records = table.records()
+    section_id = _section_id(table.title)
+    section_code = table.interface_code
+    identifier_source: str | None = (
+        "TRANSACTION_CODE" if section_code else None
+    )
+    if not section_code:
+        token = (section_http_tokens or {}).get(section_id or "")
+        if token:
+            section_code = token.upper()
+            identifier_source = "HTTP_ROUTE"
+        else:
+            section_code = _section_transaction_code(table.title)
+            if section_code:
+                identifier_source = "SECTION"
     directions = table.row_directions
     if len(directions) != len(records):
         directions = [table.direction for _record in records]
@@ -855,7 +924,8 @@ def _field_table_evidence(table: ParsedTable) -> list[dict[str, Any]]:
             {
                 "tableIndex": table.index,
                 "title": title,
-                "transactionCode": table.interface_code,
+                "transactionCode": section_code,
+                "identifierSource": identifier_source,
                 "direction": direction,
                 "headers": table.headers,
                 "rows": rows,
@@ -864,7 +934,9 @@ def _field_table_evidence(table: ParsedTable) -> list[dict[str, Any]]:
     return result
 
 
-def load_document_evidence(path: Path) -> DocumentEvidence:
+def load_document_evidence(
+    path: Path, *, header_mapper: Any | None = None
+) -> DocumentEvidence:
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"接口文档不存在: {resolved}")
@@ -896,12 +968,13 @@ def load_document_evidence(path: Path) -> DocumentEvidence:
             for index, block_ordinal, text in paragraph_items
         ]
         raw_tables = _raw_docx_tables(resolved)
-        parsed = parse_docx(resolved)
+        parsed = parse_docx(resolved, header_mapper=header_mapper)
+        section_http_tokens = _section_http_tokens(paragraphs)
         field_tables = [
             item
             for table in parsed.tables
             if table.kind == FIELD_TABLE
-            for item in _field_table_evidence(table)
+            for item in _field_table_evidence(table, section_http_tokens)
         ]
         if not field_tables:
             field_tables = _text_field_tables(paragraphs)

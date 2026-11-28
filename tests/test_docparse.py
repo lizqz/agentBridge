@@ -283,5 +283,108 @@ class DocxParsingTests(unittest.TestCase):
         )
 
 
+class ContentHeaderInferenceTests(unittest.TestCase):
+    def test_extended_headers_recognize_data_content(self):
+        self.assertEqual(
+            FIELD_TABLE,
+            classify_table(["项目", "数据内容", "数据类型", "说明"]),
+        )
+        self.assertEqual(
+            FIELD_TABLE,
+            classify_table(["方向", "数据项", "数据格式", "备注说明"]),
+        )
+
+    def test_content_based_header_inference_for_unknown_wording(self):
+        document = Document()
+        document.add_heading("商贷查询接口（SL_LOAN_QUERY）", level=2)
+        table = document.add_table(rows=4, cols=4)
+        for cell, value in zip(
+            table.rows[0].cells, ("项目", "要素名称", "取值类型", "补充说明")
+        ):
+            cell.text = value
+        for row, values in zip(
+            table.rows[1:],
+            (
+                ("输入", "身份证", "string(18)", ""),
+                ("输出", "错误码", "String(2)", "00，表示有记录"),
+                ("输出", "贷款唯一识别号", "String(50)", "识别借款人多笔贷款的唯一识别数据项"),
+            ),
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(1, len(parsed.field_tables))
+        headers = parsed.field_tables[0].headers
+        self.assertIn("字段名称", headers)
+        self.assertIn("数据类型", headers)
+        self.assertIn("备注", headers)
+        self.assertEqual(
+            ["项目", "字段名称", "数据类型", "备注"],
+            headers,
+        )
+
+    def test_content_inference_ignores_revision_table(self):
+        document = Document()
+        table = document.add_table(rows=3, cols=3)
+        for cell, value in zip(table.rows[0].cells, ("修订日期", "版本号", "审核人")):
+            cell.text = value
+        for row, values in zip(
+            table.rows[1:],
+            (("2013-11-13", "1.0", "张三"), ("2014-01-01", "1.1", "李四")),
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(0, len(parsed.field_tables))
+        self.assertEqual([0], parsed.skipped_table_indices)
+
+    def test_content_inference_does_not_misclassify_code_table(self):
+        document = Document()
+        document.add_heading("数据字典", level=1)
+        document.add_heading("证件码表", level=2)
+        table = document.add_table(rows=3, cols=2)
+        for cell, value in zip(table.rows[0].cells, ("编码", "说明")):
+            cell.text = value
+        for row, values in zip(
+            table.rows[1:], (("01", "身份证"), ("02", "护照"))
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(1, len(parsed.code_tables))
+        self.assertEqual(0, len(parsed.field_tables))
+
+    def test_unrecognized_table_is_retained(self):
+        document = Document()
+        table = document.add_table(rows=3, cols=2)
+        for cell, value in zip(table.rows[0].cells, ("A", "B")):
+            cell.text = value
+        for row, values in zip(table.rows[1:], (("x1", "y1"), ("x2", "y2"))):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(0, len(parsed.tables))
+        self.assertEqual([0], parsed.skipped_table_indices)
+        self.assertEqual(1, len(parsed.unrecognized_tables))
+        self.assertEqual(["A", "B"], parsed.unrecognized_tables[0].headers)
+        self.assertEqual("未识别表", parsed.unrecognized_tables[0].kind_label)
+
+
 if __name__ == "__main__":
     unittest.main()

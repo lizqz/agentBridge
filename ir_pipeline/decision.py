@@ -155,17 +155,87 @@ def _api_contract(transaction: dict[str, Any], field_table: dict[str, Any]) -> s
     return "INTERACT"
 
 
+_HTTP_ROUTE_GENERIC_SEGMENTS = frozenset(
+    {"api", "apis", "rest", "http", "https", "xxx", "service", "services", "gateway"}
+)
+
+
+def _endpoint_by_code(partial_ir: dict[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for communication in partial_ir.get("communications") or []:
+        if not isinstance(communication, dict):
+            continue
+        http = communication.get("http")
+        if not isinstance(http, dict):
+            continue
+        endpoint = str(http.get("endpointPath") or "").strip()
+        if not endpoint:
+            continue
+        for code in communication.get("transactionCodes") or []:
+            if code:
+                result[str(code)] = endpoint
+    return result
+
+
+def _route_class_candidates(endpoint: str, transaction_code: str) -> list[str]:
+    path = str(endpoint or "").split("?")[0].split("#")[0]
+    if "://" in path:
+        remainder = path.split("://", 1)[1]
+        path = "/" + remainder.split("/", 1)[1] if "/" in remainder else ""
+    segments = [
+        segment
+        for segment in re.split(r"/+", path)
+        if segment
+        and not re.fullmatch(r"v\d+", segment, re.IGNORECASE)
+        and segment.casefold() not in _HTTP_ROUTE_GENERIC_SEGMENTS
+        and re.fullmatch(r"[A-Za-z0-9_-]+", segment)
+    ]
+    candidates: list[str] = []
+    if segments:
+        candidates.append(_java_name(segments[-1]))
+    if len(segments) >= 2:
+        candidates.append(_java_name("_".join(segments[-2:])))
+    if len(segments) >= 3:
+        candidates.append(_java_name("_".join(segments)))
+    candidates.append(_java_name(transaction_code))
+    unique: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in unique:
+            unique.append(candidate)
+    return unique
+
+
+def _pick_class_base(candidates: list[str], used: set[str]) -> str:
+    for candidate in candidates:
+        if candidate not in used:
+            return candidate
+    base = candidates[0] if candidates else "Tx"
+    suffix = 2
+    while f"{base}{suffix}" in used:
+        suffix += 1
+    return f"{base}{suffix}"
+
+
 def _artifact_names(partial_ir: dict[str, Any]) -> list[dict[str, Any]]:
     field_by_tx = {
         item["transactionCode"]: item for item in partial_ir["fieldTables"]
     }
+    endpoints_by_code = _endpoint_by_code(partial_ir)
     results: list[dict[str, Any]] = []
     used_classes: set[str] = set()
     for transaction in partial_ir["transactions"]:
         transaction_code = transaction["transactionCode"]
-        class_base = _java_name(transaction_code)
-        if class_base in used_classes:
-            raise ValueError(f"交易码生成 Java 类名冲突: {class_base}")
+        identifier_source = str(transaction.get("identifierSource") or "").strip()
+        endpoint = endpoints_by_code.get(transaction_code, "")
+        if identifier_source == "HTTP_ROUTE" and endpoint:
+            class_base = _pick_class_base(
+                _route_class_candidates(endpoint, transaction_code),
+                used_classes,
+            )
+        else:
+            class_base = _java_name(transaction_code)
+            if class_base in used_classes:
+                raise ValueError(f"交易码生成 Java 类名冲突: {class_base}")
         used_classes.add(class_base)
         results.append(
             {

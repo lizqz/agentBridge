@@ -473,6 +473,9 @@ def _write_api_module(ctx: GenerationContext) -> None:
     java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
     artifacts = ctx.ir["generationDecisions"]["artifactNames"]
     field_by_tx = {item["transactionCode"]: item for item in ctx.ir["fieldTables"]}
+    transaction_by_code = {
+        item["transactionCode"]: item for item in ctx.ir["transactions"]
+    }
 
     for suffix, class_name in (("in", "BaseRequest"), ("out", "BaseResponse")):
         path = java_root / suffix / "base" / f"{class_name}.java"
@@ -532,6 +535,12 @@ def _write_api_module(ctx: GenerationContext) -> None:
         ctx.manifest["transactions"].append(
             {
                 **artifact,
+                "identifierSource": str(
+                    transaction_by_code.get(artifact["transactionCode"], {}).get(
+                        "identifierSource"
+                    )
+                    or "TRANSACTION_CODE"
+                ),
                 "requestFields": [field["name"] for field in table["requestFields"]],
                 "responseFields": [field["name"] for field in table["responseFields"]],
                 "requestSource": str(request_path.relative_to(ctx.output_dir)),
@@ -1087,8 +1096,13 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         ),
     )
 
+    transaction_code_entries = [
+        tx
+        for tx in ctx.ir["transactions"]
+        if str(tx.get("identifierSource") or "TRANSACTION_CODE") == "TRANSACTION_CODE"
+    ]
     tx_lines: list[str] = []
-    for tx in sorted(ctx.ir["transactions"], key=lambda item: item["transactionCode"]):
+    for tx in sorted(transaction_code_entries, key=lambda item: item["transactionCode"]):
         tx_lines.append(
             f"    public static final String {java_constant(tx['transactionCode'])} = "
             f"{java_string(tx['transactionCode'])};"

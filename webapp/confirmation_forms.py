@@ -49,7 +49,8 @@ HTTP_CONTENT_TYPES = _enum("HttpBinding", "contentType")
 SOCKET_FRAMINGS = _enum("SocketBinding", "framing")
 
 GLOBAL_CRYPTO_SWITCH_PLACEHOLDER = "TBD_GLOBAL_CRYPTO_SWITCH"
-DEFAULT_HTTP_ENDPOINT_TEMPLATE = "/gjj/{transactionCode}"
+DEFAULT_HTTP_ENDPOINT_TEMPLATE = "/{transactionCode}"
+LEGACY_HTTP_ENDPOINT_TEMPLATES = frozenset({"/gjj/{transactionCode}"})
 
 
 def transaction_codes(partial_ir: dict[str, Any]) -> list[str]:
@@ -795,7 +796,9 @@ def _endpoint(
 ) -> str:
     explicit = str(template or "").strip()
     if existing_endpoint and (
-        not explicit or explicit == DEFAULT_HTTP_ENDPOINT_TEMPLATE
+        not explicit
+        or explicit == DEFAULT_HTTP_ENDPOINT_TEMPLATE
+        or explicit in LEGACY_HTTP_ENDPOINT_TEMPLATES
     ):
         return existing_endpoint
     value = explicit or DEFAULT_HTTP_ENDPOINT_TEMPLATE

@@ -5085,7 +5085,7 @@ def build_app() -> gr.Blocks:
                             with gr.Row():
                                 communication_endpoint = gr.Textbox(
                                     label="端点路径模板",
-                                    placeholder="/gjj/{transactionCode}",
+                                    placeholder="/{transactionCode}",
                                     info="{transactionCode} 会在生成时替换为具体交易码，用于避免多笔交易的接口地址冲突。",
                                     interactive=True,
                                 )

@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from docx import Document
 from docx.document import Document as DocumentType
@@ -15,6 +15,9 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 DocxInput = Union[str, Path, bytes]
+HeaderMapper = Callable[
+    [Sequence[str], Sequence[Sequence[str]]], Optional[List[str]]
+]
 FIELD_TABLE = "field_definition"
 CODE_TABLE = "code_value"
 IRRELEVANT_TABLE = "irrelevant"
@@ -30,10 +33,19 @@ FIELD_NAME_HEADER_ALIASES = frozenset(
         "字段",
         "节点属性",
         "元素名",
+        "元素名称",
+        "节点名称",
+        "属性名",
+        "数据内容",
+        "数据项",
+        "字段内容",
+        "字段标识",
+        "英文名",
+        "英文名称",
     }
 )
 FIELD_TYPE_HEADER_ALIASES = frozenset(
-    {"数据类型", "类型", "字段类型", "参数类型"}
+    {"数据类型", "类型", "字段类型", "参数类型", "数据格式", "字段格式", "参数格式"}
 )
 FIELD_REQUIRED_HEADER_ALIASES = frozenset(
     {
@@ -45,12 +57,31 @@ FIELD_REQUIRED_HEADER_ALIASES = frozenset(
         "是否为必填",
         "必输",
         "是否必输",
+        "是否可为空",
+        "是否允许为空",
+        "允许为空",
+        "可空",
+        "非空",
     }
 )
 FIELD_DESCRIPTION_HEADER_ALIASES = frozenset(
-    {"中文描述", "中文名称", "字段描述", "参数描述", "参数含义", "含义"}
+    {
+        "中文描述",
+        "中文名称",
+        "字段描述",
+        "参数描述",
+        "参数含义",
+        "含义",
+        "描述",
+        "字段说明",
+        "参数说明",
+        "取值说明",
+        "字段中文描述",
+    }
 )
-FIELD_NOTE_HEADER_ALIASES = frozenset({"备注", "说明", "示例说明"})
+FIELD_NOTE_HEADER_ALIASES = frozenset(
+    {"备注", "说明", "示例说明", "备注说明", "补充说明"}
+)
 
 _ZJSZ_TRANSACTION_RE = re.compile(
     r"(?<![A-Za-z0-9])(ZJSZ\d{3})(?![A-Za-z0-9])", re.IGNORECASE
@@ -137,7 +168,17 @@ _DIRECTION_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _DIRECTION_HEADER_ALIASES = frozenset(
-    {"项目", "方向", "报文方向", "报文类型", "参数方向"}
+    {
+        "项目",
+        "方向",
+        "报文方向",
+        "报文类型",
+        "参数方向",
+        "数据方向",
+        "输入输出",
+        "请求响应",
+        "读写方向",
+    }
 )
 
 _FIELD_HEADER_CANONICAL_NAMES = (
@@ -163,7 +204,11 @@ class ParsedTable:
 
     @property
     def kind_label(self) -> str:
-        return "字段定义表" if self.kind == FIELD_TABLE else "码值表"
+        if self.kind == FIELD_TABLE:
+            return "字段定义表"
+        if self.kind == CODE_TABLE:
+            return "码值表"
+        return "未识别表"
 
     @property
     def row_count(self) -> int:
@@ -216,6 +261,7 @@ class DocumentParseResult:
     samples: List[JsonSample]
     skipped_table_indices: List[int]
     code_snippets: List[CodeSnippet] = field(default_factory=list)
+    unrecognized_tables: List[ParsedTable] = field(default_factory=list)
 
     @property
     def field_tables(self) -> List[ParsedTable]:
@@ -401,10 +447,22 @@ def _is_section_heading(paragraph: Paragraph, text: str) -> bool:
     normalized_style = style_name.casefold()
     if normalized_style.startswith("heading") or "标题" in style_name:
         return True
-    if re.match(r"^\s*\d+(?:\.\d+)+", text) or re.match(
-        r"^\s*\d+\s*[、．.]", text
-    ):
+    if re.match(r"^\s*\d+(?:\.\d+)+", text):
         return True
+    numbered_item = re.match(r"^\s*\d+\s*[、．.]\s*(.*)$", text, re.DOTALL)
+    if numbered_item:
+        candidate = numbered_item.group(1).strip()
+        if (
+            candidate
+            and len(candidate) <= 40
+            and not re.search(r"\d{6,8}", candidate)
+            and not candidate.endswith(("。", "；", ";", "！", "？"))
+            and not any(
+                marker in candidate for marker in ("回复", "说明：", "注：", "备注：")
+            )
+        ):
+            return True
+        return False
     stripped = re.sub(r"^\s*[一二三四五六七八九十]+\s*[、．.]\s*", "", text)
     section_terms = (
         *_FIELD_SECTION_KEYWORDS,
@@ -573,7 +631,211 @@ def _field_row_directions(
     return directions if found_marker else [default for _row in rows]
 
 
-def _table_values(table: Table) -> Tuple[List[str], List[List[str]]]:
+_REQUIRED_COLUMN_TOKENS = frozenset(
+    {
+        "是",
+        "否",
+        "y",
+        "n",
+        "yes",
+        "no",
+        "true",
+        "false",
+        "必填",
+        "非必填",
+        "必输",
+        "非必输",
+        "可选",
+        "必须",
+        "非必须",
+        "m",
+        "o",
+    }
+)
+_DESCRIPTION_CELL_MARKERS = (
+    "表示",
+    "说明",
+    "来源",
+    "格式",
+    "必须",
+    "备注",
+    "参照",
+    "参见",
+    "例如",
+    "如：",
+)
+_CONTENT_ROLE_CANONICAL_NAMES = {
+    "name": "字段名称",
+    "type": "数据类型",
+    "required": "是否必须",
+    "description": "中文描述",
+    "note": "备注",
+    "direction": "项目",
+}
+_TYPE_VALUE_WORDS = frozenset(
+    {
+        "char",
+        "varchar",
+        "nvarchar",
+        "string",
+        "text",
+        "c",
+        "an",
+        "ans",
+        "int",
+        "integer",
+        "long",
+        "short",
+        "number",
+        "numeric",
+        "decimal",
+        "bigdecimal",
+        "amount",
+        "double",
+        "float",
+        "boolean",
+        "bool",
+        "date",
+        "datetime",
+        "time",
+        "timestamp",
+        "binary",
+        "blob",
+        "clob",
+        "object",
+        "array",
+        "list",
+        "map",
+    }
+)
+_TYPE_VALUE_RE = re.compile(r"([a-z]+)(\(\d+(?:,\d+)?\))?")
+
+
+def _looks_like_type_value(value: str) -> bool:
+    compact = re.sub(r"\s+", "", value).casefold()
+    match = _TYPE_VALUE_RE.fullmatch(compact)
+    return bool(match) and match.group(1) in _TYPE_VALUE_WORDS
+
+
+def _column_non_empty_values(
+    rows: Sequence[Sequence[str]], index: int, limit: int = 40
+) -> List[str]:
+    values: List[str] = []
+    for row in rows[:limit]:
+        if index >= len(row):
+            continue
+        value = _clean_text(row[index])
+        if value:
+            values.append(value)
+    return values
+
+
+def _is_direction_values(values: Sequence[str]) -> bool:
+    if len(values) < 2:
+        return False
+    known = sum(1 for value in values if _direction_from_text(value))
+    return known >= 2 and known * 2 >= len(values)
+
+
+def _is_type_values(values: Sequence[str]) -> bool:
+    if len(values) < 2:
+        return False
+    known = sum(1 for value in values if _looks_like_type_value(value))
+    return known >= 2 and known * 10 >= len(values) * 6
+
+
+def _is_required_values(values: Sequence[str]) -> bool:
+    if len(values) < 2:
+        return False
+    normalized = {_clean_text(value).casefold() for value in values}
+    return bool(normalized) and normalized <= _REQUIRED_COLUMN_TOKENS
+
+
+def _name_column_score(values: Sequence[str]) -> Optional[Tuple[float, float]]:
+    if len(values) < 2:
+        return None
+    average_length = sum(len(value) for value in values) / len(values)
+    unique_ratio = len(set(values)) / len(values)
+    if average_length > 40 or unique_ratio < 0.5:
+        return None
+    if any(len(value) > 80 or "；" in value for value in values):
+        return None
+    return average_length, unique_ratio
+
+
+def _looks_like_description_values(values: Sequence[str]) -> bool:
+    if not values:
+        return False
+    hits = sum(
+        1
+        for value in values
+        if len(value) > 40
+        or any(marker in value for marker in _DESCRIPTION_CELL_MARKERS)
+    )
+    return hits * 2 >= len(values)
+
+
+def _content_field_roles(
+    headers: Sequence[str], rows: Sequence[Sequence[str]]
+) -> Optional[List[Optional[str]]]:
+    if len(headers) < 2 or len(rows) < 2:
+        return None
+    roles: List[Optional[str]] = [None for _ in headers]
+    for index in range(len(headers)):
+        values = _column_non_empty_values(rows, index)
+        if _is_direction_values(values):
+            roles[index] = "direction"
+        elif _is_type_values(values):
+            roles[index] = "type"
+        elif _is_required_values(values):
+            roles[index] = "required"
+    remaining = [index for index, role in enumerate(roles) if role is None]
+    candidates: List[Tuple[int, List[str], Tuple[float, float]]] = []
+    for index in remaining:
+        values = _column_non_empty_values(rows, index)
+        score = _name_column_score(values)
+        if score is not None:
+            candidates.append((index, values, score))
+    if not candidates:
+        return None
+    name_index, _name_values, (name_average, _name_ratio) = min(
+        candidates, key=lambda item: (item[2][0], -item[2][1], item[0])
+    )
+    roles[name_index] = "name"
+    for index, values, _score in candidates:
+        if index == name_index:
+            continue
+        average_length = sum(len(value) for value in values) / len(values)
+        if _looks_like_description_values(values) or average_length >= max(
+            20, name_average * 2
+        ):
+            roles[index] = "note"
+    if not ({"type", "required"} & set(roles)):
+        return None
+    return roles
+
+
+def _content_normalized_headers(
+    headers: Sequence[str], rows: Sequence[Sequence[str]]
+) -> Optional[List[str]]:
+    roles = _content_field_roles(headers, rows)
+    if roles is None:
+        return None
+    normalized: List[str] = []
+    used: set[str] = set()
+    for index, role in enumerate(roles):
+        canonical = _CONTENT_ROLE_CANONICAL_NAMES.get(role) if role else None
+        if canonical and canonical not in used:
+            normalized.append(canonical)
+            used.add(canonical)
+        else:
+            normalized.append(headers[index])
+    return normalized
+
+
+def _table_values(
+    table: Table, header_mapper: Optional[HeaderMapper] = None
+) -> Tuple[List[str], List[List[str]]]:
     if not table.rows:
         return [], []
     values = [
@@ -591,12 +853,20 @@ def _table_values(table: Table) -> Tuple[List[str], List[List[str]]]:
         candidates,
         key=lambda candidate: _classification_with_score(candidate[0])[1],
     )
+    rows = [row for row in values[data_start:] if any(row)]
+    if _classification_with_score(headers)[0] == IRRELEVANT_TABLE:
+        normalized = _content_normalized_headers(headers, rows)
+        if normalized is not None:
+            headers = normalized
+        elif header_mapper is not None:
+            mapped = header_mapper(headers, rows)
+            if mapped and classify_table(mapped) == FIELD_TABLE:
+                headers = list(mapped)
     kind = classify_table(headers)
     if kind == FIELD_TABLE:
         headers = _canonical_field_headers(headers)
     elif kind == CODE_TABLE:
         headers = _canonical_code_headers(headers)
-    rows = [row for row in values[data_start:] if any(row)]
     return headers, rows
 
 
@@ -758,10 +1028,13 @@ def _is_code_paragraph(
     return False
 
 
-def parse_docx(value: DocxInput) -> DocumentParseResult:
+def parse_docx(
+    value: DocxInput, *, header_mapper: Optional[HeaderMapper] = None
+) -> DocumentParseResult:
     """Read a DOCX and retain only recognized field and code-value tables."""
     document, source_name = _read_document(value)
     recognized: List[ParsedTable] = []
+    unrecognized: List[ParsedTable] = []
     samples: List[JsonSample] = []
     skipped: List[int] = []
     table_index = 0
@@ -894,9 +1167,22 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
 
         if isinstance(block, Table):
             flush_code_buffer()
-            headers, rows = _table_values(block)
+            headers, rows = _table_values(block, header_mapper)
             kind = classify_table(headers)
             if kind == IRRELEVANT_TABLE:
+                unrecognized.append(
+                    ParsedTable(
+                        index=table_index,
+                        kind=kind,
+                        title=current_section or f"表格 {table_index}",
+                        interface_code=None,
+                        direction=None,
+                        headers=headers,
+                        rows=rows,
+                        sample_field_names=[],
+                        row_directions=[],
+                    )
+                )
                 skipped.append(table_index)
                 table_index += 1
                 continue
@@ -960,4 +1246,5 @@ def parse_docx(value: DocxInput) -> DocumentParseResult:
         samples=samples,
         skipped_table_indices=skipped,
         code_snippets=code_snippets,
+        unrecognized_tables=unrecognized,
     )

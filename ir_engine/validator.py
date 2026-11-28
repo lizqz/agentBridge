@@ -1072,6 +1072,67 @@ def _expected_communication(ir: dict[str, Any], tx: str) -> dict[str, Any]:
     raise KeyError(tx)
 
 
+def _check_http_route_identifiers(
+    issues: list[dict[str, Any]], ir: dict[str, Any]
+) -> None:
+    communications_by_code: dict[str, dict[str, Any]] = {}
+    for communication in ir.get("communications") or []:
+        if not isinstance(communication, dict):
+            continue
+        for code in communication.get("transactionCodes") or []:
+            communications_by_code[str(code)] = communication
+    endpoint_owners: dict[tuple[str, str], list[str]] = {}
+    for transaction in ir.get("transactions") or []:
+        if not isinstance(transaction, dict):
+            continue
+        code = str(transaction.get("transactionCode") or "")
+        if str(transaction.get("identifierSource") or "") != "HTTP_ROUTE":
+            continue
+        communication = communications_by_code.get(code)
+        if communication is None:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_COMMUNICATION_MISSING",
+                    "HTTP 路径标识缺少通讯绑定",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+            continue
+        http = communication.get("http")
+        if not isinstance(http, dict):
+            http = {}
+        endpoint = str(http.get("endpointPath") or "").strip()
+        if not endpoint:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ENDPOINT_MISSING",
+                    "HTTP 路径标识缺少 endpointPath",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+        if str(communication.get("routingStrategy") or "") != "METHOD_LEVEL":
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ROUTING_INVALID",
+                    "HTTP 路径标识要求 METHOD_LEVEL 路由",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+        if endpoint:
+            method = str(http.get("method") or "POST").upper()
+            endpoint_owners.setdefault((method, endpoint), []).append(code)
+    for (method, endpoint), codes in sorted(endpoint_owners.items()):
+        if len(codes) > 1:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ENDPOINT_CONFLICT",
+                    f"同一 HTTP 路径被多笔交易使用: {method} {endpoint}",
+                    path="$.communications",
+                    transactions=codes,
+                )
+            )
+
+
 def check_ir_landing(
     project_dir: Path, ir: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1087,6 +1148,7 @@ def check_ir_landing(
     db_root = project_dir / modules["db"] / "src/main/java" / package
     field_tables = {item["transactionCode"]: item for item in ir["fieldTables"]}
     transactions = {item["transactionCode"]: item for item in ir["transactions"]}
+    _check_http_route_identifiers(issues, ir)
 
     expected_dynamic = {
         "request": set(),
@@ -1371,11 +1433,17 @@ def check_ir_landing(
         )
 
     transaction_path = impl_root / "constant" / "TransactionCodes.java"
+    transaction_code_entries = sorted(
+        str(item["transactionCode"])
+        for item in transactions.values()
+        if str(item.get("identifierSource") or "TRANSACTION_CODE")
+        == "TRANSACTION_CODE"
+    )
     _compare(
         issues,
         "TRANSACTION_CODES_MISMATCH",
         "生成的交易码集合与 IR 不一致",
-        sorted(transactions),
+        transaction_code_entries,
         sorted(_parse_string_constants(transaction_path)),
         path=str(transaction_path.relative_to(project_dir)),
     )

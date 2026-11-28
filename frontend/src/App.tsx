@@ -295,6 +295,7 @@ function sessionGroupValue(session: AgentSession, group: string): JsonValue {
 
 const PROPERTY_LABELS: Record<string, string> = {
   transactionCode: '交易码', transactionName: '交易名称', entryType: '入口类型',
+  identifierSource: '标识来源',
   requestFields: '请求字段', responseFields: '应答字段', name: '字段名',
   description: '说明', type: '字段类型', documentType: '文档原始类型',
   targetType: '目标类型', length: '长度', precision: '精度', scale: '小数位',
@@ -315,6 +316,14 @@ const PROPERTY_LABELS: Record<string, string> = {
   contentType: '内容类型', framing: '分帧方式', lengthHeaderBytes: '长度头字节数',
   delimiter: '分隔符', fixedLengthBytes: '固定报文字节数',
   transactionCodeField: '交易码字段',
+}
+
+const PROPERTY_VALUE_LABELS: Record<string, Record<string, string>> = {
+  identifierSource: {
+    TRANSACTION_CODE: '银行交易码',
+    HTTP_ROUTE: 'HTTP 路径（推断）',
+    SECTION: '章节号（推断）',
+  },
 }
 
 const ARRAY_ITEM_LABELS: Record<string, string> = {
@@ -343,6 +352,7 @@ const ENUM_OPTIONS: Record<string, string[]> = {
   purpose: ['PEER_PUBLIC_KEY', 'SELF_PRIVATE_KEY', 'STATIC_SYMMETRIC_KEY'],
   messageFormat: ['JSON', 'XML'], characterEncoding: ['UTF-8', 'GBK'],
   routingStrategy: ['METHOD_LEVEL', 'TRANSACTION_CODE', 'DIRECT_MANAGER'],
+  identifierSource: ['TRANSACTION_CODE', 'HTTP_ROUTE', 'SECTION'],
   method: ['POST'], contentType: ['application/json', 'application/xml', 'text/xml', 'text/plain'],
   framing: ['LENGTH_PREFIXED', 'DELIMITER_TERMINATED', 'FIXED_LENGTH'],
 }
@@ -350,7 +360,7 @@ const ENUM_OPTIONS: Record<string, string[]> = {
 const NUMBER_KEYS = new Set(['length', 'precision', 'scale', 'lengthBytes', 'lengthHeaderBytes', 'fixedLengthBytes'])
 const OPTIONAL_KEYS = new Set([
   'note', 'codeDimension', 'formatHint', 'length', 'precision', 'scale', 'itemType',
-  'sessionKey', 'http', 'socket', 'lengthHeaderBytes', 'delimiter', 'fixedLengthBytes',
+  'identifierSource', 'sessionKey', 'http', 'socket', 'lengthHeaderBytes', 'delimiter', 'fixedLengthBytes',
 ])
 
 function optionalFields(value: JsonObject, propertyKey: string): Array<[string, JsonValue]> {
@@ -2349,7 +2359,7 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
 
   const options = ENUM_OPTIONS[propertyKey]
   if (options) {
-    return <select value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} disabled={readOnly}>{options.map((option) => <option value={option} key={option}>{option}</option>)}</select>
+    return <select value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} disabled={readOnly}>{options.map((option) => <option value={option} key={option}>{PROPERTY_VALUE_LABELS[propertyKey]?.[option] || option}</option>)}</select>
   }
 
   if (NUMBER_KEYS.has(propertyKey) || typeof value === 'number') {
