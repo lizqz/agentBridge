@@ -1,4 +1,4 @@
-import copy
+
 import json
 import tempfile
 import unittest
@@ -58,21 +58,30 @@ class DtoAnnotationTests(unittest.TestCase):
     def read_all(self, files: list[Path]) -> str:
         return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
-    def test_xml_dtos_use_xstream_annotations(self) -> None:
+    def test_xml_dtos_use_jackson_xml_annotations(self) -> None:
         ir = nested_request_ir()
         self.set_formats(ir, "XML")
         project = self.generate(ir)
 
         request_source = self.read_all(self.dto_files(project, "in"))
-        self.assertIn("com.thoughtworks.xstream.annotations.XStreamAlias", request_source)
-        self.assertIn('@XStreamAlias("', request_source)
-        self.assertIn('@XStreamAlias("data")', request_source)
-        self.assertIn('@XStreamAlias("count")', request_source)
-        self.assertNotIn("@JsonProperty", request_source)
+        self.assertIn(
+            "com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty",
+            request_source,
+        )
+        self.assertIn("@JacksonXmlRootElement(localName = \"", request_source)
+        self.assertIn('@JacksonXmlProperty(localName = "data")', request_source)
+        self.assertIn('@JacksonXmlProperty(localName = "count")', request_source)
+        self.assertNotIn("XStreamAlias", request_source)
 
-        api_pom = next(project.rglob("*-service-api/pom.xml"))
-        self.assertIn("com.thoughtworks.xstream", api_pom.read_text(encoding="utf-8"))
-        self.assertIn("xstream", api_pom.read_text(encoding="utf-8"))
+        api_pom = next(project.rglob("*-service-api/pom.xml")).read_text(
+            encoding="utf-8"
+        )
+        impl_pom = next(project.rglob("*-service-impl/pom.xml")).read_text(
+            encoding="utf-8"
+        )
+        for pom in (api_pom, impl_pom):
+            self.assertIn("jackson-dataformat-xml", pom)
+            self.assertNotIn("xstream", pom)
 
     def test_json_is_default_and_uses_jackson_annotations(self) -> None:
         ir = nested_request_ir()
@@ -83,10 +92,13 @@ class DtoAnnotationTests(unittest.TestCase):
         self.assertIn("com.fasterxml.jackson.annotation.JsonProperty", request_source)
         self.assertIn('@JsonProperty(value = "data"', request_source)
         self.assertIn('@JsonProperty(value = "count"', request_source)
-        self.assertNotIn("com.thoughtworks.xstream", request_source)
+        self.assertNotIn("XStreamAlias", request_source)
 
-        api_pom = next(project.rglob("*-service-api/pom.xml"))
-        self.assertNotIn("com.thoughtworks.xstream", api_pom.read_text(encoding="utf-8"))
+        api_pom = next(project.rglob("*-service-api/pom.xml")).read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("xstream", api_pom)
+        self.assertNotIn("jackson-dataformat-xml", api_pom)
 
     def test_message_format_is_resolved_per_transaction(self) -> None:
         ir = nested_request_ir()
@@ -101,7 +113,7 @@ class DtoAnnotationTests(unittest.TestCase):
             project.rglob(f"*in/{first_transaction['requestClassName']}.java")
         )
         xml_source = xml_request.read_text(encoding="utf-8")
-        self.assertIn("@XStreamAlias", xml_source)
+        self.assertIn("@JacksonXmlProperty", xml_source)
         self.assertNotIn("@JsonProperty", xml_source)
 
         json_transactions = [
@@ -117,7 +129,7 @@ class DtoAnnotationTests(unittest.TestCase):
             )
             json_source = json_request.read_text(encoding="utf-8")
             self.assertIn("@JsonProperty", json_source)
-            self.assertNotIn("@XStreamAlias", json_source)
+            self.assertNotIn("@JacksonXmlProperty", json_source)
 
     def test_missing_or_unknown_message_format_falls_back_to_json(self) -> None:
         self.assertEqual(_transaction_message_format({}, "query"), "JSON")

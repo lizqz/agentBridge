@@ -269,9 +269,8 @@ class SpringBootProfile(EmitterProfile):
             if "XML" in formats:
                 dependencies += (
                     "\n        <dependency>\n"
-                    "            <groupId>com.thoughtworks.xstream</groupId>\n"
-                    "            <artifactId>xstream</artifactId>\n"
-                    f"            <version>{XSTREAM_VERSION}</version>\n"
+                    "            <groupId>com.fasterxml.jackson.dataformat</groupId>\n"
+                    "            <artifactId>jackson-dataformat-xml</artifactId>\n"
                     "        </dependency>"
                 )
             return dependencies
@@ -334,6 +333,18 @@ class SpringBootProfile(EmitterProfile):
                     "            <artifactId>hutool-crypto</artifactId>\n"
                     "        </dependency>"
                 )
+            formats = {
+                str(item.get("messageFormat") or "JSON").upper()
+                for item in (ir or {}).get("communications") or []
+                if isinstance(item, dict)
+            }
+            if "XML" in formats:
+                dependencies += (
+                    "\n        <dependency>\n"
+                    "            <groupId>com.fasterxml.jackson.dataformat</groupId>\n"
+                    "            <artifactId>jackson-dataformat-xml</artifactId>\n"
+                    "        </dependency>"
+                )
             return dependencies
         return ""
 
@@ -375,8 +386,14 @@ class SpringBootProfile(EmitterProfile):
         if str(message_format or "JSON").upper() == "XML":
             alias = class_name or "Request"
             return (
-                (f'@XStreamAlias("{alias}")',),
-                ("com.thoughtworks.xstream.annotations.XStreamAlias",),
+                (
+                    f'@JacksonXmlRootElement(localName = "{alias}")',
+                    "@JsonIgnoreProperties(ignoreUnknown = true)",
+                ),
+                (
+                    "com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlRootElement",
+                    "com.fasterxml.jackson.annotation.JsonIgnoreProperties",
+                ),
             )
         return (
             ("@JsonIgnoreProperties(ignoreUnknown = true)",),
@@ -388,8 +405,19 @@ class SpringBootProfile(EmitterProfile):
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         name = field_def["name"]
         if str(message_format or "JSON").upper() == "XML":
-            annotations = [f'@XStreamAlias("{name}")']
-            imports = ["com.thoughtworks.xstream.annotations.XStreamAlias"]
+            annotations = [f'@JacksonXmlProperty(localName = "{name}")']
+            imports = [
+                "com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty"
+            ]
+            field_type = field_def.get("type")
+            if (
+                isinstance(field_type, dict)
+                and str(field_type.get("targetType") or "").upper() == "ARRAY"
+            ):
+                annotations.append("@JacksonXmlElementWrapper(useWrapping = false)")
+                imports.append(
+                    "com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlElementWrapper"
+                )
         else:
             required = "true" if field_def.get("required") else "false"
             annotations = [
