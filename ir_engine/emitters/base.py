@@ -122,4 +122,6 @@ class EmitterProfile:
     # -- Template resolution ----------------------------------------------
 
     def template(self, kind: str) -> str:
-        return self.template_overrides.get(kind, DEFAULT_TEMPLATES[kind])
+        if kind in self.template_overrides:
+            return self.template_overrides[kind]
+        return DEFAULT_TEMPLATES[kind]

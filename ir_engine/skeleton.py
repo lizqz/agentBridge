@@ -41,6 +41,7 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/manager_SerialNoGenerator.java.tpl", "manager/SerialNoGenerator.java", "manager"),
     ("skeleton/socket_SocketClient.java.tpl", "socket/SocketClient.java", "socket"),
     ("skeleton/socket_SocketFrameCodec.java.tpl", "socket/SocketFrameCodec.java", "socket"),
+    ("skeleton/socket_BinaryFrameCodec.java.tpl", "socket/BinaryFrameCodec.java", "socket"),
     ("skeleton/socket_SocketGatewayServer.java.tpl", "socket/SocketGatewayServer.java", "socket"),
     ("skeleton/socket_SocketServer.java.tpl", "socket/SocketServer.java", "socket"),
     ("skeleton/socket_TransactionCodeRouter.java.tpl", "socket/TransactionCodeRouter.java", "socket"),
@@ -58,11 +59,15 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
     ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
     ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CryptoBoundary.java.tpl", "utils/crypto/CryptoBoundary.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoConfig.java.tpl", "utils/crypto/CryptoConfig.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoPrimitives.java.tpl", "utils/crypto/CryptoPrimitives.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_GeneratedCryptoPrimitives.java.tpl", "utils/crypto/GeneratedCryptoPrimitives.java", "utils.crypto"),
+    ("skeleton/utils_crypto_NoopCryptoProvider.java.tpl", "utils/crypto/NoopCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_SymmetricCryptoProvider.java.tpl", "utils/crypto/SymmetricCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_Sm4EcbCodec.java.tpl", "utils/crypto/Sm4EcbCodec.java", "utils.crypto"),
     ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
     ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
@@ -91,6 +96,7 @@ TRANSPORT_IMPL_PATHS: frozenset[str] = frozenset(
         "filter/TraceRequestFilter.java",
         "socket/SocketClient.java",
         "socket/SocketFrameCodec.java",
+        "socket/BinaryFrameCodec.java",
         "socket/SocketGatewayServer.java",
         "socket/SocketServer.java",
         "socket/TransactionCodeRouter.java",
@@ -126,11 +132,15 @@ DB_MAPPER_RESOURCE = "db2/mapper/AdapterRecordMapper.xml"
 CRYPTO_PROVIDER_PATHS: frozenset[str] = frozenset(
     {
         "utils/crypto/CipherResult.java",
+        "utils/crypto/CryptoBoundary.java",
         "utils/crypto/CryptoConfig.java",
         "utils/crypto/CryptoPrimitives.java",
         "utils/crypto/CryptoProvider.java",
         "utils/crypto/EnvelopeCryptoProvider.java",
+        "utils/crypto/GeneratedCryptoPrimitives.java",
+        "utils/crypto/NoopCryptoProvider.java",
         "utils/crypto/StaticSm4EcbCryptoProvider.java",
+        "utils/crypto/SymmetricCryptoProvider.java",
     }
 )
 SM4_CODEC_PATH = "utils/crypto/Sm4EcbCodec.java"
@@ -171,6 +181,14 @@ def has_envelope_crypto(ir: dict[str, Any]) -> bool:
     return "ENVELOPE_SM2_SM4" in crypto_schemes(ir)
 
 
+def has_any_crypto(ir: dict[str, Any]) -> bool:
+    """True when any transaction declares a non-NONE cryptography scheme."""
+    return bool(
+        crypto_schemes(ir)
+        & {"ENVELOPE_SM2_SM4", "STATIC_SM4_ECB", "SYMMETRIC", "ENVELOPE"}
+    )
+
+
 def communications(ir: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         item
@@ -184,6 +202,19 @@ def has_socket_entry(ir: dict[str, Any]) -> bool:
         str(item.get("entryType") or "").upper() == "SOCKET"
         for item in communications(ir)
     )
+
+
+def has_binary_frame(ir: dict[str, Any]) -> bool:
+    """True when a socket binding declares an ordered fixed-frame layout."""
+    for item in communications(ir):
+        socket = item.get("socket")
+        if not isinstance(socket, dict):
+            continue
+        if str(socket.get("framing") or "").upper() != "BINARY_FRAME":
+            continue
+        if socket.get("frameFields"):
+            return True
+    return False
 
 
 def has_xml_entry(ir: dict[str, Any]) -> bool:
@@ -210,9 +241,13 @@ def impl_java_file_enabled(relative_posix: str, ir: dict[str, Any]) -> bool:
         return False
     if relative_posix in TRANSPORT_IMPL_PATHS and not has_socket_entry(ir):
         return False
+    if relative_posix == "socket/SocketFrameCodec.java" and has_binary_frame(ir):
+        return False
+    if relative_posix == "socket/BinaryFrameCodec.java" and not has_binary_frame(ir):
+        return False
     if relative_posix in XML_IMPL_PATHS and not has_xml_entry(ir):
         return False
-    if relative_posix in CRYPTO_PROVIDER_PATHS and not has_envelope_crypto(ir):
+    if relative_posix in CRYPTO_PROVIDER_PATHS and not has_any_crypto(ir):
         return False
     if relative_posix == SM4_CODEC_PATH and not has_static_sm4(ir):
         return False

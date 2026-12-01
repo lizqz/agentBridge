@@ -130,6 +130,7 @@ _REQUEST_DIRECTION_TERMS = (
     "请求报文体",
     "请求报文头",
     "请求报文",
+    "请求数据",
     "请求内容",
     "请求参数",
     "请求体",
@@ -154,7 +155,34 @@ _RESPONSE_DIRECTION_TERMS = (
     "应答",
     "response",
 )
+_MESSAGE_HEAD_TERMS = ("报文头", "报头", "消息头", "包头")
+_MESSAGE_BODY_TERMS = ("报文体", "消息体", "包体")
+_SECTION_NODE_HEADER_ALIASES = frozenset({"节点", "节点名", "报文节点"})
+_SECTION_NODE_VALUES = frozenset({"HEAD", "BODY"})
+_EXCHANGE_PAIR_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z]{2,16})\s*(?:输出|发送)\s*[，,、/|]?\s*"
+    r"([\u4e00-\u9fa5A-Za-z]{2,16})\s*(?:输入|接收)"
+)
 _REQUEST_SAMPLE_TERMS = ("请求样例", "请求示例")
+#: 章节标题前的项目符号（如 “·6.1.1 请求数据包”），不影响编号识别。
+_BULLET_PREFIX_RE = re.compile(r"^\s*[·•●▪‣◦]\s*")
+#: 纯数字命令字（如 2132）只有出现在交易性质的标题里才算交易码，避免把列表序号当交易。
+_NUMERIC_CODE_HEADING_MARKERS = (
+    "命令字",
+    "指令",
+    "通知",
+    "请求",
+    "应答",
+    "响应",
+    "申请",
+    "查询",
+    "获取",
+    "确认",
+    "撤销",
+    "上传",
+    "下载",
+    "对账",
+)
 _RESPONSE_SAMPLE_TERMS = (
     "应答样例",
     "响应样例",
@@ -201,6 +229,10 @@ class ParsedTable:
     rows: List[List[str]]
     sample_field_names: List[str]
     row_directions: List[Optional[str]]
+    section: Optional[str] = None
+    heading: str = ""
+    #: 定长帧结构表的位置（HEAD/BODY/TAIL/TYPE）；普通字段表为 None。
+    frame_section: Optional[str] = None
 
     @property
     def kind_label(self) -> str:
@@ -447,9 +479,10 @@ def _is_section_heading(paragraph: Paragraph, text: str) -> bool:
     normalized_style = style_name.casefold()
     if normalized_style.startswith("heading") or "标题" in style_name:
         return True
-    if re.match(r"^\s*\d+(?:\.\d+)+", text):
+    heading_text = _BULLET_PREFIX_RE.sub("", text)
+    if re.match(r"^\s*\d+(?:\.\d+)+", heading_text):
         return True
-    numbered_item = re.match(r"^\s*\d+\s*[、．.]\s*(.*)$", text, re.DOTALL)
+    numbered_item = re.match(r"^\s*\d+\s*[、．.]\s*(.*)$", heading_text, re.DOTALL)
     if numbered_item:
         candidate = numbered_item.group(1).strip()
         if (
@@ -502,6 +535,129 @@ def _sample_direction_from_text(text: str) -> Optional[str]:
     return None
 
 
+def _message_section_from_text(text: str) -> Optional[str]:
+    """Map a heading to the message part it declares (HEAD/BODY)."""
+    normalized = _clean_text(text)
+    if any(term in normalized for term in _MESSAGE_HEAD_TERMS):
+        return "HEAD"
+    if any(term in normalized for term in _MESSAGE_BODY_TERMS):
+        return "BODY"
+    return None
+
+
+#: “字节数”类表头说明该表描述的是定长帧布局，而不是 XML 报文头/体字段。
+_FRAME_LENGTH_HEADER_ALIASES = frozenset(
+    {
+        "字节数",
+        "字节",
+        "字节长度",
+        "字节大小",
+        "字节数量",
+        "bytes",
+        "bytelength",
+    }
+)
+_FRAME_SECTION_TERMS = (
+    ("TAIL", ("消息尾", "报文尾", "包尾", "帧尾", "messagefoot")),
+    ("TYPE", ("消息类型", "报文类型", "帧类型", "messagetype")),
+    ("HEAD", (*_MESSAGE_HEAD_TERMS, "帧头")),
+    ("BODY", (*_MESSAGE_BODY_TERMS, "帧体")),
+)
+
+
+def _frame_section_from_text(text: str) -> Optional[str]:
+    normalized = _clean_text(text).casefold()
+    for section, terms in _FRAME_SECTION_TERMS:
+        if any(term.casefold() in normalized for term in terms):
+            return section
+    return None
+
+
+def _frame_section(headers: Sequence[str], *texts: str) -> Optional[str]:
+    """Return the frame part only when the table carries fixed byte widths.
+
+    Interfaces that describe an XML head/body use a 节点 column and semantic
+    field types; a 字节数 column is the fingerprint of a byte-level frame
+    layout, so those tables must not be treated as message-envelope fields.
+    """
+    if not any(
+        _header_has_alias(header, _FRAME_LENGTH_HEADER_ALIASES) for header in headers
+    ):
+        return None
+    for text in texts:
+        section = _frame_section_from_text(text)
+        if section:
+            return section
+    return None
+
+
+
+def _section_from_node_column(
+    headers: Sequence[str], rows: Sequence[Sequence[str]]
+) -> Optional[str]:
+    """Read the message part from a 节点 column whose cells are HEAD/BODY."""
+    index = next(
+        (
+            position
+            for position, header in enumerate(headers)
+            if _normalized_header_parts(header) & _SECTION_NODE_HEADER_ALIASES
+        ),
+        None,
+    )
+    if index is None:
+        return None
+    counts: Dict[str, int] = {}
+    for row in rows:
+        value = _clean_text(row[index] if index < len(row) else "").upper()
+        section = (
+            value
+            if value in _SECTION_NODE_VALUES
+            else _message_section_from_text(value)
+        )
+        if section:
+            counts[section] = counts.get(section, 0) + 1
+    if not counts:
+        return None
+    return max(counts, key=lambda item: counts[item])
+
+
+def _exchange_parties(text: str) -> Optional[Tuple[str, str]]:
+    """Split a "A 输出，B 输入" heading into its two parties."""
+    match = _EXCHANGE_PAIR_RE.search(_clean_text(text))
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _exchange_direction(
+    text: str,
+    state: Dict[str, Tuple[Tuple[str, str], str]],
+    key: str,
+) -> Optional[str]:
+    """Resolve request/response for exchange headings such as 输出/输入.
+
+    Documents that describe the message from both sides ("结算应用系统输出，
+    中心输入" / "中心输出，结算应用系统输入") mention 输入 and 输出 at once, so
+    keyword matching alone cannot pick a direction. The first exchange heading in
+    a message part is the request; the heading that mirrors its parties is the
+    matching response.
+    """
+    parties = _exchange_parties(text)
+    if parties is None:
+        return None
+    previous = state.get(key)
+    if previous is None:
+        direction = "request"
+    elif previous[0] == (parties[1], parties[0]):
+        direction = "response" if previous[1] == "request" else "request"
+    elif previous[0] == parties:
+        direction = previous[1]
+    else:
+        direction = "request"
+    state[key] = (parties, direction)
+    return direction
+
+
 def _unique_transaction_match(pattern: re.Pattern[str], text: str) -> Optional[str]:
     matches = []
     for match in pattern.finditer(text):
@@ -526,6 +682,32 @@ def _standard_transaction_code(text: str) -> Optional[str]:
     return None
 
 
+_GENERIC_HEADING_CODE_TOKENS = frozenset(
+    {
+        "request",
+        "response",
+        "xml",
+        "json",
+        "message",
+        "head",
+        "body",
+        "foot",
+        "http",
+        "https",
+    }
+)
+
+
+def _single_identifier_code(value: str) -> Optional[str]:
+    """Accept a single parenthesized identifier heading such as （ReqCheck）."""
+    compact = _clean_text(value)
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{2,31}", compact):
+        return None
+    if compact.casefold() in _GENERIC_HEADING_CODE_TOKENS:
+        return None
+    return compact
+
+
 def _transaction_code_from_text(
     paragraph: Paragraph, text: str, is_heading: bool
 ) -> Optional[str]:
@@ -540,9 +722,15 @@ def _transaction_code_from_text(
         if trailing:
             candidate = _standard_transaction_code(trailing.group(1))
             if candidate and (
-                not candidate.isdigit() or "交易" in text or "接口" in text
+                not candidate.isdigit()
+                or "交易" in text
+                or "接口" in text
+                or any(marker in text for marker in _NUMERIC_CODE_HEADING_MARKERS)
             ):
                 return candidate
+            single = _single_identifier_code(trailing.group(1))
+            if single:
+                return single
         legacy = _unique_transaction_match(_ZJSZ_TRANSACTION_RE, text)
         if legacy:
             return legacy
@@ -1041,6 +1229,8 @@ def parse_docx(
     current_interface: Optional[str] = None
     current_direction: Optional[str] = None
     current_section = ""
+    current_message_section: Optional[str] = None
+    exchange_state: Dict[str, Tuple[Tuple[str, str], str]] = {}
     sample_direction: Optional[str] = None
     sample_lines: Optional[List[str]] = None
     fallback_service_code = _fallback_service_code(document)
@@ -1103,6 +1293,7 @@ def parse_docx(
                 current_interface = transaction_code
                 current_direction = None
                 sample_direction = None
+                exchange_state.clear()
             elif (
                 fallback_service_code
                 and current_interface is None
@@ -1117,11 +1308,21 @@ def parse_docx(
                     keyword in text.casefold() for keyword in _CODE_HEADING_KEYWORDS
                 )
                 section_kind = _section_kind(text)
+                message_section = _message_section_from_text(text)
+                if message_section:
+                    current_message_section = message_section
+                elif section_kind == "code":
+                    # 码值表章节不再属于任何报文头/报文体。
+                    current_message_section = None
                 if section_kind == "code":
                     current_direction = None
                     sample_direction = None
-                elif section_kind == "field" and not transaction_code:
+                elif section_kind == "field":
                     direction = _direction_from_text(text)
+                    if direction is None and not transaction_code:
+                        direction = _exchange_direction(
+                            text, exchange_state, current_message_section or ""
+                        )
                     if direction:
                         current_direction = direction
                         sample_direction = None
@@ -1207,6 +1408,17 @@ def parse_docx(
                 title = f"{current_interface} {direction_label}".strip()
             else:
                 title = current_section or f"表格 {table_index}"
+            table_section: Optional[str] = None
+            frame_section: Optional[str] = None
+            if kind == FIELD_TABLE:
+                frame_section = _frame_section(
+                    headers, current_section, title
+                )
+                if frame_section is None:
+                    table_section = (
+                        _section_from_node_column(headers, rows)
+                        or current_message_section
+                    )
             recognized.append(
                 ParsedTable(
                     index=table_index,
@@ -1218,6 +1430,9 @@ def parse_docx(
                     rows=rows,
                     sample_field_names=[],
                     row_directions=row_directions,
+                    section=table_section,
+                    heading=current_section,
+                    frame_section=frame_section,
                 )
             )
             table_index += 1

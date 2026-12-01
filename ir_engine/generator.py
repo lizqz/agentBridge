@@ -466,6 +466,69 @@ def _transaction_message_format(
     return "JSON"
 
 
+def _message_head_fields(ir: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Return the union of message-head fields declared by IR envelopes."""
+    result: dict[str, list[dict[str, Any]]] = {"request": [], "response": []}
+    seen: dict[str, set[str]] = {"request": set(), "response": set()}
+    for envelope in ir.get("messageEnvelopes") or []:
+        if not isinstance(envelope, dict):
+            continue
+        for scope, key in (
+            ("request", "requestHeadFields"),
+            ("response", "responseHeadFields"),
+        ):
+            for field in envelope.get(key) or []:
+                if not isinstance(field, dict):
+                    continue
+                name = str(field.get("name") or "")
+                if not name or name in seen[scope]:
+                    continue
+                seen[scope].add(name)
+                result[scope].append(field)
+    return result
+
+
+def _render_message_base_class(
+    engine: TemplateEngine,
+    profile: EmitterProfile,
+    base_package: str,
+    package_suffix: str,
+    class_name: str,
+    fields: list[dict[str, Any]],
+) -> str:
+    """Render the message-head base class, empty when the IR has no envelope."""
+    imports: set[str] = set()
+    members: list[str] = []
+    if fields:
+        imports.update(_collect_type_imports(fields))
+    for field in fields:
+        java_type, type_imports = _field_java_type(
+            field, nested_types={}, owner_class=class_name
+        )
+        imports.update(type_imports)
+        members.append(_field_javadoc(field))
+        members.extend([f"    private {java_type} {field['name']};", ""])
+        members.extend(accessor_lines(java_type, field["name"]))
+    import_block = "".join(f"import {item};\n" for item in sorted(imports))
+    if import_block:
+        import_block += "\n"
+    description = (
+        "公共报文头基类；字段来自 IR messageEnvelopes 的报文头字段表。"
+        if fields
+        else "公共报文基类；字段只允许由具体交易的 IR 字段表声明。"
+    )
+    return engine.render(
+        profile.template("empty-class"),
+        {
+            "package": f"{base_package}.{package_suffix}.base",
+            "class_name": class_name,
+            "description": description,
+            "imports_block": import_block,
+            "members": "".join(f"{line}\n" for line in members),
+        },
+    )
+
+
 def _write_api_module(ctx: GenerationContext) -> None:
     project = ctx.project
     module = project["modules"]["api"]
@@ -477,17 +540,21 @@ def _write_api_module(ctx: GenerationContext) -> None:
         item["transactionCode"]: item for item in ctx.ir["transactions"]
     }
 
-    for suffix, class_name in (("in", "BaseRequest"), ("out", "BaseResponse")):
+    head_fields = _message_head_fields(ctx.ir)
+    for suffix, class_name, scope in (
+        ("in", "BaseRequest", "request"),
+        ("out", "BaseResponse", "response"),
+    ):
         path = java_root / suffix / "base" / f"{class_name}.java"
         ctx.writer.write(
             path,
-            ctx.engine.render(
-                ctx.profile.template("empty-class"),
-                {
-                    "package": f"{base_package}.{suffix}.base",
-                    "class_name": class_name,
-                    "description": "公共报文基类；字段只允许由具体交易的 IR 字段表声明。",
-                },
+            _render_message_base_class(
+                ctx.engine,
+                ctx.profile,
+                base_package,
+                suffix,
+                class_name,
+                head_fields[scope],
             ),
         )
 
@@ -650,8 +717,15 @@ def _token_request_field(
 def _error_field_names(ctx: GenerationContext) -> tuple[str, str]:
     status: str | None = None
     message: str | None = None
-    for table in ctx.ir["fieldTables"]:
-        for field in _iter_fields(table.get("responseFields") or []):
+    sources = [table.get("responseFields") or [] for table in ctx.ir["fieldTables"]]
+    # 报文头里的 RtnCode/RtnMessage 等结果字段同样要参与识别。
+    sources.extend(
+        envelope.get("responseHeadFields") or []
+        for envelope in ctx.ir.get("messageEnvelopes") or []
+        if isinstance(envelope, dict)
+    )
+    for fields in sources:
+        for field in _iter_fields(fields):
             name = str(field.get("name") or "")
             folded = name.casefold()
             if status is None and folded in _ERROR_STATUS_NAMES:
@@ -920,10 +994,20 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                 "routingStrategy": communication["routingStrategy"],
             }
         entry_path = java_root / Path(*entry_package.split(".")) / f"{entry_class}.java"
+        crypto_entry = (
+            ctx.profile.name == "spring-boot"
+            and skeleton.has_any_crypto(ctx.ir)
+            and transaction["entryType"] == "HTTP"
+        )
+        entry_template = (
+            ctx.profile.template("entry_crypto")
+            if crypto_entry
+            else ctx.profile.template("entry")
+        )
         ctx.writer.write(
             entry_path,
             ctx.engine.render(
-                ctx.profile.template("entry"),
+                entry_template,
                 {
                     "package": f"{base_package}.{entry_package}",
                     "base_package": base_package,
@@ -943,6 +1027,12 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                     ),
                     "parameter_annotations": "".join(
                         f"{item} " for item in hooks.parameter_annotations
+                    ),
+                    "codec_class": (
+                        "XmlMessageCodec"
+                        if str(communication.get("messageFormat") or "JSON").upper()
+                        == "XML"
+                        else "JsonMessageCodec"
                     ),
                 },
             ),
@@ -1077,11 +1167,25 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
     for policy in ctx.ir.get("cryptography", {}).get("policies", []):
         tx_code = policy.get("transactionCode")
         scheme_id = policy.get("schemeId", "NONE")
-        if tx_code and scheme_id and scheme_id != "NONE":
-            bootstrap_registrations.append(
-                f"        profile.putCryptoScheme({java_string(str(tx_code))}, "
-                f"{java_string(str(scheme_id))});"
-            )
+        if not tx_code or not scheme_id or scheme_id == "NONE":
+            continue
+        algorithms = policy.get("algorithms") or {}
+        cipher = algorithms.get("payloadCipher") or "NONE"
+        mode = algorithms.get("mode") or "NONE"
+        padding = algorithms.get("padding") or "NONE"
+        bootstrap_registrations.append(
+            f"        profile.putCryptoScheme({java_string(str(tx_code))}, "
+            f"{java_string(str(scheme_id))});"
+        )
+        bootstrap_registrations.append(
+            f"        profile.putCryptoAlgorithm({java_string(str(tx_code))}, "
+            f"{java_string(str(cipher))}, {java_string(str(mode))}, "
+            f"{java_string(str(padding))});"
+        )
+        bootstrap_registrations.append(
+            f"        profile.putCryptoIvPolicy({java_string(str(tx_code))}, "
+            f"{java_string(str(policy.get('ivPolicy') or 'NONE'))});"
+        )
     if not bootstrap_registrations:
         bootstrap_registrations.append("        // 当前 IR 未配置加解密策略")
     ctx.writer.write(
@@ -1197,7 +1301,7 @@ def _write_db_module(ctx: GenerationContext) -> None:
 _APPLICATION_PROPERTIES_CONTENT = """\
 # 通用配置占位。地区差异由配置中心装载为 RegionProfile。
 adapter.profile.source=${ADAPTER_PROFILE_SOURCE:}
-adapter.crypto.global-enabled=${ADAPTER_CRYPTO_GLOBAL_ENABLED:false}
+adapter.encryption-enabled=${ADAPTER_CRYPTO_ENABLED:false}
 adapter.socket.enabled=${ADAPTER_SOCKET_ENABLED:false}
 """
 
@@ -1265,6 +1369,36 @@ _DB_GENERATOR_CONFIG_CONTENT = """\
 #: :mod:`ir_engine.skeleton` so generation and validation share one source.
 _SKELETON_IMPL_JAVA_FILES = skeleton.IMPL_JAVA_FILES
 _SKELETON_DB_JAVA_FILES = skeleton.DB_JAVA_FILES
+
+
+_TRANSACTION_CODE_FIELD_HINTS = (
+    "txcode",
+    "trcode",
+    "transcode",
+    "transactioncode",
+    "tradecode",
+    "servicecode",
+    "jydm",
+    "jkdm",
+)
+
+
+def _primary_envelope(ir: dict[str, Any]) -> dict[str, Any]:
+    for envelope in ir.get("messageEnvelopes") or []:
+        if isinstance(envelope, dict):
+            return envelope
+    return {}
+
+
+def _envelope_transaction_code_field(envelope: dict[str, Any]) -> str:
+    """Pick the head field that carries the transaction code (默认 TxCode)."""
+    for field in envelope.get("requestHeadFields") or []:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("name") or "")
+        if name and name.casefold() in _TRANSACTION_CODE_FIELD_HINTS:
+            return name
+    return "TxCode"
 
 
 def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
@@ -1380,6 +1514,64 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     first = communications[0] if communications else {}
     message_format = str(first.get("messageFormat") or "JSON")
     charset = str(first.get("characterEncoding") or "UTF-8")
+
+    frame_fields = socket.get("frameFields") if isinstance(socket, dict) else None
+    binary_frame = (
+        str(socket.get("framing") or "").upper() == "BINARY_FRAME"
+        and isinstance(frame_fields, list)
+        and bool(frame_fields)
+    )
+    frame_codec_class = "BinaryFrameCodec" if binary_frame else "SocketFrameCodec"
+    frame_trailer_bytes = 0
+    frame_prefix_bytes = header_bytes + length_bytes
+    payload_length_offset = 0
+    payload_length_bytes = 0
+    message_length_offset = -1
+    message_length_bytes = 0
+    frame_segments_java = ""
+    frame_layout_comment = ""
+    if binary_frame:
+        segment_lines: list[str] = []
+        layout_parts: list[str] = []
+        offset = 0
+        payload_seen = False
+        for field in frame_fields:
+            if not isinstance(field, dict):
+                continue
+            name = str(field.get("name") or "field")
+            role = str(field.get("role") or "OTHER").upper()
+            length_bytes = _as_int(field.get("lengthBytes"), 0)
+            padding = str(field.get("padding") or "NONE").upper()
+            constant = field.get("constant")
+            constant_java = (
+                "null" if constant is None else java_string(str(constant))
+            )
+            if role == "PAYLOAD":
+                payload_seen = True
+                frame_prefix_bytes = offset
+                layout_parts.append(f"{name}[变长]")
+                segment_lines.append(
+                    f"        new Segment({java_string(name)}, 0, \"PAYLOAD\", "
+                    f"null, \"NONE\")"
+                )
+                continue
+            if role == "PAYLOAD_LENGTH":
+                payload_length_offset = offset
+                payload_length_bytes = length_bytes
+            elif role == "MESSAGE_LENGTH":
+                message_length_offset = offset
+                message_length_bytes = length_bytes
+            segment_lines.append(
+                f"        new Segment({java_string(name)}, {length_bytes}, "
+                f"\"{role}\", {constant_java}, \"{padding}\")"
+            )
+            layout_parts.append(f"{name}({length_bytes})")
+            offset += length_bytes
+            if payload_seen:
+                frame_trailer_bytes += length_bytes
+        frame_segments_java = ",\n".join(segment_lines)
+        frame_layout_comment = " + ".join(layout_parts)
+
     base_start_lines = [
         "        RegionProfile profile = new RegionProfile();",
         f"        profile.setRegionId({java_string('default')});",
@@ -1454,11 +1646,27 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         socket_config_imports_spring = ""
         socket_config_beans = ""
 
+    envelope = _primary_envelope(ctx.ir)
+    wrapper = envelope.get("wrapper") if isinstance(envelope, dict) else {}
+    if not isinstance(wrapper, dict):
+        wrapper = {}
     return {
         "fixed_length_bytes": str(length_bytes),
         "header_bytes": str(header_bytes),
         "length_bytes": str(length_bytes),
-        "frame_prefix_bytes": str(header_bytes + length_bytes),
+        "frame_prefix_bytes": str(frame_prefix_bytes),
+        "frame_codec_class": frame_codec_class,
+        "frame_trailer_bytes": str(frame_trailer_bytes),
+        "frame_segments_java": frame_segments_java,
+        "frame_layout_comment": frame_layout_comment,
+        "default_charset": java_string(charset),
+        "payload_length_field": java_string(
+            str(socket.get("payloadLengthField") or "")
+        ),
+        "payload_length_offset": str(payload_length_offset),
+        "payload_length_bytes": str(payload_length_bytes),
+        "message_length_offset": str(message_length_offset),
+        "message_length_bytes": str(message_length_bytes),
         "byte_order_big": "true" if byte_order == "BIG_ENDIAN" else "false",
         "length_includes_header": "true" if length_includes_header else "false",
         "connection_mode": connection_mode,
@@ -1477,7 +1685,47 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         "socket_config_imports_spring": socket_config_imports_spring,
         "socket_config_beans": socket_config_beans,
         "socket_start_block": start_block,
+        "envelope_root": str(wrapper.get("rootElement") or "message"),
+        "envelope_head": str(wrapper.get("headElement") or "head"),
+        "envelope_body": str(wrapper.get("bodyElement") or "body"),
+        "envelope_field": str(wrapper.get("fieldElement") or "field"),
+        "envelope_list": str(wrapper.get("listElement") or "field-list"),
+        "envelope_name_attribute": str(wrapper.get("nameAttribute") or "name"),
+        "envelope_transaction_code": _envelope_transaction_code_field(envelope),
     }
+
+
+def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
+    """Crypto beans are emitted only when the envelope provider set is generated."""
+    if not skeleton.has_any_crypto(ctx.ir):
+        return {"crypto_config_imports_spring": "", "crypto_config_beans": ""}
+    base_package = ctx.project["basePackage"]
+    imports = "\n".join(
+        [
+            f"import {base_package}.utils.crypto.CryptoBoundary;",
+            f"import {base_package}.utils.crypto.CryptoConfig;",
+            f"import {base_package}.utils.crypto.CryptoPrimitives;",
+            f"import {base_package}.utils.crypto.GeneratedCryptoPrimitives;",
+        ]
+    ) + "\n"
+    beans = """
+    @Bean
+    public CryptoPrimitives cryptoPrimitives(
+            @Value("${adapter.crypto.ciphertext-encoding:HEX}") String ciphertextEncoding) {
+        return new GeneratedCryptoPrimitives(ciphertextEncoding);
+    }
+
+    @Bean
+    public CryptoConfig cryptoConfig(CryptoPrimitives primitives) {
+        return new CryptoConfig(primitives);
+    }
+
+    @Bean
+    public CryptoBoundary cryptoBoundary(CryptoConfig cryptoConfig, RegionProfile profile) {
+        return new CryptoBoundary(cryptoConfig, profile);
+    }
+"""
+    return {"crypto_config_imports_spring": imports, "crypto_config_beans": beans}
 
 
 def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
@@ -1504,6 +1752,7 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
 
     written: list[str] = []
     socket_values = _socket_skeleton_values(ctx)
+    crypto_values = _crypto_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
         if not skeleton.impl_java_file_enabled(relative_posix, ctx.ir):
@@ -1514,6 +1763,7 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
             "package": f"{base_package}.{package_suffix}",
         }
         values.update(socket_values)
+        values.update(crypto_values)
         ctx.writer.write(target, ctx.engine.render(template_name, values))
         written.append(target.relative_to(ctx.output_dir).as_posix())
 

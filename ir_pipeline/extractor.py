@@ -681,7 +681,9 @@ def _discovered_transaction_codes(evidence: DocumentEvidence) -> list[str]:
             if candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
                 continue
             if any(character.isdigit() for character in candidate) or (
-                candidate.upper() == candidate and len(candidate) >= 4
+                candidate.upper() == candidate
+                and len(candidate) >= 4
+                and paragraph.strip().startswith(candidate)
             ):
                 add(candidate)
         for match in _TRANSACTION_HEADING_RE.finditer(paragraph):
@@ -805,6 +807,7 @@ def _structured_code_tables(
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     code_tables: list[dict[str, Any]] = []
     dimensions_by_section: dict[str, str] = {}
+    used_ids: dict[str, int] = {}
     for table in evidence.code_tables:
         title = str(table.get("title", "")).strip() or "文档码值表"
         section = _table_section(title, table.get("tableIndex", len(code_tables)))
@@ -837,9 +840,13 @@ def _structured_code_tables(
                 values.append({"code": code, "meaning": meaning})
         if not values:
             continue
+        base_id = f"SOURCE_{section}"
+        used = used_ids.get(base_id, 0) + 1
+        used_ids[base_id] = used
+        code_set_id = base_id if used == 1 else f"{base_id}_{used}"
         code_tables.append(
             {
-                "codeSetId": f"SOURCE_{section}",
+                "codeSetId": code_set_id,
                 "dimensionName": dimension_name,
                 "dimensionDescription": title,
                 "codeSetRole": "SOURCE",
@@ -1588,9 +1595,340 @@ def _structured_field_tables(
     return result
 
 
+_NUMBERED_HEADING_RE = re.compile(
+    r"^\s*[·•▪\-]?\s*(\d+(?:[.．]\d+)+)\s*(.*)$"
+)
+_DEFINITION_HEADING_RE = re.compile(r"[（(]\s*([A-Za-z][A-Za-z0-9]{2,})\s*[）)]")
+_NAMED_INTRO_RE = re.compile(
+    r"^\s*[^：:]{0,60}?([A-Za-z][A-Za-z0-9]{2,})\s*[：:]\s*$"
+)
+_SECTION_REFERENCE_RE = re.compile(
+    r"(?:参见|详见|见)\s*(\d+(?:[.．]\d+)+)"
+)
+_SAMPLE_HEADING_TERMS = ("数据样例", "样例", "示例")
+_REQUEST_HEADING_TERMS = ("请求数据", "请求内容")
+_RESPONSE_HEADING_TERMS = ("应答数据", "响应数据", "应答内容", "响应内容")
+
+
+def _heading_matches_section(heading: Any, section: str) -> bool:
+    text = str(heading or "")
+    return (
+        re.match(
+            rf"^\s*[·•▪\-]?\s*{re.escape(section)}(?!\d)", text
+        )
+        is not None
+    )
+
+
+_SECTION_TRANSACTION_HEADING_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9 _\-]{0,40})"
+    r"[（(]\s*([A-Za-z][A-Za-z0-9_.-]{2,31}|\d{4,8})\s*[）)]"
+)
+
+
+def _heading_transaction_code(text: str) -> str | None:
+    for match in _SECTION_TRANSACTION_HEADING_RE.finditer(text):
+        name = match.group(1).strip()
+        candidate = match.group(2)
+        if not name or candidate.casefold() in _GENERIC_TRANSACTION_TOKENS:
+            continue
+        if not any(keyword in name for keyword in _TRANSACTION_HEADING_KEYWORDS):
+            continue
+        return candidate
+    return None
+
+
+def _heading_direction(title: str) -> str | None:
+    if any(term in title for term in _SAMPLE_HEADING_TERMS):
+        return "sample"
+    if any(term in title for term in _REQUEST_HEADING_TERMS):
+        return "request"
+    if any(term in title for term in _RESPONSE_HEADING_TERMS):
+        return "response"
+    return None
+
+
+def _fields_for_heading(
+    evidence: DocumentEvidence,
+    section: str,
+    transaction_code: str,
+    dimensions_by_section: dict[str, str],
+) -> list[dict[str, Any]]:
+    fields: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for table in evidence.field_tables:
+        if not _heading_matches_section(table.get("contextHeading"), section):
+            continue
+        for field in _structured_rows(
+            table, evidence, transaction_code, dimensions_by_section
+        ):
+            normalized = _normalize_field_name(str(field.get("name") or ""))
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            fields.append(field)
+    return fields
+
+
+def _shared_payload_definitions(
+    evidence: DocumentEvidence,
+    dimensions_by_section: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Collect named payload blocks such as ReqCodeInfo/ResultInfo.
+
+    A numbered heading that names an identifier in parentheses and owns field
+    tables defines a reusable payload block, not a business transaction.
+    """
+    definitions: dict[str, dict[str, Any]] = {}
+    for paragraph in evidence.paragraphs:
+        heading = _NUMBERED_HEADING_RE.match(paragraph.strip())
+        if not heading:
+            continue
+        section = heading.group(1).replace("．", ".")
+        named = _DEFINITION_HEADING_RE.search(heading.group(2))
+        if not named:
+            continue
+        identifier = named.group(1)
+        if identifier.casefold() in _GENERIC_TRANSACTION_TOKENS:
+            continue
+        fields = _fields_for_heading(
+            evidence, section, identifier, dimensions_by_section
+        )
+        if fields:
+            definitions[identifier] = {"section": section, "fields": fields}
+    return definitions
+
+
+def _section_references(
+    evidence: DocumentEvidence,
+    definitions: dict[str, dict[str, Any]],
+    dimensions_by_section: dict[str, str],
+) -> tuple[list[tuple[str, str, str]], dict[str, list[dict[str, Any]]]]:
+    """Resolve ``参见 5.6.3`` and ``... ReqCodeInfo：`` inside request/response sections."""
+    section_to_identifier = {
+        meta["section"]: identifier for identifier, meta in definitions.items()
+    }
+    references: list[tuple[str, str, str]] = []
+    named_blocks: dict[str, list[dict[str, Any]]] = {}
+    seen: set[tuple[str, str, str]] = set()
+    current_code: str | None = None
+    current_section = ""
+    current_direction: str | None = None
+    for paragraph in evidence.paragraphs:
+        text = paragraph.strip()
+        if not text:
+            continue
+        heading = _NUMBERED_HEADING_RE.match(text)
+        if heading:
+            current_section = heading.group(1).replace("．", ".")
+            code = _heading_transaction_code(text)
+            direction = _heading_direction(heading.group(2))
+            if code:
+                current_code = code
+                current_direction = None
+            elif direction:
+                current_direction = direction
+            else:
+                current_direction = None
+            continue
+        if current_code is None or current_direction not in {"request", "response"}:
+            continue
+        targets: list[str] = []
+        for match in _SECTION_REFERENCE_RE.finditer(text):
+            identifier = section_to_identifier.get(
+                match.group(1).replace("．", ".")
+            )
+            if identifier:
+                targets.append(identifier)
+        intro = _NAMED_INTRO_RE.match(text)
+        if intro:
+            identifier = intro.group(1)
+            if identifier not in definitions:
+                fields = _fields_for_heading(
+                    evidence, current_section, identifier, dimensions_by_section
+                )
+                if fields:
+                    named_blocks.setdefault(identifier, fields)
+            targets.append(identifier)
+        for target in targets:
+            key = (current_code, current_direction, target)
+            if key in seen:
+                continue
+            seen.add(key)
+            references.append(key)
+    return references, named_blocks
+
+
+def _shared_definition_codes(
+    definitions: dict[str, dict[str, Any]],
+    references: list[tuple[str, str, str]],
+) -> set[str]:
+    """Referenced named blocks (and their sibling blocks) are not transactions."""
+    referenced = {
+        target for _, _, target in references if target in definitions
+    }
+    if not referenced:
+        return set()
+    parents = {
+        definitions[target]["section"].rsplit(".", 1)[0]
+        for target in referenced
+    }
+    return {
+        identifier
+        for identifier, meta in definitions.items()
+        if identifier in referenced
+        or meta["section"].rsplit(".", 1)[0] in parents
+    }
+
+
+def _apply_reference_fields(
+    field_tables_by_code: dict[str, dict[str, Any]],
+    references: list[tuple[str, str, str]],
+    definitions: dict[str, dict[str, Any]],
+    named_blocks: dict[str, list[dict[str, Any]]],
+) -> None:
+    for transaction_code, direction, identifier in references:
+        meta = definitions.get(identifier)
+        target_fields = meta["fields"] if meta else named_blocks.get(identifier)
+        if not target_fields:
+            continue
+        field_table = field_tables_by_code.get(transaction_code)
+        if field_table is None:
+            field_table = {
+                "transactionCode": transaction_code,
+                "requestFields": [],
+                "responseFields": [],
+            }
+            field_tables_by_code[transaction_code] = field_table
+        key = f"{direction}Fields"
+        existing = {
+            _normalize_field_name(str(field.get("name") or ""))
+            for field in field_table[key]
+        }
+        for field in target_fields:
+            normalized = _normalize_field_name(str(field.get("name") or ""))
+            if not normalized or normalized in existing:
+                continue
+            field_table[key].append(copy.deepcopy(field))
+            existing.add(normalized)
+
+
 _HEX_CIPHERTEXT_RE = re.compile(
     r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"
 )
+
+_ENVELOPE_ID = "COMMON_MESSAGE_ENVELOPE"
+_DEFAULT_ENVELOPE_WRAPPER = {
+    "rootElement": "message",
+    "headElement": "head",
+    "bodyElement": "body",
+    "fieldElement": "field",
+    "listElement": "field-list",
+    "nameAttribute": "name",
+}
+_ENVELOPE_ROOT_RE = re.compile(
+    r"<!ELEMENT\s+([A-Za-z_][\w.-]*)\s*\(\s*([A-Za-z_][\w.-]*)\s*,\s*"
+    r"([A-Za-z_][\w.-]*)\s*\)"
+)
+_ENVELOPE_FIELD_RE = re.compile(
+    r"<!ELEMENT\s+([A-Za-z_][\w.-]*)\s+\(#PCDATA\)"
+)
+_JAVA_SIMPLE_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+
+
+def _java_simple_name(value: str) -> str:
+    """Keep a document field name when it is already a legal Java identifier."""
+    text = str(value or "").strip()
+    if _JAVA_SIMPLE_NAME_RE.fullmatch(text):
+        return text
+    words = [item for item in re.split(r"[^A-Za-z0-9]+", text) if item]
+    if not words:
+        return ""
+    head, *tail = words
+    result = head[:1].lower() + head[1:] + "".join(
+        word[:1].upper() + word[1:] for word in tail
+    )
+    if not re.match(r"^[A-Za-z_$]", result):
+        result = f"f{result}"
+    return result
+
+
+def _envelope_wrapper(evidence: DocumentEvidence) -> dict[str, str]:
+    """Read the XML wrapper element names from the document's DTD/sample."""
+    wrapper = dict(_DEFAULT_ENVELOPE_WRAPPER)
+    text = evidence.text
+    root = _ENVELOPE_ROOT_RE.search(text)
+    if root and root.group(2) != root.group(3):
+        wrapper["rootElement"] = root.group(1)
+        wrapper["headElement"] = root.group(2)
+        wrapper["bodyElement"] = root.group(3)
+    field = _ENVELOPE_FIELD_RE.search(text)
+    if field:
+        wrapper["fieldElement"] = field.group(1)
+    list_match = re.search(
+        rf"<\s*({re.escape(wrapper['fieldElement'])}[-\w]*list)\s+name\s*=",
+        text,
+    )
+    if list_match:
+        wrapper["listElement"] = list_match.group(1)
+    return wrapper
+
+
+def _envelope_head_fields(
+    evidence: DocumentEvidence,
+    direction: str,
+    dimensions_by_section: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Collect the shared message-head fields of one direction."""
+    fields: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for table in evidence.field_tables:
+        if table.get("messageSection") != "HEAD":
+            continue
+        if str(table.get("direction") or "") != direction:
+            continue
+        for row in table.get("rows") or []:
+            field = _structured_field(
+                row, dimensions_by_section, evidence, "", direction
+            )
+            if field is None:
+                continue
+            name = _java_simple_name(field["name"])
+            if not name or name.casefold() in seen:
+                continue
+            seen.add(name.casefold())
+            field["name"] = name
+            fields.append(field)
+    return fields
+
+
+def _structured_message_envelopes(
+    evidence: DocumentEvidence,
+    transaction_codes: list[str],
+    dimensions_by_section: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Build the optional message envelope group from the shared head tables."""
+    request_fields = _envelope_head_fields(
+        evidence, "request", dimensions_by_section
+    )
+    response_fields = _envelope_head_fields(
+        evidence, "response", dimensions_by_section
+    )
+    if not request_fields and not response_fields:
+        return []
+    if not transaction_codes:
+        return []
+    message_format = "XML" if "xml" in evidence.text.casefold() else "JSON"
+    return [
+        {
+            "envelopeId": _ENVELOPE_ID,
+            "messageFormat": message_format,
+            "appliesToTransactionCodes": list(transaction_codes),
+            "wrapper": _envelope_wrapper(evidence),
+            "requestHeadFields": request_fields,
+            "responseHeadFields": response_fields,
+        }
+    ]
 
 
 def _document_ciphertext_encoding(evidence: DocumentEvidence) -> str | None:
@@ -1718,10 +2056,23 @@ def _structured_cryptography(
                     }
                 ],
             }
-        if encoding:
-            policy["ciphertextEncoding"] = encoding
+        policy["ciphertextEncoding"] = (
+            encoding
+            if encoding
+            else _deployment_placeholder(
+                f"TBD_{upper_code}_CIPHERTEXT_ENCODING"
+            )
+        )
+        policy["enabledReference"] = _deployment_placeholder(
+            f"TBD_{upper_code}_CRYPTO_ENABLED"
+        )
         policies.append(policy)
-    return {"policies": policies}
+    return {
+        "globalSwitchReference": _deployment_placeholder(
+            "TBD_GLOBAL_CRYPTO_ENABLED"
+        ),
+        "policies": policies,
+    }
 
 
 _ENCRYPTED_PAYLOAD_MARKERS = ("加密", "密文", "加解密", "ciphertext", "encrypt")
@@ -1782,6 +2133,175 @@ def _mark_encrypted_payloads(
     return field_tables
 
 
+_FRAME_NAME_ALIASES = ("字段名称", "字段名", "元素名", "名称")
+_FRAME_BYTES_ALIASES = ("字节数", "字节长度", "字节大小", "字节")
+_FRAME_DESCRIPTION_ALIASES = ("中文描述", "字段描述", "描述", "字段说明", "备注", "说明")
+_FRAME_UNBOUNDED_RE = re.compile(r"无限制|不限|不固定|变长|variable", re.IGNORECASE)
+_FRAME_DIGITS_RE = re.compile(r"\d+")
+_FRAME_QUOTED_CONSTANT_RE = re.compile(r"[“\"']([^”\"']{1,8})[”\"']")
+_FRAME_MESSAGE_TYPE_RE = re.compile(r"PKT_[A-Z_]+[（(]\s*(\d{3,8})\s*[）)]")
+_FRAME_TIMEOUT_RE = re.compile(r"T\s*=\s*(\d{1,3})\s*秒", re.IGNORECASE)
+
+
+def _frame_cell(row: dict[str, str], aliases: tuple[str, ...]) -> str:
+    for key, value in row.items():
+        normalized = re.sub(r"[\s:：()（）\[\]【】_-]+", "", str(key)).casefold()
+        if any(alias.casefold() in normalized for alias in aliases):
+            return str(value or "").strip()
+    return ""
+
+
+def _frame_length_bytes(cell: str) -> int:
+    if not cell or _FRAME_UNBOUNDED_RE.search(cell):
+        return 0
+    match = _FRAME_DIGITS_RE.search(cell)
+    return int(match.group(0)) if match else 0
+
+
+def _frame_role(name: str, description: str, length_bytes: int) -> str:
+    compact = re.sub(r"\s+", "", f"{name}{description}").casefold()
+    if length_bytes == 0:
+        return "PAYLOAD"
+    if "endsign" in compact or "结束标记" in compact:
+        return "TRAILER"
+    if compact.startswith("messagetype") or "消息类型" in compact:
+        return "MESSAGE_TYPE"
+    if compact.startswith("packetsize") or (
+        "数据包" in compact and ("大小" in compact or "长度" in compact)
+    ):
+        return "PAYLOAD_LENGTH"
+    if compact.startswith("datasize") or (
+        "消息体" in compact and ("大小" in compact or "长度" in compact)
+    ):
+        return "MESSAGE_LENGTH"
+    if "msgid" in compact or ("消息" in compact and "流水" in compact):
+        return "SEQUENCE"
+    if compact.startswith("cmd") or "命令字" in compact or "命令或响应" in compact:
+        return "TRANSACTION_CODE"
+    if "rescode" in compact or "返回代码" in compact or "响应码" in compact:
+        return "RESULT_CODE"
+    if "银行标识" in compact or "bankcode" in compact or "bankid" in compact:
+        return "BANK_ID"
+    if "编码方式" in compact or "字符集" in compact:
+        return "ENCODING"
+    if "保留" in compact or "reserved" in compact:
+        return "RESERVED"
+    return "OTHER"
+
+
+def _frame_constant(role: str, description: str, document_text: str) -> str | None:
+    if role == "MESSAGE_TYPE":
+        match = _FRAME_MESSAGE_TYPE_RE.search(document_text)
+        return match.group(1) if match else None
+    if role == "TRAILER":
+        match = _FRAME_QUOTED_CONSTANT_RE.search(description)
+        return match.group(1) if match else None
+    if role == "RESERVED" and "置空格" not in description:
+        match = re.search(r"置\s*([0-9A-Za-z])", description)
+        return match.group(1) if match else None
+    return None
+
+
+def _frame_padding(role: str, description: str) -> str:
+    if "右补空格" in description:
+        return "RIGHT"
+    if "左补空格" in description or "置空格" in description:
+        return "LEFT" if "左补空格" in description else "RIGHT"
+    if role in {
+        "MESSAGE_TYPE",
+        "SEQUENCE",
+        "PAYLOAD_LENGTH",
+        "MESSAGE_LENGTH",
+        "TRANSACTION_CODE",
+        "RESULT_CODE",
+        "ENCODING",
+    }:
+        return "LEFT"
+    return "NONE"
+
+
+def _structured_socket_binding(evidence: DocumentEvidence) -> dict[str, Any] | None:
+    """Build an ordered fixed-frame layout from 字节数 tables.
+
+    A document that defines a byte-level frame lists every segment with a byte
+    width (消息类型/消息头/消息体/消息尾). The tables carry no transaction code,
+    so they never become field tables; they are the framing contract instead.
+    """
+    tables = [
+        table
+        for table in evidence.field_tables
+        if table.get("frameSection")
+    ]
+    if not tables:
+        return None
+    tables.sort(key=lambda item: int(item.get("tableIndex") or 0))
+    fields: list[dict[str, Any]] = []
+    for table in tables:
+        for row in table.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            name = _frame_cell(row, _FRAME_NAME_ALIASES)
+            if not name:
+                continue
+            description = _frame_cell(row, _FRAME_DESCRIPTION_ALIASES)[:1000]
+            length_bytes = _frame_length_bytes(_frame_cell(row, _FRAME_BYTES_ALIASES))
+            role = _frame_role(name, description, length_bytes)
+            field: dict[str, Any] = {
+                "name": name,
+                "lengthBytes": length_bytes,
+                "role": role,
+            }
+            constant = _frame_constant(role, description, evidence.text)
+            if constant is not None:
+                field["constant"] = constant
+            padding = _frame_padding(role, description)
+            if padding != "NONE" or role == "PAYLOAD":
+                field["padding"] = padding
+            field["encoding"] = "ASCII"
+            if description:
+                field["description"] = description
+            fields.append(field)
+    roles = {field["role"] for field in fields}
+    if "PAYLOAD" not in roles or "TRANSACTION_CODE" not in roles:
+        return None
+    payload_index = next(
+        index for index, field in enumerate(fields) if field["role"] == "PAYLOAD"
+    )
+    payload_length = next(
+        (field for field in fields if field["role"] == "PAYLOAD_LENGTH"), None
+    )
+    if payload_length is None:
+        return None
+    message_length = next(
+        (field for field in fields if field["role"] == "MESSAGE_LENGTH"), None
+    )
+    binding: dict[str, Any] = {
+        "framing": "BINARY_FRAME",
+        "transactionCodeField": next(
+            field["name"] for field in fields if field["role"] == "TRANSACTION_CODE"
+        ),
+        "headerBytes": sum(
+            field["lengthBytes"] for field in fields[:payload_index]
+        ),
+        "trailerBytes": sum(
+            field["lengthBytes"] for field in fields[payload_index + 1 :]
+        ),
+        "payloadLengthField": payload_length["name"],
+        "frameFields": fields,
+    }
+    if message_length is not None:
+        binding["messageLengthField"] = message_length["name"]
+    text = evidence.text
+    if "短连接" in text:
+        binding["connectionMode"] = "SHORT"
+    elif "长连接" in text:
+        binding["connectionMode"] = "LONG"
+    timeout = _FRAME_TIMEOUT_RE.search(text)
+    if timeout:
+        binding["timeoutSeconds"] = int(timeout.group(1))
+    return binding
+
+
 def _structured_communications(
     evidence: DocumentEvidence, transaction_codes: list[str]
 ) -> list[dict[str, Any]]:
@@ -1794,10 +2314,16 @@ def _structured_communications(
         character_encoding = "GBK"
     else:
         character_encoding = None
+    socket_binding = (
+        _structured_socket_binding(evidence) if entry_type == "SOCKET" else None
+    )
     communications: list[dict[str, Any]] = []
     for transaction_code in transaction_codes:
+        identifier = str(transaction_code)
+        if not re.match(r"^[A-Za-z_]", identifier):
+            identifier = f"TX_{identifier}"
         communication: dict[str, Any] = {
-            "communicationId": f"{transaction_code}_COMMUNICATION",
+            "communicationId": f"{identifier}_COMMUNICATION",
             "transactionCodes": [transaction_code],
         }
         if entry_type:
@@ -1817,6 +2343,8 @@ def _structured_communications(
                     else "application/json"
                 ),
             }
+        elif socket_binding is not None:
+            communication["socket"] = copy.deepcopy(socket_binding)
         communications.append(communication)
     return communications
 
@@ -2033,13 +2561,26 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
                     errors.append(
                         f"{direction}[{index}] 的值 {field_value!r} 在文档中找不到证据"
                     )
+            source_tables = [
+                table
+                for table in evidence.field_tables
+                if table.get("transactionCode") == value["transactionCode"]
+                and f"{table.get('direction') or ''}Fields" == direction
+            ]
+            if not source_tables:
+                # 文档没有按交易码/方向标注字段表时，退化为同一交易或全部字段表取证。
+                source_tables = [
+                    table
+                    for table in evidence.field_tables
+                    if table.get("transactionCode") == value["transactionCode"]
+                ] or list(evidence.field_tables)
+            has_required_column = any(
+                "是否必须" in table.get("headers", []) for table in source_tables
+            )
             source_rows: list[str] = []
+            matched_tables: list[dict[str, Any]] = []
             source_required: bool | None = None
-            for source_table in evidence.field_tables:
-                if source_table.get("transactionCode") != value["transactionCode"]:
-                    continue
-                if source_table.get("direction") + "Fields" != direction:
-                    continue
+            for source_table in source_tables:
                 for row in source_table.get("rows", []):
                     source_name = re.sub(
                         r"[（(][^）)]*[）)]",
@@ -2050,6 +2591,8 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
                         normalize_for_evidence(item["name"])
                     ):
                         source_rows.append(" | ".join(str(part) for part in row.values()))
+                        if not any(known is source_table for known in matched_tables):
+                            matched_tables.append(source_table)
                         required_text = str(row.get("是否必须", "")).strip().casefold()
                         source_required = required_text in {
                             "m",
@@ -2060,6 +2603,16 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
                             "必填",
                             "required",
                         }
+            if source_rows:
+                # 分页会把同一字段的类型说明拆到下一张表，取证时合并整张表文本。
+                source_rows.extend(
+                    " | ".join(
+                        str(part)
+                        for row in table.get("rows", [])
+                        for part in row.values()
+                    )
+                    for table in matched_tables
+                )
             if not source_rows:
                 source_rows = [
                     paragraph
@@ -2108,7 +2661,10 @@ def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> li
             if not row_text:
                 errors.append(f"{direction}[{index}] 无法关联到文档字段行")
             elif source_required is None:
-                errors.append(f"{direction}[{index}].required 缺少可关联的文档证据")
+                if has_required_column:
+                    errors.append(
+                        f"{direction}[{index}].required 缺少可关联的文档证据"
+                    )
             elif source_required != item["required"]:
                 errors.append(
                     f"{direction}[{index}].required 与文档字段行不一致"
@@ -2196,6 +2752,24 @@ def _ground_communications(value: list[dict[str, Any]], evidence: DocumentEviden
         "LENGTH_PREFIXED",
         "DELIMITER_TERMINATED",
         "FIXED_LENGTH",
+        "BINARY_FRAME",
+        "MESSAGE_TYPE",
+        "SEQUENCE",
+        "RESERVED",
+        "PAYLOAD_LENGTH",
+        "MESSAGE_LENGTH",
+        "RESULT_CODE",
+        "BANK_ID",
+        "ENCODING",
+        "PAYLOAD",
+        "TRAILER",
+        "OTHER",
+        "ASCII",
+        "LEFT",
+        "RIGHT",
+        "NONE",
+        "SHORT",
+        "LONG",
     }
     return _ground_recursive(value, evidence, "communications", ignored)
 
@@ -2545,6 +3119,22 @@ def extract_document_to_ir(
     else:
         transactions = _drop_crypto_explanation_transactions(transactions, evidence)
 
+    shared_definitions = _shared_payload_definitions(
+        evidence, dimensions_by_section
+    )
+    references, named_blocks = _section_references(
+        evidence, shared_definitions, dimensions_by_section
+    )
+    shared_codes = _shared_definition_codes(shared_definitions, references)
+    if shared_codes:
+        remaining = [
+            item
+            for item in transactions
+            if str(item.get("transactionCode") or "") not in shared_codes
+        ]
+        if remaining:
+            transactions = remaining
+
     transaction_codes = [
         item["transactionCode"]
         for item in transactions
@@ -2556,6 +3146,12 @@ def extract_document_to_ir(
             evidence, transaction_codes, dimensions_by_section
         )
     }
+    _apply_reference_fields(
+        structured_fields_by_transaction,
+        references,
+        shared_definitions,
+        named_blocks,
+    )
     enum_code_tables = _structured_enum_code_tables(
         list(structured_fields_by_transaction.values()), evidence
     )
@@ -2788,6 +3384,11 @@ def extract_document_to_ir(
         "cryptography": cryptography,
         "communications": communications,
     }
+    message_envelopes = _structured_message_envelopes(
+        evidence, transaction_codes, dimensions_by_section
+    )
+    if message_envelopes:
+        partial_ir["messageEnvelopes"] = message_envelopes
     cross_errors = validate_predecision_ir(partial_ir)
     if cross_errors:
         structured_values = [

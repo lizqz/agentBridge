@@ -90,5 +90,107 @@ class SocketGenerationTests(unittest.TestCase):
         )
 
 
+    def _binary_frame_ir(self) -> dict:
+        ir = self._socket_ir()
+        ir["communications"][0]["socket"] = {
+            "framing": "BINARY_FRAME",
+            "transactionCodeField": "Cmd",
+            "headerBytes": 24,
+            "trailerBytes": 1,
+            "payloadLengthField": "PacketSize",
+            "messageLengthField": "DataSize",
+            "connectionMode": "SHORT",
+            "timeoutSeconds": 60,
+            "frameFields": [
+                {
+                    "name": "Message Type",
+                    "lengthBytes": 4,
+                    "role": "MESSAGE_TYPE",
+                    "constant": "1001",
+                    "padding": "LEFT",
+                    "encoding": "ASCII",
+                },
+                {
+                    "name": "MsgID",
+                    "lengthBytes": 8,
+                    "role": "SEQUENCE",
+                    "padding": "LEFT",
+                    "encoding": "ASCII",
+                },
+                {
+                    "name": "Cmd",
+                    "lengthBytes": 4,
+                    "role": "TRANSACTION_CODE",
+                    "padding": "LEFT",
+                    "encoding": "ASCII",
+                },
+                {
+                    "name": "PacketSize",
+                    "lengthBytes": 8,
+                    "role": "PAYLOAD_LENGTH",
+                    "padding": "LEFT",
+                    "encoding": "ASCII",
+                },
+                {
+                    "name": "Packet",
+                    "lengthBytes": 0,
+                    "role": "PAYLOAD",
+                    "padding": "NONE",
+                    "encoding": "ASCII",
+                },
+                {
+                    "name": "EndSign",
+                    "lengthBytes": 1,
+                    "role": "TRAILER",
+                    "constant": "0",
+                    "encoding": "ASCII",
+                },
+            ],
+        }
+        return ir
+
+    def test_binary_frame_project_uses_ordered_frame_codec(self) -> None:
+        ir_path = self.path / "binary-frame-ir.json"
+        ir_path.write_text(
+            json.dumps(self._binary_frame_ir(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        project = self.path / "binary-frame-project"
+
+        generate_project(ir_path, project)
+
+        impl = (
+            project
+            / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
+        )
+        frame_codec = (impl / "socket/BinaryFrameCodec.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("public static final int FRAME_PREFIX_LENGTH = 24;", frame_codec)
+        self.assertIn("public static final int FRAME_TRAILER_LENGTH = 1;", frame_codec)
+        self.assertIn(
+            'new Segment("Cmd", 4, "TRANSACTION_CODE", null, "LEFT")',
+            frame_codec,
+        )
+        self.assertIn('new Segment("Packet", 0, "PAYLOAD", null, "NONE")', frame_codec)
+        self.assertFalse((impl / "socket/SocketFrameCodec.java").exists())
+
+        socket_construct = (impl / "config/SocketConstruct.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(".socket.BinaryFrameCodec;", socket_construct)
+        self.assertIn("new BinaryFrameCodec()", socket_construct)
+
+        server = (impl / "socket/SocketServer.java").read_text(encoding="utf-8")
+        self.assertIn("BinaryFrameCodec frameCodec = new BinaryFrameCodec()", server)
+        self.assertIn("TRAILER_BYTES = 1", server)
+
+        report = validate_project(ir_path, project)
+        self.assertTrue(
+            report["passed"],
+            json.dumps(report, ensure_ascii=False, indent=2),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

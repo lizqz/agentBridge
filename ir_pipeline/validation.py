@@ -24,7 +24,11 @@ GROUP_NAMES = {
     "cryptography",
     "communications",
     "generationDecisions",
+    "messageEnvelopes",
 }
+
+#: 可选分组：文档没有报文头时整体缺省，不影响前五组校验与生成结果。
+OPTIONAL_GROUP_NAMES = {"messageEnvelopes"}
 
 
 def _schema_failure(error: ValidationError) -> str:
@@ -191,7 +195,8 @@ def validate_predecision_ir(partial_ir: dict[str, Any]) -> list[str]:
         if group_name == "generationDecisions":
             continue
         if group_name not in partial_ir:
-            failures.append(f"$.{group_name}: 缺少前置 IR 分组")
+            if group_name not in OPTIONAL_GROUP_NAMES:
+                failures.append(f"$.{group_name}: 缺少前置 IR 分组")
             continue
         failures.extend(
             f"$.{group_name}{failure[1:]}" if failure.startswith("$") else failure

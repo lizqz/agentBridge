@@ -597,6 +597,22 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
     return {**partial_ir, "communications": normalized}
 
 
+def canonical_crypto_family(scheme_id: str) -> str:
+    """把历史 schemeId 归一化为方案族 NONE/SYMMETRIC/ENVELOPE。
+
+    只做只读映射，供生成实现（批 2-5）统一识别历史别名；当前不改写 IR，
+    以免在生成实现就绪前把旧值改写成下游尚不支持的方案族。
+    """
+    normalized = (scheme_id or "").upper()
+    if not normalized:
+        return "NONE"
+    if normalized == "ENVELOPE_SM2_SM4":
+        return "ENVELOPE"
+    if normalized == "STATIC_SM4_ECB":
+        return "SYMMETRIC"
+    return normalized
+
+
 def _crypto_none_policy(transaction_code: str) -> dict[str, Any]:
     return {
         "transactionCode": transaction_code,

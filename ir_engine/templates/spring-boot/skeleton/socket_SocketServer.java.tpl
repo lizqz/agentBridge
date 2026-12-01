@@ -15,8 +15,9 @@ import org.springframework.stereotype.Component;
 @Component
 public class SocketServer implements SmartLifecycle {
     private static final int MAX_FRAME_BYTES = ${max_frame_bytes};
+    private static final int TRAILER_BYTES = ${frame_trailer_bytes};
     private final SocketGatewayServer gateway;
-    private final SocketFrameCodec frameCodec = new SocketFrameCodec();
+    private final ${frame_codec_class} frameCodec = new ${frame_codec_class}();
     private final int port;
     private final int timeoutSeconds;
     private final ExecutorService clients = Executors.newFixedThreadPool(64);
@@ -91,7 +92,7 @@ public class SocketServer implements SmartLifecycle {
     private void handleOne(Socket socket) {
         try (DataInputStream input = new DataInputStream(socket.getInputStream());
                 DataOutputStream output = new DataOutputStream(socket.getOutputStream())) {
-            byte[] prefix = new byte[SocketFrameCodec.FRAME_PREFIX_LENGTH];
+            byte[] prefix = new byte[${frame_codec_class}.FRAME_PREFIX_LENGTH];
             input.readFully(prefix);
             int payloadLength = frameCodec.payloadLength(prefix);
             if (payloadLength > MAX_FRAME_BYTES) {
@@ -99,9 +100,14 @@ public class SocketServer implements SmartLifecycle {
             }
             byte[] payload = new byte[payloadLength];
             input.readFully(payload);
-            byte[] frame = new byte[prefix.length + payload.length];
+            byte[] trailer = new byte[TRAILER_BYTES];
+            input.readFully(trailer);
+            byte[] frame = new byte[prefix.length + payload.length
+                    + trailer.length];
             System.arraycopy(prefix, 0, frame, 0, prefix.length);
             System.arraycopy(payload, 0, frame, prefix.length, payload.length);
+            System.arraycopy(trailer, 0, frame, prefix.length + payload.length,
+                    trailer.length);
             byte[] response = gateway.handle(frame);
             output.write(response);
             output.flush();

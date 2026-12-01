@@ -23,6 +23,9 @@ PREDECISION_GROUPS = (
     "communications",
 )
 
+#: 可选分组：仅在文档声明了公共报文头时出现，确认页原样保留。
+OPTIONAL_PREDECISION_GROUPS = ("messageEnvelopes",)
+
 _TARGET_TYPES = {
     "STRING",
     "INTEGER",
@@ -88,7 +91,10 @@ def load_confirmation_artifact(
     missing = [name for name in PREDECISION_GROUPS if name not in partial_ir]
     if missing:
         raise ConfirmationError("前五组 IR 缺少: " + ", ".join(missing))
-    unknown = sorted(set(partial_ir) - {"irVersion", *PREDECISION_GROUPS})
+    unknown = sorted(
+        set(partial_ir)
+        - {"irVersion", *PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS}
+    )
     if unknown:
         raise ConfirmationError("前置 IR 包含未约定分组: " + ", ".join(unknown))
     return copy.deepcopy(partial_ir), copy.deepcopy(pending)
@@ -295,6 +301,16 @@ def parse_group_texts(group_texts: Mapping[str, str]) -> dict[str, Any]:
             raise ConfirmationError(
                 f"{group_name} 不是合法 JSON: 第 {error.lineno} 行第 {error.colno} 列"
             ) from error
+    for group_name in OPTIONAL_PREDECISION_GROUPS:
+        text = group_texts.get(group_name, "")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            partial_ir[group_name] = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ConfirmationError(
+                f"{group_name} 不是合法 JSON: 第 {error.lineno} 行第 {error.colno} 列"
+            ) from error
     return partial_ir
 
 
@@ -334,14 +350,16 @@ def apply_pending_correction(
     if path == "$":
         if not isinstance(correction, dict):
             raise ConfirmationError("跨分组修正必须是包含 IR 分组的 JSON 对象")
-        allowed = set(PREDECISION_GROUPS)
+        allowed = {*PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS}
         unknown = sorted(set(correction) - allowed)
         if unknown:
             raise ConfirmationError("跨分组修正包含未知键: " + ", ".join(unknown))
         if not correction:
             raise ConfirmationError("跨分组修正至少要包含一个 IR 分组")
         updated.update(correction)
-    elif path in {f"$.{name}" for name in PREDECISION_GROUPS}:
+    elif path in {
+        f"$.{name}" for name in (*PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS)
+    }:
         updated[path[2:]] = correction
     else:
         field_match = re.fullmatch(r"\$\.fieldTables\[([^\]]+)](?:\..+)?", path)
@@ -360,6 +378,9 @@ def validate_confirmed_ir(partial_ir: dict[str, Any]) -> dict[str, Any]:
         "irVersion": candidate["irVersion"],
         **{name: candidate.get(name) for name in PREDECISION_GROUPS},
     }
+    for name in OPTIONAL_PREDECISION_GROUPS:
+        if name in partial_ir:
+            candidate[name] = partial_ir[name]
     failures = validate_predecision_ir(candidate)
     if failures:
         raise ConfirmationValidationError(failures)
@@ -699,7 +720,12 @@ def prepare_ir_for_automatic_confirmation(
         else:
             raw_socket = raw.get("socket") if isinstance(raw.get("socket"), dict) else {}
             framing = str(raw_socket.get("framing", ""))
-            if framing not in {"LENGTH_PREFIXED", "DELIMITER_TERMINATED", "FIXED_LENGTH"}:
+            if framing not in {
+                "LENGTH_PREFIXED",
+                "DELIMITER_TERMINATED",
+                "FIXED_LENGTH",
+                "BINARY_FRAME",
+            }:
                 framing = "LENGTH_PREFIXED"
                 actions.append(f"交易 {code} 的 Socket 分帧采用 LENGTH_PREFIXED")
             socket: dict[str, Any] = {
@@ -711,6 +737,22 @@ def prepare_ir_for_automatic_confirmation(
                 socket["lengthHeaderBytes"] = length if isinstance(length, int) and 1 <= length <= 8 else 4
             elif framing == "DELIMITER_TERMINATED":
                 socket["delimiter"] = str(raw_socket.get("delimiter", "")) or "\\n"
+            elif framing == "BINARY_FRAME":
+                for key in (
+                    "frameFields",
+                    "payloadLengthField",
+                    "messageLengthField",
+                    "payloadLengthIncludesTrailer",
+                    "headerBytes",
+                    "trailerBytes",
+                    "connectionMode",
+                    "timeoutSeconds",
+                    "maxFrameBytes",
+                    "byteOrder",
+                    "lengthIncludesHeader",
+                ):
+                    if key in raw_socket:
+                        socket[key] = copy.deepcopy(raw_socket[key])
             else:
                 length = raw_socket.get("fixedLengthBytes")
                 socket["fixedLengthBytes"] = length if isinstance(length, int) and length >= 1 else 1

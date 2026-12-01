@@ -10,7 +10,7 @@ import ${base_package}.utils.MessageCodec;
 public class SocketGatewayServer {
     private final String listenerRegionId;
     private final RegionProfileRegistry profileRegistry;
-    private final SocketFrameCodec frameCodec;
+    private final ${frame_codec_class} frameCodec;
     private final MessageCodec envelopeCodec;
     private final TransactionCodeRouter router;
     private final String nodeNumber;
@@ -18,7 +18,7 @@ public class SocketGatewayServer {
     public SocketGatewayServer(
             String listenerRegionId,
             RegionProfileRegistry profileRegistry,
-            SocketFrameCodec frameCodec,
+            ${frame_codec_class} frameCodec,
             MessageCodec envelopeCodec,
             TransactionCodeRouter router,
             String nodeNumber) {

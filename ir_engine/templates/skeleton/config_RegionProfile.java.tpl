@@ -13,10 +13,17 @@ public class RegionProfile {
     private String peerPublicKey;
     private String selfPrivateKey;
     private String staticSm4Key;
+    private String aesKey;
+    private String desEdeKey;
+    private String cryptoIv;
     private String charset = "UTF-8";
     private String messageFormat = "JSON";
     private String downstreamAddress;
     private final Map<String, String> cryptoSchemes = new LinkedHashMap<>();
+    private final Map<String, String> cryptoAlgorithms = new LinkedHashMap<>();
+    private final Map<String, String> cryptoModes = new LinkedHashMap<>();
+    private final Map<String, String> cryptoPaddings = new LinkedHashMap<>();
+    private final Map<String, String> cryptoIvPolicies = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> fieldMappings = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> codeMappings = new LinkedHashMap<>();
     private final Map<String, String> formatRules = new LinkedHashMap<>();
@@ -32,6 +39,12 @@ public class RegionProfile {
     public void setSelfPrivateKey(String selfPrivateKey) { this.selfPrivateKey = selfPrivateKey; }
     public String getStaticSm4Key() { return staticSm4Key; }
     public void setStaticSm4Key(String staticSm4Key) { this.staticSm4Key = staticSm4Key; }
+    public String getAesKey() { return aesKey; }
+    public void setAesKey(String aesKey) { this.aesKey = aesKey; }
+    public String getDesEdeKey() { return desEdeKey; }
+    public void setDesEdeKey(String desEdeKey) { this.desEdeKey = desEdeKey; }
+    public String getCryptoIv() { return cryptoIv; }
+    public void setCryptoIv(String cryptoIv) { this.cryptoIv = cryptoIv; }
     public String getCharset() { return charset; }
     public void setCharset(String charset) { this.charset = charset; }
     public String getMessageFormat() { return messageFormat; }
@@ -45,6 +58,33 @@ public class RegionProfile {
 
     public String cryptoScheme(String transactionCode) {
         return cryptoSchemes.get(transactionCode);
+    }
+
+    public void putCryptoAlgorithm(
+            String transactionCode, String algorithm, String mode, String padding) {
+        cryptoAlgorithms.put(transactionCode, algorithm);
+        cryptoModes.put(transactionCode, mode);
+        cryptoPaddings.put(transactionCode, padding);
+    }
+
+    public String cryptoAlgorithm(String transactionCode) {
+        return cryptoAlgorithms.get(transactionCode);
+    }
+
+    public String cryptoMode(String transactionCode) {
+        return cryptoModes.get(transactionCode);
+    }
+
+    public String cryptoPadding(String transactionCode) {
+        return cryptoPaddings.get(transactionCode);
+    }
+
+    public void putCryptoIvPolicy(String transactionCode, String policy) {
+        cryptoIvPolicies.put(transactionCode, policy);
+    }
+
+    public String cryptoIvPolicy(String transactionCode) {
+        return cryptoIvPolicies.get(transactionCode);
     }
 
     public void putFieldMappings(String name, Map<String, String> mappings) {

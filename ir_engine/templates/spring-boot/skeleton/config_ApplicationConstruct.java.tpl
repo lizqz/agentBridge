@@ -7,8 +7,8 @@ import ${base_package}.utils.crypto.GeneratedCryptoBootstrap;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-${socket_config_imports_spring}
-/** Spring Boot 装配：地区档案，以及仅当 IR 声明 SOCKET 时才装配的网关。 */
+${socket_config_imports_spring}${crypto_config_imports_spring}
+/** Spring Boot 装配：地区档案；按需装配 SOCKET 网关与加解密组件。 */
 @Configuration
 public class ApplicationConstruct {
 
@@ -18,6 +18,12 @@ public class ApplicationConstruct {
             @Value("$${adapter.charset:UTF-8}") String charset,
             @Value("$${adapter.message-format:JSON}") String messageFormat,
             @Value("$${adapter.downstream.address:}") String downstreamAddress,
+            @Value("$${adapter.crypto.peer-public-key:}") String peerPublicKey,
+            @Value("$${adapter.crypto.self-private-key:}") String selfPrivateKey,
+            @Value("$${adapter.crypto.static-sm4-key:}") String staticSm4Key,
+            @Value("$${adapter.crypto.aes-key:}") String aesKey,
+            @Value("$${adapter.crypto.des-ede-key:}") String desEdeKey,
+            @Value("$${adapter.crypto.iv:}") String cryptoIv,
             @Value("$${adapter.encryption-enabled:false}") boolean encryptionEnabled) {
         RegionProfile profile = new RegionProfile();
         profile.setRegionId(regionId);
@@ -25,6 +31,12 @@ public class ApplicationConstruct {
         profile.setMessageFormat(messageFormat);
         profile.setDownstreamAddress(downstreamAddress);
         profile.setEncryptionEnabled(encryptionEnabled);
+        profile.setPeerPublicKey(peerPublicKey);
+        profile.setSelfPrivateKey(selfPrivateKey);
+        profile.setStaticSm4Key(staticSm4Key);
+        profile.setAesKey(aesKey);
+        profile.setDesEdeKey(desEdeKey);
+        profile.setCryptoIv(cryptoIv);
         GeneratedCryptoBootstrap.initialize(profile);
         return profile;
     }
@@ -33,4 +45,4 @@ public class ApplicationConstruct {
     public RegionProfileRegistry regionProfileRegistry(RegionProfile profile) {
         return new InMemoryRegionProfileRegistry().register(profile);
     }
-${socket_config_beans}}
+${socket_config_beans}${crypto_config_beans}}

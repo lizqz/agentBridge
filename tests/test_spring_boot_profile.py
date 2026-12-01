@@ -139,6 +139,160 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             r'[A-Za-z0-9_.\-/]+\}"$',
         )
 
+    def test_none_crypto_disables_encryption_switch(self) -> None:
+        from ir_engine.emitters.spring_boot import _application_yaml
+
+        none_ir = {
+            "communications": [
+                {
+                    "entryType": "HTTP",
+                    "messageFormat": "JSON",
+                    "characterEncoding": "UTF-8",
+                }
+            ],
+            "cryptography": {
+                "policies": [
+                    {
+                        "transactionCode": "query",
+                        "schemeId": "NONE",
+                        "algorithms": {
+                            "keyTransport": "NONE",
+                            "payloadCipher": "NONE",
+                            "mode": "NONE",
+                            "signature": "NONE",
+                        },
+                        "ciphertextEncoding": "NONE",
+                        "keyReferences": [],
+                    }
+                ]
+            },
+            "fieldTables": [],
+        }
+        rendered = _application_yaml(none_ir)
+        self.assertIn("encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:false}", rendered)
+        self.assertNotIn("crypto:", rendered)
+
+        envelope_ir = {
+            "communications": [
+                {
+                    "entryType": "HTTP",
+                    "messageFormat": "JSON",
+                    "characterEncoding": "UTF-8",
+                }
+            ],
+            "cryptography": {
+                "policies": [
+                    {
+                        "transactionCode": "query",
+                        "schemeId": "ENVELOPE_SM2_SM4",
+                        "ciphertextEncoding": "HEX",
+                    }
+                ]
+            },
+            "fieldTables": [],
+        }
+        self.assertIn(
+            "encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:true}",
+            _application_yaml(envelope_ir),
+        )
+
+    def test_crypto_block_matches_region_profile_value_keys(self) -> None:
+        from ir_engine.emitters.spring_boot import _application_yaml
+
+        symmetric_ir = {
+            "communications": [
+                {
+                    "entryType": "HTTP",
+                    "messageFormat": "JSON",
+                    "characterEncoding": "UTF-8",
+                }
+            ],
+            "cryptography": {
+                "policies": [
+                    {
+                        "transactionCode": "query",
+                        "schemeId": "SYMMETRIC",
+                        "algorithms": {
+                            "keyTransport": "NONE",
+                            "payloadCipher": "AES",
+                            "mode": "CBC",
+                            "signature": "NONE",
+                        },
+                        "ciphertextEncoding": "BASE64",
+                    }
+                ]
+            },
+            "fieldTables": [],
+        }
+        rendered = _application_yaml(symmetric_ir)
+        self.assertIn("  crypto:", rendered)
+        self.assertIn("    scheme: SYMMETRIC", rendered)
+        self.assertIn("    aes-key: ${ADAPTER_AES_KEY:}", rendered)
+        self.assertIn("    iv: ${ADAPTER_CRYPTO_IV:}", rendered)
+        self.assertNotIn("static-sm4-key", rendered)
+        self.assertNotIn("peer-public-key", rendered)
+        self.assertIn(
+            'ciphertext-encoding: "${ADAPTER_CIPHERTEXT_ENCODING:BASE64}"', rendered
+        )
+
+        triple_des_ecb_ir = {
+            "communications": symmetric_ir["communications"],
+            "cryptography": {
+                "policies": [
+                    {
+                        "transactionCode": "query",
+                        "schemeId": "SYMMETRIC",
+                        "algorithms": {
+                            "keyTransport": "NONE",
+                            "payloadCipher": "TRIPLE_DES",
+                            "mode": "ECB",
+                            "signature": "NONE",
+                        },
+                        "ciphertextEncoding": "HEX",
+                    }
+                ]
+            },
+            "fieldTables": [],
+        }
+        ecb_rendered = _application_yaml(triple_des_ecb_ir)
+        self.assertIn("    des-ede-key: ${ADAPTER_DES_EDE_KEY:}", ecb_rendered)
+        self.assertNotIn("    iv:", ecb_rendered)
+
+    def test_crypto_config_none_branch_uses_noop_provider(self) -> None:
+        from ir_engine import skeleton
+
+        none_ir = {
+            "cryptography": {"policies": [{"transactionCode": "query", "schemeId": "NONE"}]}
+        }
+        envelope_ir = {
+            "cryptography": {
+                "policies": [
+                    {"transactionCode": "query", "schemeId": "ENVELOPE_SM2_SM4"}
+                ]
+            }
+        }
+        self.assertFalse(
+            skeleton.impl_java_file_enabled(
+                "utils/crypto/NoopCryptoProvider.java", none_ir
+            )
+        )
+        self.assertTrue(
+            skeleton.impl_java_file_enabled(
+                "utils/crypto/NoopCryptoProvider.java", envelope_ir
+            )
+        )
+
+        engine = TemplateEngine(profile_subdir="spring-boot")
+        rendered = engine.render(
+            "skeleton/utils_crypto_CryptoConfig.java.tpl",
+            {
+                "package": "com.example.gjjadapter.utils.crypto",
+                "base_package": "com.example.gjjadapter",
+            },
+        )
+        self.assertIn("NoopCryptoProvider.INSTANCE", rendered)
+        self.assertIn("familyOf", rendered)
+
     def test_socket_construct_template_uses_spring_beans(self) -> None:
         engine = TemplateEngine(profile_subdir="spring-boot")
         rendered = engine.render(

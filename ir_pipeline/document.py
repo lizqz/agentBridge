@@ -855,6 +855,13 @@ def _section_id(title: str) -> str | None:
 
 
 def _section_transaction_code(title: str) -> str | None:
+    """Derive a section-scoped code only for request/response sections.
+
+    Sections such as "消息头格式" or "消息类型" describe the frame, not a
+    transaction; promoting them to SECTION_* codes would create phantom trades.
+    """
+    if not any(term in title for term in ("请求", "应答", "响应")):
+        return None
     section = _section_id(title)
     return f"SECTION_{section.replace('.', '_')}" if section else None
 
@@ -892,13 +899,21 @@ def _field_table_evidence(
     table: ParsedTable,
     section_http_tokens: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    headers = table.headers
+    if (
+        "字段名称" in headers
+        and headers.index("字段名称") == len(headers) - 1
+        and len(headers) != len(set(headers))
+    ):
+        # 跨页被 Word 拆坏的续页会重复表头并把字段名挤到末列，这些行不是字段定义。
+        return []
     records = table.records()
     section_id = _section_id(table.title)
     section_code = table.interface_code
     identifier_source: str | None = (
         "TRANSACTION_CODE" if section_code else None
     )
-    if not section_code:
+    if not section_code and table.section != "HEAD":
         token = (section_http_tokens or {}).get(section_id or "")
         if token:
             section_code = token.upper()
@@ -927,6 +942,9 @@ def _field_table_evidence(
                 "transactionCode": section_code,
                 "identifierSource": identifier_source,
                 "direction": direction,
+                "messageSection": table.section,
+                "frameSection": table.frame_section,
+                "contextHeading": table.heading,
                 "headers": table.headers,
                 "rows": rows,
             }

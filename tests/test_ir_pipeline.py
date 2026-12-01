@@ -12,10 +12,23 @@ from unittest.mock import patch
 
 from docx import Document
 
+from core.docparse import parse_docx
 from ir_engine.common import load_json
 from ir_pipeline.decision import choose_from_enum, decide_complete_ir
-from ir_pipeline.document import REDACTED, load_document_evidence
-from ir_pipeline.extractor import extract_document_to_ir, infer_target_type
+from ir_pipeline.document import (
+    REDACTED,
+    _section_transaction_code,
+    load_document_evidence,
+)
+from ir_pipeline.extractor import (
+    _ground_field_table,
+    _section_references,
+    _shared_definition_codes,
+    _shared_payload_definitions,
+    _structured_socket_binding,
+    extract_document_to_ir,
+    infer_target_type,
+)
 from ir_pipeline.validation import (
     detect_natural_language_conflicts,
     validate_complete_ir,
@@ -916,6 +929,365 @@ comm filler 6
             ["NONE", "ENVELOPE_SM2_SM4", "STATIC_SM4_ECB"],
             result.pending_confirmation["allowedOptions"],
         )
+
+
+class MessageEnvelopeExtractionTests(unittest.TestCase):
+    """公共报文头表应该沉淀成可选 messageEnvelopes 分组，而不是被丢弃。"""
+
+    def _write_enveloped_docx(self, directory: Path) -> Path:
+        document = Document()
+        document.add_heading("报文接口规范", level=1)
+        document.add_paragraph("报文采用 XML 格式封装，结构为 <message><head/><body/></message>。")
+        document.add_heading("报文头", level=3)
+        document.add_heading("报文格式(结算应用系统输出，中心输入)", level=4)
+        request_head = document.add_table(rows=2, cols=5)
+        for cell, value in zip(
+            request_head.rows[0].cells, ("节点", "字段名称", "中文描述", "数据类型", "是否必须")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            request_head.rows[1].cells, ("HEAD", "TxCode", "交易码", "Char(7)", "M")
+        ):
+            cell.text = value
+        document.add_heading("报文格式(中心输出，结算应用系统输入)", level=4)
+        response_head = document.add_table(rows=2, cols=5)
+        for cell, value in zip(
+            response_head.rows[0].cells, ("节点", "字段名称", "中文描述", "数据类型", "是否必须")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            response_head.rows[1].cells, ("HEAD", "RtnCode", "返回码", "Char(20)", "M")
+        ):
+            cell.text = value
+        document.add_heading("报文体", level=3)
+        document.add_heading("商贷查询(BDC163)", level=4)
+        document.add_heading("报文格式(结算应用系统输出，中心输入)", level=5)
+        request_body = document.add_table(rows=2, cols=5)
+        for cell, value in zip(
+            request_body.rows[0].cells, ("节点", "字段名称", "中文描述", "数据类型", "是否必须")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            request_body.rows[1].cells, ("BODY", "EmpName", "职工姓名", "Char(30)", "M")
+        ):
+            cell.text = value
+        document.add_heading("报文格式(中心输出，结算应用系统输入)", level=5)
+        response_body = document.add_table(rows=2, cols=5)
+        for cell, value in zip(
+            response_body.rows[0].cells, ("节点", "字段名称", "中文描述", "数据类型", "是否必须")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            response_body.rows[1].cells, ("BODY", "AppPrStatus", "处理状态", "Char(1)", "M")
+        ):
+            cell.text = value
+        path = directory / "enveloped.docx"
+        document.save(path)
+        return path
+
+    def test_head_tables_become_message_envelope(self) -> None:
+        from ir_pipeline.extractor import (
+            _structured_message_envelopes,
+            _structured_field_tables,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = load_document_evidence(
+                self._write_enveloped_docx(Path(directory))
+            )
+
+        envelopes = _structured_message_envelopes(evidence, ["BDC163"], {})
+
+        self.assertEqual(1, len(envelopes))
+        envelope = envelopes[0]
+        self.assertEqual("XML", envelope["messageFormat"])
+        self.assertEqual(["BDC163"], envelope["appliesToTransactionCodes"])
+        self.assertEqual(
+            {
+                "rootElement": "message",
+                "headElement": "head",
+                "bodyElement": "body",
+                "fieldElement": "field",
+                "listElement": "field-list",
+                "nameAttribute": "name",
+            },
+            envelope["wrapper"],
+        )
+        self.assertEqual(
+            ["TxCode"], [field["name"] for field in envelope["requestHeadFields"]]
+        )
+        self.assertEqual(
+            ["RtnCode"], [field["name"] for field in envelope["responseHeadFields"]]
+        )
+        self.assertEqual([], validate_group("messageEnvelopes", envelopes))
+
+        # 报文头字段不进入交易报文体字段表。
+        body_tables = _structured_field_tables(evidence, ["BDC163"], {})
+        self.assertEqual(1, len(body_tables))
+        self.assertEqual(
+            ["EmpName"], [field["name"] for field in body_tables[0]["requestFields"]]
+        )
+        self.assertEqual(
+            ["AppPrStatus"],
+            [field["name"] for field in body_tables[0]["responseFields"]],
+        )
+
+    def test_flat_document_has_no_message_envelope(self) -> None:
+        from ir_pipeline.extractor import _structured_message_envelopes
+
+        evidence = load_document_evidence(DOCUMENT)
+        self.assertEqual([], _structured_message_envelopes(evidence, ["TX_A"], {}))
+
+    def test_envelope_group_is_optional_in_predecision_validation(self) -> None:
+        ir = load_json(EXAMPLE_IR)
+        partial_ir = {
+            key: ir[key]
+            for key in (
+                "irVersion",
+                "transactions",
+                "fieldTables",
+                "codeTables",
+                "cryptography",
+                "communications",
+            )
+        }
+
+        self.assertEqual([], validate_predecision_ir(partial_ir))
+
+        partial_ir["messageEnvelopes"] = [
+            {
+                "envelopeId": "TEST_ENVELOPE",
+                "messageFormat": "XML",
+                "appliesToTransactionCodes": [
+                    ir["transactions"][0]["transactionCode"]
+                ],
+                "wrapper": {
+                    "rootElement": "message",
+                    "headElement": "head",
+                    "bodyElement": "body",
+                    "fieldElement": "field",
+                    "listElement": "field-list",
+                    "nameAttribute": "name",
+                },
+                "requestHeadFields": ir["fieldTables"][0]["requestFields"][:1],
+                "responseHeadFields": ir["fieldTables"][0]["responseFields"][:1],
+            }
+        ]
+        self.assertEqual([], validate_predecision_ir(partial_ir))
+
+
+class SectionScopedEvidenceTests(unittest.TestCase):
+    """没有交易码/方向列的字段表也应能按所在章节取证。"""
+
+    def _write_sectioned_docx(self, directory: Path) -> Path:
+        document = Document()
+        document.add_paragraph("六、专户管理系统消息定义")
+        document.add_paragraph("·6.1.1 PRICP 通知 BANK 获取工资专户开户申请（2132）")
+        document.add_paragraph("·6.1.1.1 请求数据包")
+        table = document.add_table(rows=2, cols=5)
+        for cell, value in zip(
+            table.rows[0].cells, ("参数名称", "类型", "长度", "必填", "说明")
+        ):
+            cell.text = value
+        for cell, value in zip(table.rows[1].cells, ("ReqCode", "string", "50", "是", "申请单编号")):
+            cell.text = value
+        path = directory / "section-protocol.docx"
+        document.save(path)
+        return path
+
+    def test_non_directional_section_has_no_phantom_code(self):
+        self.assertIsNone(
+            _section_transaction_code("·5.2 消息类型（Message Type）")
+        )
+        self.assertEqual(
+            "SECTION_5_6", _section_transaction_code("·5.6.2 一般性请求数据")
+        )
+
+    def test_field_table_without_code_column_is_grounded_by_section(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_sectioned_docx(Path(directory))
+            evidence = load_document_evidence(path)
+
+        field_table = evidence.field_tables[0]
+        self.assertEqual("2132", field_table["transactionCode"])
+        self.assertEqual("request", field_table["direction"])
+
+        errors = _ground_field_table(
+            {
+                "transactionCode": "2132",
+                "requestFields": [
+                    {
+                        "name": "ReqCode",
+                        "description": "申请单编号",
+                        "type": {"documentType": "string"},
+                        "required": True,
+                    }
+                ],
+                "responseFields": [],
+            },
+            evidence,
+        )
+        self.assertEqual([], errors)
+
+
+class BinaryFrameEvidenceTests(unittest.TestCase):
+    """带字节数的消息头/体/尾表应产出定长帧绑定，而不是字段表。"""
+
+    def _write_frame_docx(self, directory: Path) -> Path:
+        document = Document()
+        document.add_paragraph("五、通讯协议")
+        document.add_paragraph("·5.2 消息类型（Message Type）")
+        self._add_frame_table(
+            document,
+            [("Message Type", "4", "ascii string", "消息类型")],
+        )
+        document.add_paragraph("·5.3 消息头（Message Header）")
+        self._add_frame_table(
+            document,
+            [
+                ("MsgID", "8", "ascii string", "消息流水号 注：左补空格"),
+                ("Cmd", "4", "ascii string", "命令或响应类型 注：左补空格"),
+            ],
+        )
+        document.add_paragraph("·5.4 消息体（Message Body）")
+        self._add_frame_table(
+            document,
+            [
+                ("PacketSize", "8", "ascii string", "数据包的长度 注：左补空格"),
+                ("Packet", "无限制", "ascii string", "数据包"),
+            ],
+        )
+        document.add_paragraph("·5.5 消息尾（Message Foot）")
+        self._add_frame_table(
+            document,
+            [("EndSign", "1", "ascii string", "消息结束标记，置空“0”")],
+        )
+        document.add_paragraph(
+            "采用短连接，T=60 秒超时。所有消息都使用 PKT_FULL（1001）消息类型。"
+        )
+        path = directory / "binary-frame-protocol.docx"
+        document.save(path)
+        return path
+
+    def _add_frame_table(self, document, rows) -> None:
+        table = document.add_table(rows=len(rows) + 1, cols=4)
+        for cell, value in zip(
+            table.rows[0].cells, ("字段名称", "字节数", "数据类型", "中文描述")
+        ):
+            cell.text = value
+        for row, values in zip(table.rows[1:], rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+
+    def test_frame_tables_are_not_message_envelope_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_frame_docx(Path(directory))
+            parsed = parse_docx(path)
+            evidence = load_document_evidence(path)
+
+        self.assertEqual(
+            ["TYPE", "HEAD", "BODY", "TAIL"],
+            [table.frame_section for table in parsed.tables],
+        )
+        self.assertTrue(all(table.section is None for table in parsed.tables))
+        self.assertFalse(
+            any(table["messageSection"] for table in evidence.field_tables)
+        )
+
+    def test_binary_frame_binding_uses_ordered_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_frame_docx(Path(directory))
+            evidence = load_document_evidence(path)
+
+        binding = _structured_socket_binding(evidence)
+
+        self.assertIsNotNone(binding)
+        self.assertEqual("BINARY_FRAME", binding["framing"])
+        self.assertEqual("Cmd", binding["transactionCodeField"])
+        self.assertEqual("PacketSize", binding["payloadLengthField"])
+        self.assertEqual(24, binding["headerBytes"])
+        self.assertEqual(1, binding["trailerBytes"])
+        self.assertEqual("SHORT", binding["connectionMode"])
+        self.assertEqual(60, binding["timeoutSeconds"])
+        roles = [field["role"] for field in binding["frameFields"]]
+        self.assertEqual(
+            [
+                "MESSAGE_TYPE",
+                "SEQUENCE",
+                "TRANSACTION_CODE",
+                "PAYLOAD_LENGTH",
+                "PAYLOAD",
+                "TRAILER",
+            ],
+            roles,
+        )
+        self.assertEqual("1001", binding["frameFields"][0]["constant"])
+        self.assertEqual("0", binding["frameFields"][-1]["constant"])
+
+
+class SectionReferenceResolutionTests(unittest.TestCase):
+    """公共数据包被引用时应内联到引用方，而不是伪装成交易。"""
+
+    def _write_reference_docx(self, directory: Path) -> Path:
+        document = Document()
+        document.add_paragraph("·5.6.2 一般性请求数据（ReqCodeInfo）")
+        table = document.add_table(rows=3, cols=3)
+        for cell, value in zip(
+            table.rows[0].cells, ("字段名称", "数据类型", "备注")
+        ):
+            cell.text = value
+        for row, values in zip(
+            table.rows[1:],
+            (("ReqCode", "string", "申请单编码"), ("Mode", "int", "交换方式")),
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        document.add_paragraph("·5.6.3 一般性应答数据（ResultInfo）")
+        table = document.add_table(rows=2, cols=3)
+        for cell, value in zip(
+            table.rows[0].cells, ("字段名称", "数据类型", "备注")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            table.rows[1].cells, ("Msg", "string", "调用结果描述")
+        ):
+            cell.text = value
+        document.add_paragraph("·6.1.1 查询工资专户（1001）")
+        document.add_paragraph("·6.1.1.1 请求数据包")
+        document.add_paragraph("专户查询信息 ReqCodeInfo：")
+        document.add_paragraph("·6.1.1.2 应答数据包")
+        document.add_paragraph("参见 5.6.3")
+        path = directory / "reference-protocol.docx"
+        document.save(path)
+        return path
+
+    def test_referenced_shared_blocks_are_not_transactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_reference_docx(Path(directory))
+            evidence = load_document_evidence(path)
+
+        dimensions: dict[str, str] = {}
+        definitions = _shared_payload_definitions(evidence, dimensions)
+        references, named_blocks = _section_references(
+            evidence, definitions, dimensions
+        )
+
+        self.assertEqual(
+            {"ReqCodeInfo", "ResultInfo"}, set(definitions)
+        )
+        self.assertEqual(
+            "5.6.2", definitions["ReqCodeInfo"]["section"]
+        )
+        self.assertEqual(
+            [
+                ("1001", "request", "ReqCodeInfo"),
+                ("1001", "response", "ResultInfo"),
+            ],
+            references,
+        )
+        self.assertEqual({"ReqCodeInfo", "ResultInfo"}, _shared_definition_codes(
+            definitions, references
+        ))
 
 
 if __name__ == "__main__":

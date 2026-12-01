@@ -386,5 +386,165 @@ class ContentHeaderInferenceTests(unittest.TestCase):
         self.assertEqual("未识别表", parsed.unrecognized_tables[0].kind_label)
 
 
+class MessageEnvelopeParsingTests(unittest.TestCase):
+    """报文头/报文体结构与无报文头扁平分组的兼容性。"""
+
+    def _add_table(self, document, header, rows):
+        table = document.add_table(rows=len(rows) + 1, cols=len(header))
+        for cell, value in zip(table.rows[0].cells, header):
+            cell.text = value
+        for row, values in zip(table.rows[1:], rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        return table
+
+    def _enveloped_document(self) -> bytes:
+        document = Document()
+        document.add_heading("报文接口规范", level=1)
+        document.add_paragraph(
+            "输入格式为其它系统发送给结算应用系统的报文格式，输出格式为结算应用系统"
+            "发送给其它系统的报文格式。"
+        )
+        document.add_heading("报文头", level=3)
+        document.add_heading("报文格式(结算应用系统输出，中心输入)", level=4)
+        self._add_table(
+            document,
+            ("节点", "字段名称", "中文描述", "数据类型", "是否必须"),
+            [("HEAD", "TxCode", "交易码", "Char(7)", "M")],
+        )
+        document.add_heading("报文格式(中心输出，结算应用系统输入)", level=4)
+        self._add_table(
+            document,
+            ("节点", "字段名称", "中文描述", "数据类型", "是否必须"),
+            [("HEAD", "RtnCode", "返回码", "Char(20)", "M")],
+        )
+        document.add_heading("报文体", level=3)
+        document.add_heading("商贷查询(BDC163)", level=4)
+        document.add_heading("报文格式(结算应用系统输出，中心输入)", level=5)
+        self._add_table(
+            document,
+            ("节点", "字段名称", "中文描述", "数据类型", "是否必须"),
+            [("BODY", "EmpName", "职工姓名", "Char(30)", "M")],
+        )
+        document.add_heading("报文格式(中心输出，结算应用系统输入)", level=5)
+        self._add_table(
+            document,
+            ("节点", "字段名称", "中文描述", "数据类型", "是否必须"),
+            [("BODY", "AppPrStatus", "处理状态", "Char(1)", "M")],
+        )
+        buffer = BytesIO()
+        document.save(buffer)
+        return buffer.getvalue()
+
+    def test_message_head_and_body_sections_are_recognized(self):
+        parsed = parse_docx(self._enveloped_document())
+
+        self.assertEqual(4, len(parsed.field_tables))
+        head_request, head_response, body_request, body_response = (
+            parsed.field_tables
+        )
+        self.assertEqual(("HEAD", "request"), (head_request.section, head_request.direction))
+        self.assertEqual(("HEAD", "response"), (head_response.section, head_response.direction))
+        self.assertIsNone(head_request.interface_code)
+        self.assertEqual(("BODY", "request"), (body_request.section, body_request.direction))
+        self.assertEqual(("BODY", "response"), (body_response.section, body_response.direction))
+        self.assertEqual("BDC163", body_request.interface_code)
+        self.assertEqual("BDC163", body_response.interface_code)
+        self.assertEqual(
+            ["TxCode"], [row["字段名称"] for row in head_request.records()]
+        )
+
+    def test_flat_document_without_message_head_keeps_row_directions(self):
+        document = Document()
+        document.add_heading("查询接口(FLAT001)", level=2)
+        document.add_heading("请求参数", level=3)
+        self._add_table(
+            document,
+            ("参数名", "参数含义", "类型", "是否必须"),
+            [("token", "令牌", "String", "是")],
+        )
+        document.add_heading("响应参数", level=3)
+        self._add_table(
+            document,
+            ("元素名", "含义", "类型", "备注"),
+            [("status", "状态", "String", "00 成功")],
+        )
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        request, response = parsed.field_tables
+        self.assertIsNone(request.section)
+        self.assertIsNone(response.section)
+        self.assertEqual("request", request.direction)
+        self.assertEqual("response", response.direction)
+
+
+class SectionScopedTransactionTests(unittest.TestCase):
+    """没有交易码列的字段表应继承所在章节的交易码与方向。"""
+
+    def _add_table(self, document, header, rows):
+        table = document.add_table(rows=len(rows) + 1, cols=len(header))
+        for cell, value in zip(table.rows[0].cells, header):
+            cell.text = value
+        for row, values in zip(table.rows[1:], rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        return table
+
+    def _sectioned_document(self) -> bytes:
+        document = Document()
+        document.add_paragraph("五、消息定义")
+        document.add_paragraph("·5.2 消息类型（Message Type）")
+        self._add_table(
+            document,
+            ("字段名", "字节数", "类型", "描述"),
+            [("Message Type", "4", "ascii string", "消息类型(十六进制数字字符串)")],
+        )
+        document.add_paragraph("六、专户管理系统消息定义")
+        document.add_paragraph("·6.1.1 PRICP 通知 BANK 获取工资专户开户申请（2132）")
+        document.add_paragraph("·6.1.1.1 请求数据包")
+        self._add_table(
+            document,
+            ("参数名称", "类型", "长度", "必填", "说明"),
+            [("ReqCode", "string", "50", "是", "申请单编号")],
+        )
+        document.add_paragraph("·6.1.1.2 应答数据包")
+        self._add_table(
+            document,
+            ("参数名称", "类型", "最大长度", "说明"),
+            [("Msg", "string", "50", "消息描述")],
+        )
+        document.add_paragraph("·5.6.4 对账请求数据（ReqCheck）")
+        self._add_table(
+            document,
+            ("参数名称", "类型", "长度", "必填", "说明"),
+            [("ReqDate", "string", "30", "是", "对账日期")],
+        )
+        buffer = BytesIO()
+        document.save(buffer)
+        return buffer.getvalue()
+
+    def test_bullet_section_headings_scope_tables_to_transaction(self):
+        parsed = parse_docx(self._sectioned_document())
+
+        by_code = {(table.interface_code, table.direction) for table in parsed.field_tables}
+        self.assertIn(("2132", "request"), by_code)
+        self.assertIn(("2132", "response"), by_code)
+        self.assertIn(("ReqCheck", "request"), by_code)
+
+    def test_frame_section_keeps_table_unbound(self):
+        parsed = parse_docx(self._sectioned_document())
+
+        frame_table = next(
+            table
+            for table in parsed.field_tables
+            if table.rows and table.rows[0][0] == "Message Type"
+        )
+        self.assertIsNone(frame_table.interface_code)
+        self.assertIsNone(frame_table.direction)
+
+
 if __name__ == "__main__":
     unittest.main()

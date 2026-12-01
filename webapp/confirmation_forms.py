@@ -864,8 +864,9 @@ def apply_communication_form(
         if remaining_codes:
             retained.append({**item, "transactionCodes": remaining_codes})
     for code in targets:
+        identifier = code if re.match(r"^[A-Za-z_]", code) else f"TX_{code}"
         binding: dict[str, Any] = {
-            "communicationId": f"{code}_COMMUNICATION",
+            "communicationId": f"{identifier}_COMMUNICATION",
             "transactionCodes": [code],
             "entryType": entry_type,
             "messageFormat": message_format,
@@ -897,6 +898,26 @@ def apply_communication_form(
                 )
             elif framing == "DELIMITER_TERMINATED":
                 socket["delimiter"] = _required(delimiter, "报文分隔符")
+            elif framing == "BINARY_FRAME":
+                existing = next(
+                    (
+                        item.get("socket")
+                        for item in partial_ir.get("communications") or []
+                        if isinstance(item, dict)
+                        and code in (item.get("transactionCodes") or [])
+                        and isinstance(item.get("socket"), dict)
+                        and str(item["socket"].get("framing") or "") == "BINARY_FRAME"
+                    ),
+                    None,
+                )
+                if not existing:
+                    raise ConfirmationFormError(
+                        "定长帧布局只能由文档提取生成；请先补齐 frameFields"
+                    )
+                socket = copy.deepcopy(existing)
+                socket["transactionCodeField"] = _required(
+                    transaction_code_field, "Socket 交易码字段"
+                )
             else:
                 socket["fixedLengthBytes"] = _integer(
                     fixed_length_bytes, "固定报文长度", minimum=1

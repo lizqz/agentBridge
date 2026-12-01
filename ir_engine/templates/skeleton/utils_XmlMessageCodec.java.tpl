@@ -14,22 +14,36 @@ import org.xml.sax.InputSource;
 
 /**
  * 纯 JDK XML 编解码器：按 {@code <field name="...">} 属性映射 DTO，
- * 输出 {@code <message><head>...<body>...</body></message>} 结构。字符集由调用方的
- * {@code StringReader} 处理，避免 XML 声明与字节编码二次转换冲突。
+ * 输出 {@code <message><head>...<body>...</body></message>} 结构。
+ *
+ * <p>报文头字段声明在 {@code BaseRequest}/{@code BaseResponse} 里，编解码时写入
+ * {@code head} 节点；交易自身的报文体字段写入 {@code body} 节点。文档没有公共报文头时
+ * 基类为空，报文结构与旧版本保持一致。字符集由调用方的 {@code StringReader} 处理，
+ * 避免 XML 声明与字节编码二次转换冲突。
  */
 public class XmlMessageCodec implements MessageCodec {
-    private static final String FIELD = "field";
-    private static final String FIELD_LIST = "field-list";
-    private static final String NAME_ATTRIBUTE = "name";
-    private static final String TRANSACTION_CODE_FIELD = "TxCode";
+    private static final String ROOT_ELEMENT = "${envelope_root}";
+    private static final String HEAD_ELEMENT = "${envelope_head}";
+    private static final String BODY_ELEMENT = "${envelope_body}";
+    private static final String FIELD = "${envelope_field}";
+    private static final String FIELD_LIST = "${envelope_list}";
+    private static final String NAME_ATTRIBUTE = "${envelope_name_attribute}";
+    private static final String TRANSACTION_CODE_FIELD = "${envelope_transaction_code}";
 
     @Override
     public <T> T decode(String text, Class<T> type) {
         try {
             Document document = parse(text);
             T target = type.getDeclaredConstructor().newInstance();
-            Element body = findChild(document.getDocumentElement(), "body");
-            populate(target, body == null ? document.getDocumentElement() : body);
+            Element root = document.getDocumentElement();
+            Element head = findChild(root, HEAD_ELEMENT);
+            Element body = findChild(root, BODY_ELEMENT);
+            if (head == null && body == null) {
+                populate(target, root);
+            } else {
+                populate(target, head);
+                populate(target, body);
+            }
             return target;
         } catch (Exception error) {
             throw new IllegalArgumentException(
@@ -39,12 +53,19 @@ public class XmlMessageCodec implements MessageCodec {
 
     @Override
     public String encode(Object value, String transactionCode) {
-        StringBuilder builder = new StringBuilder("<message><head>");
-        appendField(builder, TRANSACTION_CODE_FIELD,
-                transactionCode == null ? "" : transactionCode);
-        builder.append("</head><body>");
-        append(builder, value);
-        builder.append("</body></message>");
+        StringBuilder builder = new StringBuilder();
+        builder.append('<').append(ROOT_ELEMENT).append('>');
+        builder.append('<').append(HEAD_ELEMENT).append('>');
+        boolean codeWritten = appendInherited(builder, value);
+        if (!codeWritten) {
+            appendField(builder, TRANSACTION_CODE_FIELD,
+                    transactionCode == null ? "" : transactionCode);
+        }
+        builder.append("</").append(HEAD_ELEMENT).append('>');
+        builder.append('<').append(BODY_ELEMENT).append('>');
+        appendOwn(builder, value);
+        builder.append("</").append(BODY_ELEMENT).append('>');
+        builder.append("</").append(ROOT_ELEMENT).append('>');
         return builder.toString();
     }
 
@@ -52,7 +73,7 @@ public class XmlMessageCodec implements MessageCodec {
     public String transactionCode(String text) {
         try {
             Document document = parse(text);
-            Element head = findChild(document.getDocumentElement(), "head");
+            Element head = findChild(document.getDocumentElement(), HEAD_ELEMENT);
             String code = fieldValue(
                     head == null ? document.getDocumentElement() : head,
                     TRANSACTION_CODE_FIELD);
@@ -82,6 +103,9 @@ public class XmlMessageCodec implements MessageCodec {
     }
 
     private void populate(Object target, Element parent) {
+        if (parent == null) {
+            return;
+        }
         NodeList children = parent.getChildNodes();
         for (int index = 0; index < children.getLength(); index++) {
             Node node = children.item(index);
@@ -151,8 +175,14 @@ public class XmlMessageCodec implements MessageCodec {
         return null;
     }
 
-    private void append(StringBuilder builder, Object value) {
-        for (Class<?> current = value.getClass();
+    /**
+     * 把父类（公共报文头基类）声明的字段写入 head 节点。
+     *
+     * @return 是否已经写过交易码字段，避免重复写两次
+     */
+    private boolean appendInherited(StringBuilder builder, Object value) {
+        boolean codeWritten = false;
+        for (Class<?> current = value.getClass().getSuperclass();
                 current != null && current != Object.class;
                 current = current.getSuperclass()) {
             for (Field field : current.getDeclaredFields()) {
@@ -162,15 +192,43 @@ public class XmlMessageCodec implements MessageCodec {
                 try {
                     field.setAccessible(true);
                     Object item = field.get(value);
-                    if (item instanceof String || item instanceof Number
-                            || item instanceof Boolean || item instanceof Character) {
-                        appendField(builder, field.getName(), String.valueOf(item));
+                    if (!isScalar(item)) {
+                        continue;
+                    }
+                    appendField(builder, field.getName(), String.valueOf(item));
+                    if (normalize(field.getName())
+                            .equals(normalize(TRANSACTION_CODE_FIELD))) {
+                        codeWritten = true;
                     }
                 } catch (Exception ignored) {
                     // 复杂字段留给接入方扩展。
                 }
             }
         }
+        return codeWritten;
+    }
+
+    /** 把 DTO 自身声明的报文体字段写入 body 节点。 */
+    private void appendOwn(StringBuilder builder, Object value) {
+        for (Field field : value.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+            try {
+                field.setAccessible(true);
+                Object item = field.get(value);
+                if (isScalar(item)) {
+                    appendField(builder, field.getName(), String.valueOf(item));
+                }
+            } catch (Exception ignored) {
+                // 复杂字段留给接入方扩展。
+            }
+        }
+    }
+
+    private boolean isScalar(Object item) {
+        return item instanceof String || item instanceof Number
+                || item instanceof Boolean || item instanceof Character;
     }
 
     private void appendField(StringBuilder builder, String name, String value) {

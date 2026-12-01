@@ -467,6 +467,76 @@ class IrTemplateEngineTests(unittest.TestCase):
         self.assertIn("business_stubs", failed_check_ids(report))
         self.assertIn("STUB_NOT_EMPTY", issue_codes(report, "business_stubs"))
 
+    def test_message_envelope_populates_head_base_classes_and_codec(self) -> None:
+        ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
+        ir["transactions"][0]["entryType"] = "SOCKET"
+        communication = ir["communications"][0]
+        communication["entryType"] = "SOCKET"
+        communication["messageFormat"] = "XML"
+        communication["routingStrategy"] = "TRANSACTION_CODE"
+        communication.pop("http")
+        communication["socket"] = {
+            "framing": "LENGTH_PREFIXED",
+            "lengthHeaderBytes": 4,
+            "transactionCodeField": "transactionCode",
+        }
+        request_head = dict(ir["fieldTables"][0]["requestFields"][0])
+        request_head["name"] = "TxCode"
+        response_head = dict(ir["fieldTables"][0]["responseFields"][0])
+        response_head["name"] = "RtnAmt"
+        response_head["description"] = "返回金额"
+        response_head["type"] = {
+            "documentType": "金额",
+            "targetType": "DECIMAL",
+            "precision": 16,
+            "scale": 2,
+        }
+        ir["messageEnvelopes"] = [
+            {
+                "envelopeId": "COMMON_MESSAGE_ENVELOPE",
+                "messageFormat": "XML",
+                "appliesToTransactionCodes": [
+                    transaction["transactionCode"]
+                    for transaction in ir["transactions"]
+                ],
+                "wrapper": {
+                    "rootElement": "MSG",
+                    "headElement": "HEADER",
+                    "bodyElement": "BODY",
+                    "fieldElement": "FIELD",
+                    "listElement": "FIELD-LIST",
+                    "nameAttribute": "name",
+                },
+                "requestHeadFields": [request_head],
+                "responseHeadFields": [response_head],
+            }
+        ]
+        ir_path = self.temp_path / "envelope-ir.json"
+        ir_path.write_text(
+            json.dumps(ir, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        project = self.temp_path / "envelope-project"
+
+        generate_project(ir_path, project)
+
+        request_base = next(project.rglob("BaseRequest.java"))
+        response_base = next(project.rglob("BaseResponse.java"))
+        codec = next(project.rglob("XmlMessageCodec.java"))
+        self.assertIn(" TxCode;", request_base.read_text(encoding="utf-8"))
+        response_source = response_base.read_text(encoding="utf-8")
+        self.assertIn("import java.math.BigDecimal;", response_source)
+        self.assertIn(" BigDecimal RtnAmt;", response_source)
+        codec_source = codec.read_text(encoding="utf-8")
+        for expected in (
+            'ROOT_ELEMENT = "MSG"',
+            'HEAD_ELEMENT = "HEADER"',
+            'BODY_ELEMENT = "BODY"',
+            'TRANSACTION_CODE_FIELD = "TxCode"',
+        ):
+            self.assertIn(expected, codec_source)
+
+        self.assertTrue(validate_project(ir_path, project)["passed"])
+
     def test_suspected_key_literal_is_rejected(self) -> None:
         project = self.generated_project()
         config = next(project.rglob("GeneratedCryptoPolicies.java"))

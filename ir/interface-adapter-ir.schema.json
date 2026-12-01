@@ -59,6 +59,13 @@
     "qualityMetadata": {
       "$ref": "#/$defs/QualityMetadata",
       "description": "v2.1 质量元数据：置信度分布、已解决冲突、反推候选。全部可选，向后兼容。"
+    },
+    "messageEnvelopes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MessageEnvelope"
+      },
+      "description": "可选：报文头/报文体分离的公共报文头定义。文档没有报文头时不出现该分组，生成结果与旧版本一致。"
     }
   },
   "$defs": {
@@ -270,6 +277,91 @@
         }
       }
     },
+    "MessageEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "envelopeId",
+        "messageFormat",
+        "appliesToTransactionCodes",
+        "wrapper",
+        "requestHeadFields",
+        "responseHeadFields"
+      ],
+      "description": "公共报文头/报文体包装定义。报文头字段不进入交易 DTO 报文体字段表。",
+      "properties": {
+        "envelopeId": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "messageFormat": {
+          "enum": [
+            "XML",
+            "JSON"
+          ]
+        },
+        "appliesToTransactionCodes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/TransactionCode"
+          }
+        },
+        "wrapper": {
+          "$ref": "#/$defs/MessageWrapper"
+        },
+        "requestHeadFields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        },
+        "responseHeadFields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        }
+      }
+    },
+    "MessageWrapper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rootElement",
+        "headElement",
+        "bodyElement",
+        "fieldElement",
+        "listElement",
+        "nameAttribute"
+      ],
+      "properties": {
+        "rootElement": {
+          "$ref": "#/$defs/XmlElementName"
+        },
+        "headElement": {
+          "$ref": "#/$defs/XmlElementName"
+        },
+        "bodyElement": {
+          "$ref": "#/$defs/XmlElementName"
+        },
+        "fieldElement": {
+          "$ref": "#/$defs/XmlElementName"
+        },
+        "listElement": {
+          "$ref": "#/$defs/XmlElementName"
+        },
+        "nameAttribute": {
+          "$ref": "#/$defs/XmlElementName"
+        }
+      }
+    },
+    "XmlElementName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+    },
     "CodeValue": {
       "type": "object",
       "additionalProperties": false,
@@ -477,7 +569,9 @@
           "enum": [
             "PEER_PUBLIC_KEY",
             "SELF_PRIVATE_KEY",
-            "STATIC_SYMMETRIC_KEY"
+            "STATIC_SYMMETRIC_KEY",
+            "IV",
+            "SIGNING_KEY"
           ]
         },
         "reference": {
@@ -522,7 +616,9 @@
         "payloadCipher": {
           "enum": [
             "NONE",
-            "SM4"
+            "SM4",
+            "AES",
+            "TRIPLE_DES"
           ]
         },
         "mode": {
@@ -532,12 +628,34 @@
                 "NONE",
                 "ECB",
                 "CBC",
-                "GCM"
+                "GCM",
+                "CFB"
               ]
             },
             {
               "$ref": "#/$defs/DeploymentPlaceholderReference"
             }
+          ]
+        },
+        "padding": {
+          "enum": [
+            "NONE",
+            "PKCS5",
+            "PKCS7",
+            "NoPadding"
+          ]
+        },
+        "digest": {
+          "enum": [
+            "NONE",
+            "SM3"
+          ]
+        },
+        "sm2CipherMode": {
+          "enum": [
+            "NONE",
+            "C1C2C3",
+            "C1C3C2"
           ]
         },
         "signature": {
@@ -593,7 +711,9 @@
           "enum": [
             "NONE",
             "ENVELOPE_SM2_SM4",
-            "STATIC_SM4_ECB"
+            "STATIC_SM4_ECB",
+            "SYMMETRIC",
+            "ENVELOPE"
           ]
         },
         "enabledReference": {
@@ -622,6 +742,24 @@
           "items": {
             "$ref": "#/$defs/KeyReference"
           }
+        },
+        "keyLengthBytes": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 64
+        },
+        "ivPolicy": {
+          "enum": [
+            "NONE",
+            "STATIC_REFERENCE",
+            "RANDOM_PER_MESSAGE"
+          ]
+        },
+        "envelopeScope": {
+          "enum": [
+            "FIELD",
+            "MESSAGE"
+          ]
         },
         "sessionKey": {
           "$ref": "#/$defs/SessionKeyPolicy"
@@ -809,6 +947,143 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "schemeId": {
+                "const": "SYMMETRIC"
+              }
+            },
+            "required": [
+              "schemeId"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "sessionKey"
+              ]
+            },
+            "properties": {
+              "algorithms": {
+                "properties": {
+                  "keyTransport": {
+                    "const": "NONE"
+                  },
+                  "payloadCipher": {
+                    "enum": [
+                      "SM4",
+                      "AES",
+                      "TRIPLE_DES"
+                    ]
+                  }
+                }
+              },
+              "ciphertextEncoding": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "BASE64",
+                      "HEX"
+                    ]
+                  },
+                  {
+                    "$ref": "#/$defs/DeploymentPlaceholderReference"
+                  }
+                ]
+              },
+              "keyReferences": {
+                "minItems": 1,
+                "maxItems": 2,
+                "contains": {
+                  "properties": {
+                    "purpose": {
+                      "const": "STATIC_SYMMETRIC_KEY"
+                    }
+                  },
+                  "required": [
+                    "purpose"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "schemeId": {
+                "const": "ENVELOPE"
+              }
+            },
+            "required": [
+              "schemeId"
+            ]
+          },
+          "then": {
+            "required": [
+              "sessionKey"
+            ],
+            "properties": {
+              "algorithms": {
+                "properties": {
+                  "keyTransport": {
+                    "const": "SM2"
+                  },
+                  "payloadCipher": {
+                    "enum": [
+                      "SM4",
+                      "AES",
+                      "TRIPLE_DES"
+                    ]
+                  }
+                }
+              },
+              "ciphertextEncoding": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "BASE64",
+                      "HEX"
+                    ]
+                  },
+                  {
+                    "$ref": "#/$defs/DeploymentPlaceholderReference"
+                  }
+                ]
+              },
+              "keyReferences": {
+                "minItems": 2,
+                "allOf": [
+                  {
+                    "contains": {
+                      "properties": {
+                        "purpose": {
+                          "const": "PEER_PUBLIC_KEY"
+                        }
+                      },
+                      "required": [
+                        "purpose"
+                      ]
+                    }
+                  },
+                  {
+                    "contains": {
+                      "properties": {
+                        "purpose": {
+                          "const": "SELF_PRIVATE_KEY"
+                        }
+                      },
+                      "required": [
+                        "purpose"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
         }
       ]
     },
@@ -874,7 +1149,8 @@
           "enum": [
             "LENGTH_PREFIXED",
             "DELIMITER_TERMINATED",
-            "FIXED_LENGTH"
+            "FIXED_LENGTH",
+            "BINARY_FRAME"
           ]
         },
         "lengthHeaderBytes": {
@@ -894,7 +1170,7 @@
         "headerBytes": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 64
+          "maximum": 512
         },
         "byteOrder": {
           "enum": [
@@ -956,6 +1232,37 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128
+        },
+        "frameFields": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/FrameField"
+          },
+          "description": "定长帧的字段顺序。必须且只能有一个 PAYLOAD 段表达变长报文位置。"
+        },
+        "payloadLengthField": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "帧内表达报文净荷字节长度的字段名。"
+        },
+        "messageLengthField": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "帧内表达消息体（含消息尾）长度的字段名，可选。"
+        },
+        "payloadLengthIncludesTrailer": {
+          "type": "boolean",
+          "description": "报文净荷长度是否已包含消息尾字节。缺省为 false。"
+        },
+        "trailerBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "description": "PAYLOAD 之后的定长消息尾字节数，缺省由 frameFields 推导。"
         }
       },
       "allOf": [
@@ -1009,8 +1316,104 @@
               "fixedLengthBytes"
             ]
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "framing": {
+                "const": "BINARY_FRAME"
+              }
+            },
+            "required": [
+              "framing"
+            ]
+          },
+          "then": {
+            "required": [
+              "frameFields",
+              "payloadLengthField"
+            ],
+            "properties": {
+              "frameFields": {
+                "contains": {
+                  "properties": {
+                    "role": {
+                      "const": "PAYLOAD"
+                    }
+                  },
+                  "required": [
+                    "role"
+                  ]
+                },
+                "minContains": 1,
+                "maxContains": 1
+              }
+            }
+          }
         }
       ]
+    },
+    "FrameField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lengthBytes",
+        "role"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lengthBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024,
+          "description": "定长段的字节宽度；PAYLOAD 段为 0。"
+        },
+        "role": {
+          "enum": [
+            "MESSAGE_TYPE",
+            "SEQUENCE",
+            "RESERVED",
+            "PAYLOAD_LENGTH",
+            "MESSAGE_LENGTH",
+            "TRANSACTION_CODE",
+            "RESULT_CODE",
+            "BANK_ID",
+            "ENCODING",
+            "PAYLOAD",
+            "TRAILER",
+            "OTHER"
+          ]
+        },
+        "encoding": {
+          "enum": [
+            "ASCII",
+            "UTF-8",
+            "GBK"
+          ]
+        },
+        "padding": {
+          "enum": [
+            "LEFT",
+            "RIGHT",
+            "NONE"
+          ],
+          "description": "定长不足时的填充方向；LEFT 表示左补空格（右对齐）。"
+        },
+        "constant": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "固定取值，如消息类型、结束标记；有证据时才出现。"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        }
+      }
     },
     "CommunicationBinding": {
       "type": "object",

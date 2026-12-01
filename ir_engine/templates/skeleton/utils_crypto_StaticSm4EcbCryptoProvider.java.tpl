@@ -13,13 +13,13 @@ public class StaticSm4EcbCryptoProvider implements CryptoProvider {
     }
 
     @Override
-    public String decrypt(String secret, String body) {
-        return primitives.sm4Decrypt(body, staticKey);
+    public String decrypt(String secret, String iv, String body) {
+        return primitives.sm4Decrypt(body, staticKey, "ECB", null);
     }
 
     @Override
     public CipherResult encrypt(String plain) {
-        return new CipherResult(null, primitives.sm4Encrypt(plain, staticKey));
+        return new CipherResult(null, primitives.sm4Encrypt(plain, staticKey, "ECB", null));
     }
 
     @Override

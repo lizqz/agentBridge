@@ -14,7 +14,7 @@ from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
 
 JACKSON_VERSION = "2.17.2"
 SPRING_WEB_VERSION = "5.3.39"
-HUTOOL_VERSION = "5.8.32"
+BCPROV_VERSION = "1.78.1"
 XSTREAM_VERSION = "1.4.20"
 # Spring Boot 2.7.x is the last Java 8 compatible train.
 SPRING_BOOT_VERSION = "2.7.18"
@@ -22,6 +22,8 @@ SPRING_BOOT_VERSION = "2.7.18"
 
 _CIPHERTEXT_ENCODINGS = ("HEX", "BASE64")
 _SAFE_REFERENCE_NAME = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+#: 需要每报文 IV 的模式；ECB 不使用 IV。
+IV_MODES = frozenset({"CBC", "GCM", "CFB", "OFB", "CTR"})
 
 
 def _ciphertext_encoding_default(value: Any) -> str:
@@ -37,6 +39,63 @@ def _ciphertext_encoding_default(value: Any) -> str:
         return name if _SAFE_REFERENCE_NAME.match(name) else "HEX"
     text = str(value or "").strip().upper()
     return text if text in _CIPHERTEXT_ENCODINGS else "HEX"
+
+
+def _crypto_yaml_lines(policies: list[Any], ciphertext_encoding: str) -> list[str]:
+    """Render the ``adapter.crypto`` block consumed by ``config_ApplicationConstruct``.
+
+    Every key must match a ``@Value`` placeholder one-for-one: a missing key
+    leaves the secret blank, which only surfaces as a 500 from ``required()``
+    once the switch is on. Emit only the keys the declared scheme family and
+    payload ciphers actually read.
+    """
+    families: set[str] = set()
+    ciphers: set[str] = set()
+    modes: set[str] = set()
+    for policy in policies:
+        if not isinstance(policy, dict):
+            continue
+        scheme = str(policy.get("schemeId") or "").upper()
+        if scheme in ("", "NONE"):
+            continue
+        families.add(scheme)
+        algorithms = policy.get("algorithms") or {}
+        if not isinstance(algorithms, dict):
+            algorithms = {}
+        cipher = str(algorithms.get("payloadCipher") or "").upper()
+        if cipher and cipher != "NONE":
+            ciphers.add(cipher)
+        mode = str(algorithms.get("mode") or "").upper()
+        if mode and mode != "NONE":
+            modes.add(mode)
+    if not families:
+        return []
+
+    envelope = bool(families & {"ENVELOPE", "ENVELOPE_SM2_SM4"})
+    static_sm4 = "STATIC_SM4_ECB" in families
+    # SYMMETRIC 未显式声明 payloadCipher 时，CryptoConfig 回落到 SM4。
+    sm4_key = static_sm4 or "SM4" in ciphers or (
+        "SYMMETRIC" in families and not ciphers
+    )
+    lines = [
+        "  crypto:",
+        f"    scheme: {sorted(families)[0]}",
+        f'    ciphertext-encoding: "${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding}}}"',
+    ]
+    if envelope:
+        lines += [
+            "    peer-public-key: ${ADAPTER_SM2_PEER_PUBLIC_KEY:}",
+            "    self-private-key: ${ADAPTER_SM2_SELF_PRIVATE_KEY:}",
+        ]
+    if sm4_key:
+        lines.append("    static-sm4-key: ${ADAPTER_SM4_USER_KEY:}")
+    if "AES" in ciphers:
+        lines.append("    aes-key: ${ADAPTER_AES_KEY:}")
+    if "TRIPLE_DES" in ciphers:
+        lines.append("    des-ede-key: ${ADAPTER_DES_EDE_KEY:}")
+    if modes & IV_MODES:
+        lines.append("    iv: ${ADAPTER_CRYPTO_IV:}")
+    return lines
 
 
 def _application_yaml(ir: dict[str, Any]) -> str:
@@ -76,13 +135,16 @@ def _application_yaml(ir: dict[str, Any]) -> str:
     message_format = formats[0] if formats else "JSON"
     charset = charsets[0] if charsets else "UTF-8"
     policies = (ir.get("cryptography") or {}).get("policies") or []
-    encryption_enabled = "true" if policies else "false"
+    encryption_enabled = (
+        "true"
+        if any(
+            str(policy.get("schemeId") or "").upper() not in ("", "NONE")
+            for policy in policies
+            if isinstance(policy, dict)
+        )
+        else "false"
+    )
     web_type = "none" if has_socket and not has_http else "servlet"
-    schemes = {
-        str(policy.get("schemeId") or "").upper()
-        for policy in policies
-        if isinstance(policy, dict)
-    }
     ciphertext_encodings = [
         policy.get("ciphertextEncoding")
         for policy in policies
@@ -108,21 +170,7 @@ def _application_yaml(ir: dict[str, Any]) -> str:
         f"  message-format: {message_format}",
         f"  encryption-enabled: ${{ADAPTER_CRYPTO_ENABLED:{encryption_enabled}}}",
     ]
-    if "STATIC_SM4_ECB" in schemes:
-        lines += [
-            "  crypto:",
-            "    scheme: STATIC_SM4_ECB",
-            f'    ciphertext-encoding: "${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding}}}"',
-            "    static-sm4-key: ${ADAPTER_SM4_USER_KEY:}",
-        ]
-    elif "ENVELOPE_SM2_SM4" in schemes:
-        lines += [
-            "  crypto:",
-            "    scheme: ENVELOPE_SM2_SM4",
-            f'    ciphertext-encoding: "${{ADAPTER_CIPHERTEXT_ENCODING:{ciphertext_encoding}}}"',
-            "    peer-public-key: ${ADAPTER_SM2_PEER_PUBLIC_KEY:}",
-            "    self-private-key: ${ADAPTER_SM2_SELF_PRIVATE_KEY:}",
-        ]
+    lines += _crypto_yaml_lines(policies, ciphertext_encoding)
     if any(
         str(field.get("name") or "").casefold() == "token"
         for table in ir.get("fieldTables") or []
@@ -203,9 +251,9 @@ class SpringBootProfile(EmitterProfile):
             template_overrides={
                 "dto": "dto.java.tpl.j2",
                 "entry": "entry.java.tpl",
+                "entry_crypto": "entry_crypto.java.tpl",
                 "manager": "manager.java.tpl",
                 "interact": "interact.java.tpl",
-
             },
         )
 
@@ -236,9 +284,9 @@ class SpringBootProfile(EmitterProfile):
                 <scope>import</scope>
             </dependency>
             <dependency>
-                <groupId>cn.hutool</groupId>
-                <artifactId>hutool-crypto</artifactId>
-                <version>{HUTOOL_VERSION}</version>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk15to18</artifactId>
+                <version>{BCPROV_VERSION}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>"""
@@ -326,11 +374,16 @@ class SpringBootProfile(EmitterProfile):
                 for policy in policies
                 if isinstance(policy, dict)
             }
-            if "STATIC_SM4_ECB" in schemes:
+            if schemes & {
+                "STATIC_SM4_ECB",
+                "ENVELOPE_SM2_SM4",
+                "SYMMETRIC",
+                "ENVELOPE",
+            }:
                 dependencies += (
                     "\n        <dependency>\n"
-                    "            <groupId>cn.hutool</groupId>\n"
-                    "            <artifactId>hutool-crypto</artifactId>\n"
+                    "            <groupId>org.bouncycastle</groupId>\n"
+                    "            <artifactId>bcprov-jdk15to18</artifactId>\n"
                     "        </dependency>"
                 )
             formats = {

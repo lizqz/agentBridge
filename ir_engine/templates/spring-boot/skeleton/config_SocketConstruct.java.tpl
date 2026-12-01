@@ -2,7 +2,7 @@ package ${package};
 
 import ${base_package}.controller.TransportRequest;
 import ${base_package}.controller.TransportResponse;
-import ${base_package}.socket.SocketFrameCodec;
+import ${base_package}.socket.${frame_codec_class};
 import ${base_package}.socket.SocketGatewayServer;
 import ${base_package}.socket.TransactionCodeRouter;
 import ${base_package}.socket.TransactionHandler;
@@ -21,6 +21,6 @@ public class SocketConstruct {
         TransactionCodeRouter router = new TransactionCodeRouter();
 ${socket_registrations_spring}
         return new SocketGatewayServer(listenerRegionId, profileRegistry,
-                new SocketFrameCodec(), envelopeCodec, router, nodeNumber);
+                new ${frame_codec_class}(), envelopeCodec, router, nodeNumber);
     }
 }

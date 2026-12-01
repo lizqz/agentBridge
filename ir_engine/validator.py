@@ -147,18 +147,19 @@ _EXTERNAL_DEPENDENCY_MARKERS = (
     "com.fasterxml.jackson",
     "org.mybatis",
     "mysql",
+    "org.bouncycastle",
 )
 
 
 def _uses_external_dependencies(project_dir: Path) -> bool:
-    pom = project_dir / "pom.xml"
-    if not pom.is_file():
-        return False
-    try:
-        text = pom.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    return any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS)
+    for pom in project_dir.rglob("pom.xml"):
+        try:
+            text = pom.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS):
+            return True
+    return False
 
 
 def _maven_dependency_failure(diagnostics: list[str]) -> bool:
@@ -242,11 +243,9 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
         mvn_command = [mvn, "-o", "-q", "-DskipTests", "compile"]
+        # 仅在显式指定时覆盖本地仓库；否则遵循 Maven settings.xml 的
+        # localRepository，避免硬编码 ~/.m2 覆盖用户配置导致离线解析失败。
         local_repo = os.environ.get("AGENTBRIDGE_MAVEN_REPO_LOCAL")
-        if not local_repo:
-            candidate_repo = Path.home() / ".m2" / "repository"
-            if candidate_repo.is_dir():
-                local_repo = str(candidate_repo)
         if local_repo:
             mvn_command.insert(1, f"-Dmaven.repo.local={local_repo}")
         try:
@@ -605,6 +604,19 @@ def check_key_literals(project_dir: Path) -> dict[str, Any]:
         issues,
         {"scannedFileCount": len(scanned)},
     )
+
+
+def _envelope_head_field_names(ir: dict[str, Any], key: str) -> list[str]:
+    """公共报文头字段名，顺序与生成器写入基类时一致。"""
+    names: list[str] = []
+    for envelope in ir.get("messageEnvelopes") or []:
+        if not isinstance(envelope, dict):
+            continue
+        for field in envelope.get(key) or []:
+            name = str(field.get("name") or "")
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def _compare(
@@ -1402,6 +1414,7 @@ def check_ir_landing(
         impl_root / "controller" / "MethodLevelRouter.java",
         impl_root / "controller" / "TransportRequest.java",
         impl_root / "controller" / "TransportResponse.java",
+        impl_root / "socket" / "BinaryFrameCodec.java",
         impl_root / "socket" / "SocketClient.java",
         impl_root / "socket" / "SocketFrameCodec.java",
         impl_root / "socket" / "SocketGatewayServer.java",
@@ -1421,14 +1434,20 @@ def check_ir_landing(
             sorted(str(path.relative_to(project_dir)) for path in actual_dynamic[label]),
         )
 
+    envelope_head_names = {
+        "in/base/BaseRequest.java": _envelope_head_field_names(ir, "requestHeadFields"),
+        "out/base/BaseResponse.java": _envelope_head_field_names(
+            ir, "responseHeadFields"
+        ),
+    }
     for base_name in ("in/base/BaseRequest.java", "out/base/BaseResponse.java"):
         base_path = api_root / base_name
         _compare(
             issues,
             "BASE_CLASS_FIELDS",
-            "公共基类不得引入 IR 之外的报文字段",
-            [],
-            _parse_instance_fields(base_path),
+            "公共基类只能声明 IR 报文头字段",
+            envelope_head_names[base_name],
+            [field["name"] for field in _parse_instance_fields(base_path)],
             path=str(base_path.relative_to(project_dir)),
         )
 
@@ -1538,6 +1557,7 @@ def check_ir_landing(
         impl_root / "manager/LocalSerialNoGenerator.java",
         impl_root / "manager/RedisSerialNoGenerator.java",
         impl_root / "manager/SerialNoGenerator.java",
+        impl_root / "socket/BinaryFrameCodec.java",
         impl_root / "socket/SocketClient.java",
         impl_root / "socket/SocketFrameCodec.java",
         impl_root / "socket/SocketGatewayServer.java",
@@ -1558,13 +1578,17 @@ def check_ir_landing(
         impl_root / "utils/XmlMessageCodec.java",
         impl_root / "utils/XmlUtil.java",
         impl_root / "utils/crypto/CipherResult.java",
+        impl_root / "utils/crypto/CryptoBoundary.java",
         impl_root / "utils/crypto/CryptoConfig.java",
         impl_root / "utils/crypto/CryptoPrimitives.java",
         impl_root / "utils/crypto/CryptoProvider.java",
         impl_root / "utils/crypto/EnvelopeCryptoProvider.java",
+        impl_root / "utils/crypto/GeneratedCryptoPrimitives.java",
+        impl_root / "utils/crypto/NoopCryptoProvider.java",
         impl_root / "utils/crypto/GeneratedCryptoBootstrap.java",
         impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
         impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
+        impl_root / "utils/crypto/SymmetricCryptoProvider.java",
         impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
         impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
         # Skeleton resource files (impl module); the application
@@ -1622,6 +1646,10 @@ def check_ir_landing(
             impl_root / Path(*relative.split("/"))
             for relative in skeleton.TRANSPORT_IMPL_PATHS
         }
+    elif skeleton.has_binary_frame(ir):
+        expected_files.discard(impl_root / "socket" / "SocketFrameCodec.java")
+    else:
+        expected_files.discard(impl_root / "socket" / "BinaryFrameCodec.java")
     if not skeleton.has_xml_entry(ir):
         expected_files -= {
             impl_root / Path(*relative.split("/"))
@@ -1631,7 +1659,7 @@ def check_ir_landing(
         impl_root / Path(*relative.split("/"))
         for relative in skeleton.LEGACY_SKELETON_PATHS
     }
-    if not skeleton.has_envelope_crypto(ir):
+    if not skeleton.has_any_crypto(ir):
         expected_files -= {
             impl_root / Path(*relative.split("/"))
             for relative in skeleton.CRYPTO_PROVIDER_PATHS
