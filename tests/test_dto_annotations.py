@@ -142,6 +142,56 @@ class DtoAnnotationTests(unittest.TestCase):
             self.assertIn("@JsonProperty", json_source)
             self.assertNotIn("@JacksonXmlProperty", json_source)
 
+    def test_message_head_base_classes_use_document_annotations(self) -> None:
+        ir = nested_request_ir()
+        self.set_formats(ir, "XML")
+        code = ir["transactions"][0]["transactionCode"]
+        ir["messageEnvelopes"] = [
+            {
+                "envelopeId": "COMMON_MESSAGE_ENVELOPE",
+                "messageFormat": "XML",
+                "appliesToTransactionCodes": [code],
+                "wrapper": {
+                    "rootElement": "message",
+                    "headElement": "head",
+                    "bodyElement": "body",
+                    "fieldElement": "field",
+                    "listElement": "item",
+                    "nameAttribute": "name",
+                },
+                "requestHeadFields": [
+                    {
+                        "name": "SendDate",
+                        "description": "发送方日期",
+                        "type": {"documentType": "Char(8)", "targetType": "STRING"},
+                        "required": True,
+                    }
+                ],
+                "responseHeadFields": [
+                    {
+                        "name": "TxStatus",
+                        "description": "交易状态",
+                        "type": {"documentType": "Char(1)", "targetType": "STRING"},
+                        "required": True,
+                    }
+                ],
+            }
+        ]
+        project = self.generate(ir)
+
+        request_base = next(project.rglob("in/base/BaseRequest.java")).read_text(
+            encoding="utf-8"
+        )
+        response_base = next(project.rglob("out/base/BaseResponse.java")).read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty;",
+            request_base,
+        )
+        self.assertIn('@JacksonXmlProperty(localName = "SendDate")', request_base)
+        self.assertIn('@JacksonXmlProperty(localName = "TxStatus")', response_base)
+
     def test_missing_or_unknown_message_format_falls_back_to_json(self) -> None:
         self.assertEqual(_transaction_message_format({}, "query"), "JSON")
         self.assertEqual(

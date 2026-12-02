@@ -467,6 +467,16 @@ def _transaction_message_format(
     return "JSON"
 
 
+def _default_message_format(ir: dict[str, Any]) -> str:
+    """Return the single message format shared by all communications."""
+    formats = {
+        str(item.get("messageFormat") or "").upper()
+        for item in ir.get("communications") or []
+        if isinstance(item, dict)
+    } & {"JSON", "XML"}
+    return formats.pop() if len(formats) == 1 else "JSON"
+
+
 def _message_head_fields(ir: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Return the union of message-head fields declared by IR envelopes."""
     result: dict[str, list[dict[str, Any]]] = {"request": [], "response": []}
@@ -496,6 +506,7 @@ def _render_message_base_class(
     package_suffix: str,
     class_name: str,
     fields: list[dict[str, Any]],
+    message_format: str = "JSON",
 ) -> str:
     """Render the message-head base class, empty when the IR has no envelope."""
     imports: set[str] = set()
@@ -507,7 +518,14 @@ def _render_message_base_class(
             field, nested_types={}, owner_class=class_name
         )
         imports.update(type_imports)
+        # 报文头字段与交易 DTO 使用同一套注解（JSON 用 @JsonProperty、XML 用
+        # @JacksonXmlProperty），保证报文头标签/键名与文档一致。
+        annotations, annotation_imports = profile.dto_field_annotations(
+            field, message_format
+        )
+        imports.update(annotation_imports)
         members.append(_field_javadoc(field))
+        members.extend(f"    {annotation}" for annotation in annotations)
         members.extend([f"    private {java_type} {field['name']};", ""])
         members.extend(accessor_lines(java_type, field["name"]))
     import_block = "".join(f"import {item};\n" for item in sorted(imports))
@@ -542,6 +560,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
     }
 
     head_fields = _message_head_fields(ctx.ir)
+    head_message_format = _default_message_format(ctx.ir)
     for suffix, class_name, scope in (
         ("in", "BaseRequest", "request"),
         ("out", "BaseResponse", "response"),
@@ -556,6 +575,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
                 suffix,
                 class_name,
                 head_fields[scope],
+                head_message_format,
             ),
         )
 
