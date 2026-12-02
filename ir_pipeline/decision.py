@@ -559,6 +559,13 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
     communications = partial_ir.get("communications")
     if not isinstance(communications, list):
         return partial_ir
+    # 签到交易码只属于定义了该交易的文档，不能作为通用默认值写进别的协议。
+    transaction_codes = {
+        str(item.get("transactionCode"))
+        for item in partial_ir.get("transactions") or []
+        if isinstance(item, dict)
+    }
+    default_sign_on = [code for code in ("BDC001",) if code in transaction_codes]
     normalized: list[Any] = []
     for communication in communications:
         if not isinstance(communication, dict):
@@ -580,7 +587,7 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
             socket.setdefault("transactionTypeBytes", 1)
             socket.setdefault("transactionCodeBytes", 7)
             socket.setdefault("reservedBytes", 2)
-            socket.setdefault("signOnTransactionCodes", ["BDC001"])
+            socket.setdefault("signOnTransactionCodes", list(default_sign_on))
             socket.setdefault("maxFrameBytes", 16 * 1024 * 1024)
             socket.setdefault("transactionCodeField", "TxCode")
             if (

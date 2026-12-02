@@ -208,6 +208,12 @@
           "pattern": "^\\S+$",
           "description": "保持接口文档中的原始大小写。"
         },
+        "documentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "文档中的原始字段名；decision 阶段把 name 改成 Java 标识符后用它还原 XML 元素名。"
+        },
         "description": {
           "$ref": "#/$defs/NonBlankString"
         },
@@ -262,6 +268,18 @@
       "properties": {
         "transactionCode": {
           "$ref": "#/$defs/TransactionCode"
+        },
+        "requestPayloadName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "文档交易定义表声明的请求数据包名，即请求 XML 的根元素。"
+        },
+        "responsePayloadName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "文档交易定义表声明的应答数据包名，即应答 XML 的根元素。"
         },
         "requestFields": {
           "type": "array",

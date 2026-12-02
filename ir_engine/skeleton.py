@@ -56,6 +56,7 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/utils_JsonMessageCodec.java.tpl", "utils/JsonMessageCodec.java", "utils"),
     ("skeleton/utils_MessageCodec.java.tpl", "utils/MessageCodec.java", "utils"),
     ("skeleton/utils_MessageCodecRegistry.java.tpl", "utils/MessageCodecRegistry.java", "utils"),
+    ("skeleton/utils_XmlDataPacketCodec.java.tpl", "utils/XmlDataPacketCodec.java", "utils"),
     ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
     ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
     ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
@@ -106,10 +107,13 @@ TRANSPORT_IMPL_PATHS: frozenset[str] = frozenset(
     }
 )
 
-#: XML envelope codecs are kept for XML message formats and for SOCKET IRs.
+#: XML 编解码文件：没有公共报文头时用数据包编解码器，有报文头时用报文封装编解码器。
+XML_MESSAGE_CODEC_PATH = "utils/XmlMessageCodec.java"
+XML_DATA_PACKET_CODEC_PATH = "utils/XmlDataPacketCodec.java"
 XML_IMPL_PATHS: frozenset[str] = frozenset(
     {
-        "utils/XmlMessageCodec.java",
+        XML_MESSAGE_CODEC_PATH,
+        XML_DATA_PACKET_CODEC_PATH,
         "utils/XmlUtil.java",
     }
 )
@@ -226,6 +230,32 @@ def has_xml_entry(ir: dict[str, Any]) -> bool:
     )
 
 
+def uses_xml_format(ir: dict[str, Any]) -> bool:
+    return any(
+        str(item.get("messageFormat") or "").upper() == "XML"
+        for item in communications(ir)
+    )
+
+
+def has_message_envelope(ir: dict[str, Any]) -> bool:
+    """True when the document declares a common message head/body wrapper."""
+    return bool(ir.get("messageEnvelopes"))
+
+
+def xml_codec_class(ir: dict[str, Any], profile_name: str = "plain-java") -> str:
+    """XML 报文按“是否有公共报文头”选择编解码器。
+
+    数据包编解码器基于 Jackson 的 ``XmlMapper``，只有带 Jackson 依赖的
+    ``spring-boot`` profile 才能编译；``plain-java`` profile 没有该依赖，
+    继续使用纯 JDK 的报文封装编解码器。
+    """
+    if profile_name != "spring-boot":
+        return "XmlMessageCodec"
+    if uses_xml_format(ir) and not has_message_envelope(ir):
+        return "XmlDataPacketCodec"
+    return "XmlMessageCodec"
+
+
 def has_persistence(ir: dict[str, Any]) -> bool:
     decisions = ir.get("generationDecisions") or {}
     plans = decisions.get("persistencePlans") or []
@@ -236,7 +266,9 @@ def has_persistence(ir: dict[str, Any]) -> bool:
     )
 
 
-def impl_java_file_enabled(relative_posix: str, ir: dict[str, Any]) -> bool:
+def impl_java_file_enabled(
+    relative_posix: str, ir: dict[str, Any], profile_name: str = "plain-java"
+) -> bool:
     if relative_posix in LEGACY_SKELETON_PATHS:
         return False
     if relative_posix in TRANSPORT_IMPL_PATHS and not has_socket_entry(ir):
@@ -247,6 +279,14 @@ def impl_java_file_enabled(relative_posix: str, ir: dict[str, Any]) -> bool:
         return False
     if relative_posix in XML_IMPL_PATHS and not has_xml_entry(ir):
         return False
+    if relative_posix in (XML_MESSAGE_CODEC_PATH, XML_DATA_PACKET_CODEC_PATH):
+        selected = xml_codec_class(ir, profile_name)
+        keep = (
+            XML_DATA_PACKET_CODEC_PATH
+            if selected == "XmlDataPacketCodec"
+            else XML_MESSAGE_CODEC_PATH
+        )
+        return relative_posix == keep
     if relative_posix in CRYPTO_PROVIDER_PATHS and not has_any_crypto(ir):
         return False
     if relative_posix == SM4_CODEC_PATH and not has_static_sm4(ir):

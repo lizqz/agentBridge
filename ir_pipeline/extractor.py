@@ -1509,6 +1509,19 @@ def _structured_field_tables(
             "requestFields": [],
             "responseFields": [],
         }
+        definition = next(
+            (
+                item
+                for item in evidence.transaction_definitions
+                if item.get("transactionCode") == transaction_code
+            ),
+            None,
+        )
+        if definition:
+            if definition.get("requestPayloadName"):
+                field_table["requestPayloadName"] = definition["requestPayloadName"]
+            if definition.get("responsePayloadName"):
+                field_table["responsePayloadName"] = definition["responsePayloadName"]
         grouped: dict[str, list[dict[str, Any]]] = {
             "requestFields": [],
             "responseFields": [],
@@ -1703,13 +1716,21 @@ def _section_references(
     evidence: DocumentEvidence,
     definitions: dict[str, dict[str, Any]],
     dimensions_by_section: dict[str, str],
-) -> tuple[list[tuple[str, str, str]], dict[str, list[dict[str, Any]]]]:
-    """Resolve ``参见 5.6.3`` and ``... ReqCodeInfo：`` inside request/response sections."""
+) -> tuple[
+    list[tuple[str, str, str]],
+    dict[tuple[str, str, str], list[dict[str, Any]]],
+]:
+    """Resolve ``参见 5.6.3`` and ``... ReqCodeInfo：`` inside request/response sections.
+
+    A section that carries its own field table wins over the shared definition:
+    documents often restate a shared payload with fewer fields (for example a
+    request that only needs ReqCode and Operator).
+    """
     section_to_identifier = {
         meta["section"]: identifier for identifier, meta in definitions.items()
     }
     references: list[tuple[str, str, str]] = []
-    named_blocks: dict[str, list[dict[str, Any]]] = {}
+    named_blocks: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     seen: set[tuple[str, str, str]] = set()
     current_code: str | None = None
     current_section = ""
@@ -1743,12 +1764,13 @@ def _section_references(
         intro = _NAMED_INTRO_RE.match(text)
         if intro:
             identifier = intro.group(1)
-            if identifier not in definitions:
-                fields = _fields_for_heading(
-                    evidence, current_section, identifier, dimensions_by_section
+            fields = _fields_for_heading(
+                evidence, current_section, identifier, dimensions_by_section
+            )
+            if fields:
+                named_blocks.setdefault(
+                    (current_code, current_direction, identifier), fields
                 )
-                if fields:
-                    named_blocks.setdefault(identifier, fields)
             targets.append(identifier)
         for target in targets:
             key = (current_code, current_direction, target)
@@ -1785,11 +1807,13 @@ def _apply_reference_fields(
     field_tables_by_code: dict[str, dict[str, Any]],
     references: list[tuple[str, str, str]],
     definitions: dict[str, dict[str, Any]],
-    named_blocks: dict[str, list[dict[str, Any]]],
+    named_blocks: dict[tuple[str, str, str], list[dict[str, Any]]],
 ) -> None:
     for transaction_code, direction, identifier in references:
-        meta = definitions.get(identifier)
-        target_fields = meta["fields"] if meta else named_blocks.get(identifier)
+        target_fields = named_blocks.get((transaction_code, direction, identifier))
+        if not target_fields:
+            meta = definitions.get(identifier)
+            target_fields = meta["fields"] if meta else None
         if not target_fields:
             continue
         field_table = field_tables_by_code.get(transaction_code)
@@ -2302,18 +2326,36 @@ def _structured_socket_binding(evidence: DocumentEvidence) -> dict[str, Any] | N
     return binding
 
 
+_GBK_DEFAULT_RE = re.compile(
+    r"gbk[^\n。；;，,]{0,4}[，,]?\s*(?:默认|缺省)|(?:默认|缺省)[^\n。；;]{0,6}gbk",
+    re.IGNORECASE,
+)
+
+
+def _structured_character_encoding(text: str) -> str | None:
+    """Prefer the encoding the document declares as its default.
+
+    Protocols that carry an ASCII/GBK header often mention UTF-8 only as an
+    optional per-message switch ("编码方式为 GBK，默认置空或 0；UTF-8 则设为 1"),
+    so a bare mention of UTF-8 must not override the declared default.
+    """
+    if _GBK_DEFAULT_RE.search(text):
+        return "GBK"
+    folded = text.casefold()
+    if "utf-8" in folded or "utf8" in folded:
+        return "UTF-8"
+    if "gbk" in folded:
+        return "GBK"
+    return None
+
+
 def _structured_communications(
     evidence: DocumentEvidence, transaction_codes: list[str]
 ) -> list[dict[str, Any]]:
     text = evidence.text.casefold()
     entry_type = _structured_entry_type(evidence)
     message_format = "JSON" if "json" in text else "XML" if "xml" in text else None
-    if "utf-8" in text or "utf8" in text:
-        character_encoding = "UTF-8"
-    elif "gbk" in text:
-        character_encoding = "GBK"
-    else:
-        character_encoding = None
+    character_encoding = _structured_character_encoding(evidence.text)
     socket_binding = (
         _structured_socket_binding(evidence) if entry_type == "SOCKET" else None
     )

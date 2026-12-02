@@ -458,6 +458,8 @@ class SpringBootProfile(EmitterProfile):
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         name = field_def["name"]
         if str(message_format or "JSON").upper() == "XML":
+            # XML 元素名必须与文档一致；decision 阶段改名后由 documentName 兜底。
+            name = str(field_def.get("documentName") or name)
             annotations = [f'@JacksonXmlProperty(localName = "{name}")']
             imports = [
                 "com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty"

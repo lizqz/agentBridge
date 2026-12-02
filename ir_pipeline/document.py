@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -217,6 +217,8 @@ class DocumentEvidence:
     code_tables: list[dict[str, Any]]
     samples: list[dict[str, Any]]
     redaction_count: int
+    #: 文档中“命令字/方向/请求数据包/应答数据包”定义表解析出的数据包名。
+    transaction_definitions: list[dict[str, Any]] = field(default_factory=list)
 
     def general_payload(self) -> dict[str, Any]:
         """Return bounded transaction-list evidence for the legacy caller."""
@@ -310,6 +312,11 @@ class DocumentEvidence:
             field_tables=field_tables,
             code_tables=[],
             samples=samples,
+            transaction_definitions=[
+                definition
+                for definition in self.transaction_definitions
+                if definition.get("transactionCode") == transaction_code
+            ],
         )
 
     def code_payload(self) -> dict[str, Any]:
@@ -988,6 +995,21 @@ def load_document_evidence(
         raw_tables = _raw_docx_tables(resolved)
         parsed = parse_docx(resolved, header_mapper=header_mapper)
         section_http_tokens = _section_http_tokens(paragraphs)
+        transaction_definitions = [
+            {
+                "tableIndex": table.index,
+                "transactionCode": table.interface_code,
+                "direction": table.transaction_definition.get("direction"),
+                "requestPayloadName": table.transaction_definition.get(
+                    "requestPayload"
+                ),
+                "responsePayloadName": table.transaction_definition.get(
+                    "responsePayload"
+                ),
+                "contextHeading": table.heading,
+            }
+            for table in parsed.transaction_definitions
+        ]
         field_tables = [
             item
             for table in parsed.tables
@@ -1051,6 +1073,7 @@ def load_document_evidence(
         field_tables = []
         code_tables = []
         samples = []
+        transaction_definitions = []
     else:
         raise ValueError("任务 4 目前支持 .docx、.md 和 .txt 接口文档")
 
@@ -1084,4 +1107,5 @@ def load_document_evidence(
         code_tables=redact_value(code_tables),
         samples=redact_value(samples),
         redaction_count=redaction_count,
+        transaction_definitions=redact_value(transaction_definitions),
     )

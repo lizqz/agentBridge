@@ -1575,6 +1575,7 @@ def check_ir_landing(
         impl_root / "utils/JsonMessageCodec.java",
         impl_root / "utils/MessageCodec.java",
         impl_root / "utils/MessageCodecRegistry.java",
+        impl_root / "utils/XmlDataPacketCodec.java",
         impl_root / "utils/XmlMessageCodec.java",
         impl_root / "utils/XmlUtil.java",
         impl_root / "utils/crypto/CipherResult.java",
@@ -1655,6 +1656,14 @@ def check_ir_landing(
             impl_root / Path(*relative.split("/"))
             for relative in skeleton.XML_IMPL_PATHS
         }
+    else:
+        # 报文封装编解码器与数据包编解码器二选一。
+        unused_codec = (
+            skeleton.XML_MESSAGE_CODEC_PATH
+            if skeleton.xml_codec_class(ir, profile_name) == "XmlDataPacketCodec"
+            else skeleton.XML_DATA_PACKET_CODEC_PATH
+        )
+        expected_files.discard(impl_root / Path(*unused_codec.split("/")))
     expected_files -= {
         impl_root / Path(*relative.split("/"))
         for relative in skeleton.LEGACY_SKELETON_PATHS

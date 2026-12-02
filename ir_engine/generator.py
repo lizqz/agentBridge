@@ -286,6 +286,7 @@ def _render_dto(
     message_format: str = "JSON",
     _depth: int = 0,
     nested_outputs: dict[str, str] | None = None,
+    root_element: str | None = None,
 ) -> str:
     """Render a DTO class; nested subFields become separate top-level classes."""
     MAX_DEPTH = 6
@@ -343,7 +344,7 @@ def _render_dto(
     if _depth == 0:  # only top-level extends base class
         imports.add(f"{base_package}.{package_suffix}.base.{base_class_name}")
     class_annotations, class_imports = profile.dto_class_annotations(
-        message_format, class_name=class_name
+        message_format, class_name=root_element or class_name
     )
     imports.update(class_imports)
     field_rows: list[dict[str, Any]] = []
@@ -578,6 +579,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             table["requestFields"],
             message_format,
             nested_outputs=request_nested,
+            root_element=str(table.get("requestPayloadName") or "") or None,
         )
         ctx.writer.write(request_path, request_source)
         for inner_name, inner_source in request_nested.items():
@@ -594,6 +596,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             table["responseFields"],
             message_format,
             nested_outputs=response_nested,
+            root_element=str(table.get("responsePayloadName") or "") or None,
         )
         ctx.writer.write(response_path, response_source)
         for inner_name, inner_source in response_nested.items():
@@ -1029,7 +1032,7 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                         f"{item} " for item in hooks.parameter_annotations
                     ),
                     "codec_class": (
-                        "XmlMessageCodec"
+                        skeleton.xml_codec_class(ctx.ir, ctx.profile.name)
                         if str(communication.get("messageFormat") or "JSON").upper()
                         == "XML"
                         else "JsonMessageCodec"
@@ -1582,12 +1585,13 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
     ]
     if communications:
+        xml_codec = skeleton.xml_codec_class(ctx.ir, ctx.profile.name)
         start_block = "\n".join(
             base_start_lines
             + [
                 "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
                 "                .register(new JsonMessageCodec())",
-                "                .register(new XmlMessageCodec());",
+                f"                .register(new {xml_codec}());",
                 "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
                 f"                {java_string('default')}, registry,",
                 "                codecs.resolve(profile.getMessageFormat()),",
@@ -1604,7 +1608,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 f"import {base_package}.socket.SocketServer;",
                 f"import {base_package}.utils.JsonMessageCodec;",
                 f"import {base_package}.utils.MessageCodecRegistry;",
-                f"import {base_package}.utils.XmlMessageCodec;",
+                f"import {base_package}.utils.{xml_codec};",
             ]
         ) + "\n"
         socket_config_imports_spring = "\n".join(
@@ -1613,7 +1617,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 f"import {base_package}.utils.JsonMessageCodec;",
                 f"import {base_package}.utils.MessageCodec;",
                 f"import {base_package}.utils.MessageCodecRegistry;",
-                f"import {base_package}.utils.XmlMessageCodec;",
+                f"import {base_package}.utils.{xml_codec};",
                 "import org.springframework.context.ApplicationContext;",
             ]
         ) + "\n"
@@ -1622,7 +1626,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     public MessageCodec envelopeCodec(RegionProfile profile) {
         MessageCodecRegistry codecs = new MessageCodecRegistry()
                 .register(new JsonMessageCodec())
-                .register(new XmlMessageCodec());
+                .register(new %s());
         return codecs.resolve(profile.getMessageFormat());
     }
 
@@ -1637,7 +1641,7 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 profile.getRegionId(), registry, envelopeCodec,
                 applicationContext, nodeNumber);
     }
-"""
+""" % xml_codec
     else:
         start_block = "\n".join(
             base_start_lines + ["        // 当前 IR 未声明 SOCKET 入口。"]
@@ -1755,7 +1759,9 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     crypto_values = _crypto_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
-        if not skeleton.impl_java_file_enabled(relative_posix, ctx.ir):
+        if not skeleton.impl_java_file_enabled(
+            relative_posix, ctx.ir, ctx.profile.name
+        ):
             continue
         target = impl_java_root / Path(*relative_posix.split("/"))
         values = {

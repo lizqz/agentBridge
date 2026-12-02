@@ -20,6 +20,7 @@ HeaderMapper = Callable[
 ]
 FIELD_TABLE = "field_definition"
 CODE_TABLE = "code_value"
+TRANSACTION_DEFINITION = "transaction_definition"
 IRRELEVANT_TABLE = "irrelevant"
 
 FIELD_NAME_HEADER_ALIASES = frozenset(
@@ -233,6 +234,8 @@ class ParsedTable:
     heading: str = ""
     #: 定长帧结构表的位置（HEAD/BODY/TAIL/TYPE）；普通字段表为 None。
     frame_section: Optional[str] = None
+    #: 交易定义表解析出的命令字与请求/应答数据包名；其余表为 None。
+    transaction_definition: Optional[Dict[str, str]] = None
 
     @property
     def kind_label(self) -> str:
@@ -240,6 +243,8 @@ class ParsedTable:
             return "字段定义表"
         if self.kind == CODE_TABLE:
             return "码值表"
+        if self.kind == TRANSACTION_DEFINITION:
+            return "交易定义表"
         return "未识别表"
 
     @property
@@ -302,6 +307,15 @@ class DocumentParseResult:
     @property
     def code_tables(self) -> List[ParsedTable]:
         return [table for table in self.tables if table.kind == CODE_TABLE]
+
+    @property
+    def transaction_definitions(self) -> List[ParsedTable]:
+        return [
+            table
+            for table in self.tables
+            if table.kind == TRANSACTION_DEFINITION
+            and table.transaction_definition
+        ]
 
     @property
     def transaction_codes(self) -> List[str]:
@@ -1058,6 +1072,87 @@ def _table_values(
     return headers, rows
 
 
+_DEFINITION_LABELS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("commandCode", ("命令字", "交易码", "交易代码")),
+    ("direction", ("方向",)),
+    ("requestPayload", ("请求数据包", "请求包", "请求报文")),
+    ("responsePayload", ("应答数据包", "响应数据包", "应答包", "响应包")),
+)
+_DEFINITION_REQUIRED = ("commandCode", "requestPayload", "responsePayload")
+
+
+def _raw_table_values(table: Table) -> List[List[str]]:
+    return [
+        [_clean_text(cell.text) for cell in row.cells] for row in table.rows
+    ]
+
+
+def _transaction_definition(values: Sequence[Sequence[str]]) -> Optional[Dict[str, str]]:
+    """Read a key/value table that declares 命令字/方向/请求数据包/应答数据包.
+
+    Such a table is the contract for one command word: the payload element
+    names it lists are the XML data-packet roots, which the field tables below
+    do not repeat.
+    """
+    if len(values) < 3 or any(len(row) < 2 for row in values):
+        return None
+    pairs: Dict[str, str] = {}
+    for row in values:
+        key = _clean_text(row[0])
+        value = _clean_text(row[1])
+        if not key or not value:
+            continue
+        for name, labels in _DEFINITION_LABELS:
+            if name in pairs:
+                continue
+            if any(key.startswith(label) for label in labels):
+                pairs[name] = value
+                break
+    if not all(pairs.get(name) for name in _DEFINITION_REQUIRED):
+        return None
+    return pairs
+
+
+def _field_name_column(headers: Sequence[str]) -> Optional[int]:
+    for index, header in enumerate(headers):
+        if _header_has_alias(header, FIELD_NAME_HEADER_ALIASES):
+            return index
+    return None
+
+
+def _continuation_rows(
+    previous: Optional[ParsedTable],
+    current_section: str,
+    current_interface: Optional[str],
+    column_count: int,
+    rows: Sequence[Sequence[str]],
+) -> Optional[List[List[str]]]:
+    """Return rows of a continued field table, or ``None`` when unrelated.
+
+    Long field tables are sometimes split by Word into a second table whose
+    first row has no header (its leading cells are the tail of the previous
+    table), so the header detection sees no field names. Such a table inherits
+    the previous header and only keeps rows that carry a field name.
+    """
+    if previous is None or previous.kind != FIELD_TABLE:
+        return None
+    if column_count != len(previous.headers):
+        return None
+    if previous.heading != current_section:
+        return None
+    if previous.interface_code != current_interface:
+        return None
+    name_column = _field_name_column(previous.headers)
+    if name_column is None:
+        return None
+    kept = [
+        list(row)
+        for row in rows
+        if name_column < len(row) and _clean_text(row[name_column])
+    ]
+    return kept or None
+
+
 def _sample_data(text: str) -> Any:
     candidate = text.strip().replace("，", ",").replace("：", ":")
     if "未加密前内容" in candidate:
@@ -1241,6 +1336,7 @@ def parse_docx(
     code_end_index: Optional[int] = None
     code_heading_active = False
     paragraph_index = -1
+    last_field_table: Optional[ParsedTable] = None
 
     def flush_code_buffer() -> None:
         nonlocal code_buffer, code_start_index, code_end_index
@@ -1368,8 +1464,47 @@ def parse_docx(
 
         if isinstance(block, Table):
             flush_code_buffer()
+            raw_values = _raw_table_values(block)
+            definition = _transaction_definition(raw_values)
+            if definition is not None:
+                command_code = definition["commandCode"]
+                recognized.append(
+                    ParsedTable(
+                        index=table_index,
+                        kind=TRANSACTION_DEFINITION,
+                        title=f"{command_code} 交易定义",
+                        interface_code=command_code,
+                        direction=None,
+                        headers=["项目", "值"],
+                        rows=raw_values,
+                        sample_field_names=[],
+                        row_directions=[],
+                        heading=current_section,
+                        transaction_definition=definition,
+                    )
+                )
+                last_field_table = None
+                table_index += 1
+                continue
             headers, rows = _table_values(block, header_mapper)
             kind = classify_table(headers)
+            if (
+                raw_values
+                and classify_table(raw_values[0]) == IRRELEVANT_TABLE
+                and last_field_table is not None
+                and last_field_table.index == table_index - 1
+            ):
+                continued = _continuation_rows(
+                    last_field_table,
+                    current_section,
+                    current_interface,
+                    len(raw_values[0]),
+                    raw_values,
+                )
+                if continued is not None:
+                    headers = list(last_field_table.headers)
+                    rows = continued
+                    kind = FIELD_TABLE
             if kind == IRRELEVANT_TABLE:
                 unrecognized.append(
                     ParsedTable(
@@ -1419,22 +1554,22 @@ def parse_docx(
                         _section_from_node_column(headers, rows)
                         or current_message_section
                     )
-            recognized.append(
-                ParsedTable(
-                    index=table_index,
-                    kind=kind,
-                    title=title,
-                    interface_code=current_interface if kind == FIELD_TABLE else None,
-                    direction=resolved_direction if kind == FIELD_TABLE else None,
-                    headers=headers,
-                    rows=rows,
-                    sample_field_names=[],
-                    row_directions=row_directions,
-                    section=table_section,
-                    heading=current_section,
-                    frame_section=frame_section,
-                )
+            parsed_table = ParsedTable(
+                index=table_index,
+                kind=kind,
+                title=title,
+                interface_code=current_interface if kind == FIELD_TABLE else None,
+                direction=resolved_direction if kind == FIELD_TABLE else None,
+                headers=headers,
+                rows=rows,
+                sample_field_names=[],
+                row_directions=row_directions,
+                section=table_section,
+                heading=current_section,
+                frame_section=frame_section,
             )
+            recognized.append(parsed_table)
+            last_field_table = parsed_table if kind == FIELD_TABLE else None
             table_index += 1
 
     flush_code_buffer()

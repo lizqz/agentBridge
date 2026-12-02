@@ -61,6 +61,10 @@ class DtoAnnotationTests(unittest.TestCase):
     def test_xml_dtos_use_jackson_xml_annotations(self) -> None:
         ir = nested_request_ir()
         self.set_formats(ir, "XML")
+        # 文档原名与 Java 驼峰不同时，XML 标签必须保持文档大小写。
+        table = ir["fieldTables"][0]
+        table["requestPayloadName"] = "ExampleQueryRequest"
+        table["requestFields"][0]["documentName"] = "RequestSerialNo"
         project = self.generate(ir)
 
         request_source = self.read_all(self.dto_files(project, "in"))
@@ -69,6 +73,13 @@ class DtoAnnotationTests(unittest.TestCase):
             request_source,
         )
         self.assertIn("@JacksonXmlRootElement(localName = \"", request_source)
+        self.assertIn(
+            '@JacksonXmlRootElement(localName = "ExampleQueryRequest")',
+            request_source,
+        )
+        self.assertIn(
+            '@JacksonXmlProperty(localName = "RequestSerialNo")', request_source
+        )
         self.assertIn('@JacksonXmlProperty(localName = "data")', request_source)
         self.assertIn('@JacksonXmlProperty(localName = "count")', request_source)
         self.assertNotIn("XStreamAlias", request_source)

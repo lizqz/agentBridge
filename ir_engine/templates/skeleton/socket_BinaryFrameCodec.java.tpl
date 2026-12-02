@@ -22,6 +22,9 @@ public class BinaryFrameCodec {
     private static final AtomicLong SEQUENCE = new AtomicLong(0L);
     private static final Charset ASCII = Charset.forName("US-ASCII");
 
+    /** 银行标识识别码（定长右补空格），由部署配置提供；文档未给定时为空串。 */
+    private final String bankIdentifier;
+
     private static final class Segment {
         private final String name;
         private final int length;
@@ -44,14 +47,36 @@ public class BinaryFrameCodec {
 ${frame_segments_java}
     };
 
+    public BinaryFrameCodec() {
+        this(System.getProperty("adapter.socket.bank-id", ""));
+    }
+
+    public BinaryFrameCodec(String bankIdentifier) {
+        this.bankIdentifier = bankIdentifier == null ? "" : bankIdentifier;
+    }
+
     public byte[] encode(
             String message, String charsetName, String transactionCode) {
-        return encode(message, charsetName, transactionCode, null);
+        return encode(message, charsetName, transactionCode, null, null, null);
     }
 
     public byte[] encode(
             String message, String charsetName,
             String transactionCode, String ignoredNodeNumber) {
+        return encode(
+                message, charsetName, transactionCode, ignoredNodeNumber,
+                null, null);
+    }
+
+    /**
+     * 编码一帧。
+     *
+     * @param messageId  应答必须复用请求的流水号；为空时按自增流水号生成
+     * @param resultCode 交易结果码；为空时使用帧定义中的默认值
+     */
+    public byte[] encode(
+            String message, String charsetName, String transactionCode,
+            String ignoredNodeNumber, String messageId, String resultCode) {
         String charset = charsetName == null || charsetName.isEmpty()
                 ? DEFAULT_CHARSET : charsetName;
         byte[] payload = message == null
@@ -71,20 +96,26 @@ ${frame_segments_java}
                 writeNumber(frame, offset, segment.length,
                         frame.length - PAYLOAD_LENGTH_OFFSET);
             } else if ("SEQUENCE".equals(segment.role)) {
+                String sequence = messageId == null || messageId.isEmpty()
+                        ? String.valueOf(SEQUENCE.incrementAndGet()) : messageId;
                 writeText(frame, offset, segment.length,
-                        String.valueOf(SEQUENCE.incrementAndGet()),
-                        segment.padding);
+                        sequence, segment.padding);
             } else if ("TRANSACTION_CODE".equals(segment.role)) {
                 writeText(frame, offset, segment.length,
                         transactionCode, segment.padding);
             } else if ("RESULT_CODE".equals(segment.role)) {
+                String code = resultCode == null || resultCode.isEmpty()
+                        ? segment.constant : resultCode;
                 writeText(frame, offset, segment.length,
-                        segment.constant == null ? "0" : segment.constant,
-                        segment.padding);
+                        code == null ? "0" : code, segment.padding);
             } else if ("ENCODING".equals(segment.role)) {
                 writeText(frame, offset, segment.length,
                         "UTF-8".equalsIgnoreCase(charset) ? "1" : "0",
                         segment.padding);
+            } else if ("BANK_ID".equals(segment.role)
+                    && segment.constant == null) {
+                writeText(frame, offset, segment.length,
+                        bankIdentifier, segment.padding);
             } else if ("RESERVED".equals(segment.role)
                     && segment.constant == null) {
                 fillSpaces(frame, offset, segment.length);
@@ -115,6 +146,31 @@ ${frame_segments_java}
             return "";
         }
         return readText(frame, offset, lengthOf("TRANSACTION_CODE"));
+    }
+
+    /** 读取请求流水号，应答必须原样回填该值。 */
+    public String messageId(byte[] frame) {
+        int offset = offsetOf("SEQUENCE");
+        if (offset < 0 || frame == null || frame.length < FRAME_PREFIX_LENGTH) {
+            return "";
+        }
+        return readText(frame, offset, lengthOf("SEQUENCE"));
+    }
+
+    /** 按帧头“编码方式”返回报文编码：空或 0 为 GBK，1 为 UTF-8。 */
+    public String charsetOf(byte[] frame) {
+        int offset = offsetOf("ENCODING");
+        if (offset < 0 || frame == null || frame.length < FRAME_PREFIX_LENGTH) {
+            return "";
+        }
+        String flag = readText(frame, offset, lengthOf("ENCODING"));
+        if (flag.isEmpty() || "0".equals(flag)) {
+            return "GBK";
+        }
+        if ("1".equals(flag)) {
+            return "UTF-8";
+        }
+        return "";
     }
 
     public String decode(byte[] frame, String charsetName) {

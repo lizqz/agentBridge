@@ -300,6 +300,7 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             {
                 "package": "com.example.gjjadapter.config",
                 "base_package": "com.example.gjjadapter",
+                "frame_codec_class": "SocketFrameCodec",
                 "socket_imports": "",
                 "socket_registrations_spring": (
                     "        final Bdc001SocketHandler handler = new Bdc001SocketHandler(\n"
