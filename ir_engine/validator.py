@@ -32,6 +32,7 @@ from ir_engine.common import (
     write_text,
 )
 from ir_engine.managed import IgnoreRules, strip_anchor_lines
+from ir_engine.selftest import SELF_TEST_CLASS, SELF_TEST_DIR, TEST_REPORT_NAME
 
 REPORT_VERSION = "1.0.0"
 MANIFEST_NAME = "generation-manifest.json"
@@ -68,7 +69,7 @@ TOKEN_RE = re.compile(
 HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
 BASE64_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 INTERACT_CLASS_RE = re.compile(
-    r"public\s+final\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+"
+    r"public\s+(?:final\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+"
     r"implements\s+([A-Za-z_$][A-Za-z0-9_$.]*)"
 )
 OVERRIDE_METHOD_RE = re.compile(
@@ -108,6 +109,12 @@ def _issue(code: str, message: str, **details: Any) -> dict[str, Any]:
 
 def _is_build_output(path: Path, project_dir: Path) -> bool:
     return any(part in BUILD_OUTPUT_DIRS for part in path.relative_to(project_dir).parts)
+
+
+def _is_self_test_asset(path: Path, project_dir: Path) -> bool:
+    """生成器随产物写出的自检类：不属于模板/IR 的期望文件集（模板自带测试仍需比对）。"""
+    relative = "/" + path.relative_to(project_dir).as_posix()
+    return relative.endswith(f"/{SELF_TEST_DIR}/{SELF_TEST_CLASS}.java")
 
 
 def _check_result(
@@ -292,6 +299,13 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 "Maven 离线依赖不可用，使用 javac 兜底 project=%s",
                 project_dir,
             )
+            if _scaffold_profile_name(project_dir) == "hades":
+                # hades 及 Spring/Apollo 依赖不在公共仓库，离线 javac 无
+                # classpath 必然失败；交由内网流水线执行真实编译。
+                details["skipped"] = "hades 依赖需内网仓库，跳过本地编译校验"
+                return _check_result(
+                    "compile", "Java 编译", [], details, skipped=True
+                )
         else:
             issues.append(
                 _issue(
@@ -453,15 +467,23 @@ def _method_bodies(source: str, method_name: str) -> list[str]:
     return bodies
 
 
+def _scaffold_profile_name(project_dir: Path) -> str:
+    manifest_path = project_dir / "scaffold-manifest.json"
+    if not manifest_path.is_file():
+        return ""
+    try:
+        scaffold = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(scaffold.get("emitterProfile") or "")
+
+
 def check_business_stubs(
     project_dir: Path, ir: dict[str, Any]
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     stubs = ir["generationDecisions"]["businessStubs"]
-    layered = (
-        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
-        == "spring-boot"
-    )
+    layered = _scaffold_profile_name(project_dir) in {"spring-boot", "hades"}
     base_package = ir["generationDecisions"]["project"]["basePackage"]
     module = ir["generationDecisions"]["project"]["modules"]["impl"]
     java_root = project_dir / module / "src/main/java" / package_path(base_package)
@@ -1186,10 +1208,7 @@ def check_ir_landing(
         path=MANIFEST_NAME,
     )
 
-    layered = (
-        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
-        == "spring-boot"
-    )
+    layered = _scaffold_profile_name(project_dir) in {"spring-boot", "hades"}
     for artifact in decisions["artifactNames"]:
         tx = artifact["transactionCode"]
         table = field_tables[tx]
@@ -1434,13 +1453,28 @@ def check_ir_landing(
             sorted(str(path.relative_to(project_dir)) for path in actual_dynamic[label]),
         )
 
+    scaffold_manifest = json.loads(
+        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
+    )
+    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
+    minimal_skeleton = (
+        profile_name == "hades" and not skeleton.requires_full_skeleton(ir)
+    )
+    request_base_name = "CommRequest" if minimal_skeleton else "BaseRequest"
+    response_base_name = "CommResponse" if minimal_skeleton else "BaseResponse"
+
     envelope_head_names = {
-        "in/base/BaseRequest.java": _envelope_head_field_names(ir, "requestHeadFields"),
-        "out/base/BaseResponse.java": _envelope_head_field_names(
+        f"in/base/{request_base_name}.java": _envelope_head_field_names(
+            ir, "requestHeadFields"
+        ),
+        f"out/base/{response_base_name}.java": _envelope_head_field_names(
             ir, "responseHeadFields"
         ),
     }
-    for base_name in ("in/base/BaseRequest.java", "out/base/BaseResponse.java"):
+    for base_name in (
+        f"in/base/{request_base_name}.java",
+        f"out/base/{response_base_name}.java",
+    ):
         base_path = api_root / base_name
         _compare(
             issues,
@@ -1501,10 +1535,6 @@ def check_ir_landing(
         sorted(str(path.relative_to(project_dir)) for path in actual_code_files),
     )
 
-    scaffold_manifest = json.loads(
-        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
-    )
-    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
     expected_files = {
         project_dir / "README.md",
         project_dir / "pom.xml",
@@ -1513,8 +1543,8 @@ def check_ir_landing(
         project_dir / modules["api"] / "pom.xml",
         project_dir / modules["db"] / "pom.xml",
         project_dir / modules["impl"] / "pom.xml",
-        api_root / "in/base/BaseRequest.java",
-        api_root / "out/base/BaseResponse.java",
+        api_root / f"in/base/{request_base_name}.java",
+        api_root / f"out/base/{response_base_name}.java",
         api_root / "api/InteractApi.java",
         api_root / "api/PushDataApi.java",
         api_root / "api/OperateApi.java",
@@ -1612,7 +1642,48 @@ def check_ir_landing(
         *expected_code_files,
 
     }
-    if layered:
+    if minimal_skeleton:
+        # hades 骨架只保留框架启动类、交易元数据、资源与测试基类。
+        expected_files = {
+            project_dir / "README.md",
+            project_dir / "pom.xml",
+            project_dir / "scaffold-manifest.json",
+            project_dir / ".ir-engine-ignore",
+            project_dir / modules["api"] / "pom.xml",
+            project_dir / modules["db"] / "pom.xml",
+            project_dir / modules["impl"] / "pom.xml",
+            api_root / f"in/base/{request_base_name}.java",
+            api_root / f"out/base/{response_base_name}.java",
+            api_root / "api/InteractApi.java",
+            api_root / "api/PushDataApi.java",
+            api_root / "api/OperateApi.java",
+            impl_root / "boot/Application.java",
+            impl_root / "constant/TransactionCodes.java",
+            impl_root / "constant/GeneratedTransactions.java",
+            impl_root / "constant/ErrCodeEnum.java",
+            impl_root / "utils/GeneratedAdaptationSeams.java",
+            impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
+            impl_root / "config/GeneratedRegionProfileItems.java",
+            project_dir / modules["impl"] / "src/main/resources/application.properties",
+            project_dir / modules["impl"] / "src/main/resources/log4j2.xml",
+            project_dir / modules["impl"] / "src/main/resources/mybatis-config.xml",
+            project_dir
+            / modules["impl"]
+            / "src/main/resources/appCtxProvider-dubbo.xml",
+            project_dir
+            / modules["impl"]
+            / "src/main/resources/META-INF/app.properties",
+            project_dir
+            / modules["impl"]
+            / "src/test/java"
+            / package
+            / "BaseTest.java",
+            project_dir
+            / modules["db"]
+            / "src/test/resources/generatorConfig.xml",
+            *expected_code_files,
+        }
+    if layered and not minimal_skeleton:
         for artifact in decisions["artifactNames"]:
             base = artifact["classBaseName"]
 
@@ -1642,60 +1713,84 @@ def check_ir_landing(
         expected_files.add(resources_dir / "application.yml")
     else:
         expected_files.add(resources_dir / "application.properties")
-    if not skeleton.has_socket_entry(ir):
-        expected_files -= {
-            impl_root / Path(*relative.split("/"))
-            for relative in skeleton.TRANSPORT_IMPL_PATHS
-        }
-    elif skeleton.has_binary_frame(ir):
-        expected_files.discard(impl_root / "socket" / "SocketFrameCodec.java")
-    else:
-        expected_files.discard(impl_root / "socket" / "BinaryFrameCodec.java")
-    if not skeleton.has_xml_entry(ir):
-        expected_files -= {
-            impl_root / Path(*relative.split("/"))
-            for relative in skeleton.XML_IMPL_PATHS
-        }
-    else:
-        # 报文封装编解码器与数据包编解码器二选一。
-        unused_codec = (
-            skeleton.XML_MESSAGE_CODEC_PATH
-            if skeleton.xml_codec_class(ir, profile_name) == "XmlDataPacketCodec"
-            else skeleton.XML_DATA_PACKET_CODEC_PATH
+    if profile_name == "hades" and not minimal_skeleton:
+        expected_files.update(
+            {
+                project_dir
+                / modules["impl"]
+                / "src/main/resources/META-INF/app.properties",
+                project_dir
+                / modules["impl"]
+                / "src/test/java"
+                / package
+                / "BaseTest.java",
+                project_dir
+                / modules["db"]
+                / "src/test/resources/generatorConfig.xml",
+                impl_root / "constant/ErrCodeEnum.java",
+            }
         )
-        expected_files.discard(impl_root / Path(*unused_codec.split("/")))
-    expected_files -= {
-        impl_root / Path(*relative.split("/"))
-        for relative in skeleton.LEGACY_SKELETON_PATHS
-    }
-    if not skeleton.has_any_crypto(ir):
+    if not minimal_skeleton:
+        if not skeleton.has_socket_entry(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.TRANSPORT_IMPL_PATHS
+            }
+        elif skeleton.has_binary_frame(ir):
+            expected_files.discard(impl_root / "socket" / "SocketFrameCodec.java")
+        else:
+            expected_files.discard(impl_root / "socket" / "BinaryFrameCodec.java")
+        if not skeleton.has_xml_entry(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.XML_IMPL_PATHS
+            }
+        else:
+            # 报文封装编解码器与数据包编解码器二选一。
+            unused_codec = (
+                skeleton.XML_MESSAGE_CODEC_PATH
+                if skeleton.xml_codec_class(ir, profile_name) == "XmlDataPacketCodec"
+                else skeleton.XML_DATA_PACKET_CODEC_PATH
+            )
+            expected_files.discard(impl_root / Path(*unused_codec.split("/")))
         expected_files -= {
             impl_root / Path(*relative.split("/"))
-            for relative in skeleton.CRYPTO_PROVIDER_PATHS
+            for relative in skeleton.LEGACY_SKELETON_PATHS
         }
-    if skeleton.has_static_sm4(ir):
-        expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
-    if not skeleton.has_persistence(ir):
-        expected_files -= {
-            db_root / Path(*relative.split("/"))
-            for relative in skeleton.DB_INFERRED_PATHS
-        }
-        expected_files.discard(
-            project_dir
-            / modules["db"]
-            / "src/main/resources"
-            / package
-            / skeleton.DB_MAPPER_RESOURCE
-        )
+        if not skeleton.has_any_crypto(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.CRYPTO_PROVIDER_PATHS
+            }
+        if skeleton.has_static_sm4(ir):
+            expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
+        if not skeleton.has_persistence(ir):
+            expected_files -= {
+                db_root / Path(*relative.split("/"))
+                for relative in skeleton.DB_INFERRED_PATHS
+            }
+            expected_files.discard(
+                project_dir
+                / modules["db"]
+                / "src/main/resources"
+                / package
+                / skeleton.DB_MAPPER_RESOURCE
+            )
     for paths in expected_dynamic.values():
         expected_files.update(paths)
-    excluded_files = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}
+    excluded_files = {
+        MANIFEST_NAME,
+        OUTPUT_MARKER,
+        DEFAULT_REPORT_NAME,
+        TEST_REPORT_NAME,
+    }
     landing_rules = IgnoreRules.load(project_dir)
     actual_files = {
         path
         for path in project_dir.rglob("*")
         if path.is_file()
         and not _is_build_output(path, project_dir)
+        and not _is_self_test_asset(path, project_dir)
         and path.relative_to(project_dir).as_posix() not in excluded_files
         and not landing_rules.matches(path.relative_to(project_dir).as_posix())
     }
@@ -1740,13 +1835,16 @@ def check_ir_landing(
             "REGION_PROFILE_ITEMS_MISMATCH",
             "地区档案项与 IR 不一致",
         ),
-        (
-            db_root / "db" / "PersistencePlans.java",
-            decisions["persistencePlans"],
-            "PERSISTENCE_PLANS_MISMATCH",
-            "持久化决策与 IR 不一致",
-        ),
     ]
+    if not minimal_skeleton:
+        metadata_checks.append(
+            (
+                db_root / "db" / "PersistencePlans.java",
+                decisions["persistencePlans"],
+                "PERSISTENCE_PLANS_MISMATCH",
+                "持久化决策与 IR 不一致",
+            )
+        )
     for path, expected, code, message in metadata_checks:
         _compare(
             issues,

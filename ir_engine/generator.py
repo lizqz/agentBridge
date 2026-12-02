@@ -19,6 +19,7 @@ participates in generation.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import logging
 
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from ir_engine import __version__, skeleton
+from ir_engine import __version__, selftest, skeleton, test_report
 from ir_engine.common import (
     CONTRACT_CLASSES,
     DEFAULT_SCHEMA,
@@ -507,10 +508,13 @@ def _render_message_base_class(
     class_name: str,
     fields: list[dict[str, Any]],
     message_format: str = "JSON",
+    extends_class: str = "",
 ) -> str:
     """Render the message-head base class, empty when the IR has no envelope."""
     imports: set[str] = set()
     members: list[str] = []
+    if extends_class:
+        imports.add(extends_class)
     if fields:
         imports.update(_collect_type_imports(fields))
     for field in fields:
@@ -544,6 +548,11 @@ def _render_message_base_class(
             "description": description,
             "imports_block": import_block,
             "members": "".join(f"{line}\n" for line in members),
+            "extends_clause": (
+                f" extends {extends_class.rsplit('.', 1)[-1]}"
+                if extends_class
+                else ""
+            ),
         },
     )
 
@@ -561,9 +570,21 @@ def _write_api_module(ctx: GenerationContext) -> None:
 
     head_fields = _message_head_fields(ctx.ir)
     head_message_format = _default_message_format(ctx.ir)
-    for suffix, class_name, scope in (
-        ("in", "BaseRequest", "request"),
-        ("out", "BaseResponse", "response"),
+    request_base_class = ctx.profile.request_base_class
+    response_base_class = ctx.profile.response_base_class
+    for suffix, class_name, scope, extends_class in (
+        (
+            "in",
+            request_base_class,
+            "request",
+            ctx.profile.request_base_extends,
+        ),
+        (
+            "out",
+            response_base_class,
+            "response",
+            ctx.profile.response_base_extends,
+        ),
     ):
         path = java_root / suffix / "base" / f"{class_name}.java"
         ctx.writer.write(
@@ -576,6 +597,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
                 class_name,
                 head_fields[scope],
                 head_message_format,
+                extends_class,
             ),
         )
 
@@ -595,7 +617,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             base_package,
             "in",
             artifact["requestClassName"],
-            "BaseRequest",
+            request_base_class,
             table["requestFields"],
             message_format,
             nested_outputs=request_nested,
@@ -612,7 +634,7 @@ def _write_api_module(ctx: GenerationContext) -> None:
             base_package,
             "out",
             artifact["responseClassName"],
-            "BaseResponse",
+            response_base_class,
             table["responseFields"],
             message_format,
             nested_outputs=response_nested,
@@ -841,6 +863,13 @@ def _write_service_infrastructure(
     )
 
 
+def _is_minimal_skeleton(ctx: GenerationContext) -> bool:
+    """SOCKET/XML 入口必须保留完整骨架，其余 hades 工程才裁剪。"""
+    return ctx.profile.minimal_skeleton and not skeleton.requires_full_skeleton(
+        ctx.ir
+    )
+
+
 def _write_impl_transactions(ctx: GenerationContext) -> None:
     decisions = ctx.ir["generationDecisions"]
     project = ctx.project
@@ -860,9 +889,9 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
     manifest_transactions = {
         item["transactionCode"]: item for item in ctx.manifest["transactions"]
     }
-    layered = ctx.profile.name == "spring-boot"
+    layered = ctx.profile.layered
     generation_code_tables = code_tables_for_generation(ctx.ir) if layered else []
-    if layered:
+    if layered and not _is_minimal_skeleton(ctx):
         _write_service_infrastructure(ctx, java_root, base_package)
 
     for artifact in sorted(decisions["artifactNames"], key=lambda item: item["transactionCode"]):
@@ -892,8 +921,12 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                 ),
             )
         if layered:
-            token_field = _token_request_field(ctx, tx)
-            has_token = _has_token_field(ctx)
+            token_field = (
+                _token_request_field(ctx, tx)
+                if ctx.profile.token_support
+                else None
+            )
+            has_token = ctx.profile.token_support and _has_token_field(ctx)
             initializers = response_initializer_lines(
                 field_by_tx[tx]["responseFields"],
                 generation_code_tables,
@@ -1072,7 +1105,11 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                 context_path.relative_to(ctx.output_dir)
             )
         manifest_item.update(update)
-        if layered and transaction["entryType"] == "HTTP":
+        if (
+            layered
+            and ctx.profile.generate_entry_tests
+            and transaction["entryType"] == "HTTP"
+        ):
             test_path = (
                 ctx.output_dir
                 / module
@@ -1211,17 +1248,18 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         )
     if not bootstrap_registrations:
         bootstrap_registrations.append("        // 当前 IR 未配置加解密策略")
-    ctx.writer.write(
-        java_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java",
-        ctx.engine.render(
-            "skeleton/utils_crypto_GeneratedCryptoBootstrap.java.tpl",
-            {
-                "package": f"{base_package}.utils.crypto",
-                "region_profile_class": f"{base_package}.config.RegionProfile",
-                "scheme_registrations": "\n".join(bootstrap_registrations),
-            },
-        ),
-    )
+    if not _is_minimal_skeleton(ctx):
+        ctx.writer.write(
+            java_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java",
+            ctx.engine.render(
+                "skeleton/utils_crypto_GeneratedCryptoBootstrap.java.tpl",
+                {
+                    "package": f"{base_package}.utils.crypto",
+                    "region_profile_class": f"{base_package}.config.RegionProfile",
+                    "scheme_registrations": "\n".join(bootstrap_registrations),
+                },
+            ),
+        )
 
     transaction_code_entries = [
         tx
@@ -1258,14 +1296,23 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
             },
         ),
     )
+    if ctx.profile.name == "hades":
+        ctx.writer.write(
+            java_root / "constant" / "ErrCodeEnum.java",
+            ctx.engine.render(
+                "ErrCodeEnum.java.tpl",
+                {"package": f"{base_package}.constant"},
+            ),
+        )
 
-    ctx.writer.write(
-        java_root / "esb" / "DownstreamClient.java",
-        ctx.engine.render(
-            ctx.profile.template("downstream"),
-            {"package": f"{base_package}.esb"},
-        ),
-    )
+    if not _is_minimal_skeleton(ctx):
+        ctx.writer.write(
+            java_root / "esb" / "DownstreamClient.java",
+            ctx.engine.render(
+                ctx.profile.template("downstream"),
+                {"package": f"{base_package}.esb"},
+            ),
+        )
 
     code_tables = sorted(
         code_tables_for_generation(ctx.ir), key=lambda item: item["codeSetId"]
@@ -1294,6 +1341,12 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
 
 def _write_db_module(ctx: GenerationContext) -> None:
     project = ctx.project
+    if _is_minimal_skeleton(ctx):
+        # hades 数据库模块由 mybatis-generator 生成，骨架阶段不写占位 Java。
+        ctx.manifest["persistencePlans"] = ctx.ir["generationDecisions"][
+            "persistencePlans"
+        ]
+        return
     module = project["modules"]["db"]
     base_package = project["basePackage"]
     path = (
@@ -1775,10 +1828,13 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     db_resources_dir = ctx.output_dir / db_module / "src/main/resources"
 
     written: list[str] = []
+    minimal = _is_minimal_skeleton(ctx)
     socket_values = _socket_skeleton_values(ctx)
     crypto_values = _crypto_skeleton_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
+        if minimal and relative_posix != "boot/Application.java":
+            continue
         if not skeleton.impl_java_file_enabled(
             relative_posix, ctx.ir, ctx.profile.name
         ):
@@ -1812,42 +1868,52 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         ctx.writer.write(target, content)
         written.append(target.relative_to(ctx.output_dir).as_posix())
 
-    for template_name, relative_posix, package_suffix in _SKELETON_DB_JAVA_FILES:
-        if not skeleton.db_java_file_enabled(relative_posix, ctx.ir):
-            continue
-        target = db_java_root / Path(*relative_posix.split("/"))
-        ctx.writer.write(
-            target,
-            ctx.engine.render(
-                template_name,
-                {
-                    "base_package": base_package,
-                    "package": f"{base_package}.{package_suffix}",
-                },
-            ),
-        )
-        written.append(target.relative_to(ctx.output_dir).as_posix())
+    if not minimal:
+        for template_name, relative_posix, package_suffix in _SKELETON_DB_JAVA_FILES:
+            if not skeleton.db_java_file_enabled(relative_posix, ctx.ir):
+                continue
+            target = db_java_root / Path(*relative_posix.split("/"))
+            ctx.writer.write(
+                target,
+                ctx.engine.render(
+                    template_name,
+                    {
+                        "base_package": base_package,
+                        "package": f"{base_package}.{package_suffix}",
+                    },
+                ),
+            )
+            written.append(target.relative_to(ctx.output_dir).as_posix())
 
-    generator_config_target = db_resources_dir / "generatorConfig.xml"
-    ctx.writer.write(generator_config_target, _DB_GENERATOR_CONFIG_CONTENT)
-    written.append(generator_config_target.relative_to(ctx.output_dir).as_posix())
+        generator_config_target = db_resources_dir / "generatorConfig.xml"
+        ctx.writer.write(generator_config_target, _DB_GENERATOR_CONFIG_CONTENT)
+        written.append(generator_config_target.relative_to(ctx.output_dir).as_posix())
 
-    if skeleton.db_mapper_resource_enabled(ctx.ir):
-        mapper_xml_target = (
-            db_resources_dir
-            / package_path(base_package)
-            / "db2"
-            / "mapper"
-            / "AdapterRecordMapper.xml"
-        )
-        ctx.writer.write(
-            mapper_xml_target,
-            ctx.engine.render(
-                "skeleton/db_AdapterRecordMapper.xml.tpl",
-                {"base_package": base_package},
-            ),
-        )
-        written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
+        if skeleton.db_mapper_resource_enabled(ctx.ir):
+            mapper_xml_target = (
+                db_resources_dir
+                / package_path(base_package)
+                / "db2"
+                / "mapper"
+                / "AdapterRecordMapper.xml"
+            )
+            ctx.writer.write(
+                mapper_xml_target,
+                ctx.engine.render(
+                    "skeleton/db_AdapterRecordMapper.xml.tpl",
+                    {"base_package": base_package},
+                ),
+            )
+            written.append(mapper_xml_target.relative_to(ctx.output_dir).as_posix())
+
+    for module_key in ("api", "db", "impl"):
+        module_dir = ctx.output_dir / modules[module_key]
+        for relative_path, content in ctx.profile.extra_module_files(
+            module_key=module_key, ir=ctx.ir, project=project
+        ).items():
+            target = module_dir / Path(*relative_path.split("/"))
+            ctx.writer.write(target, content)
+            written.append(target.relative_to(ctx.output_dir).as_posix())
 
     return written
 
@@ -1856,6 +1922,9 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
     """Write parent + module poms; return scaffold-owned relative paths."""
     project = ctx.project
     modules = project["modules"]
+    root_artifact = (
+        f"{project['modulePrefix']}{ctx.profile.root_artifact_suffix}"
+    )
     owned: list[str] = []
     root_pom = ctx.output_dir / "pom.xml"
     ctx.writer.write(
@@ -1864,7 +1933,8 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
             ctx.profile.template("root-pom"),
             {
                 "group_id": project["basePackage"],
-                "artifact_id": project["modulePrefix"],
+                "artifact_id": root_artifact,
+                "project_version": ctx.profile.project_version,
                 "api_module": modules["api"],
                 "db_module": modules["db"],
                 "impl_module": modules["impl"],
@@ -1902,8 +1972,10 @@ def _write_poms(ctx: GenerationContext) -> list[str]:
                 ctx.profile.template("module-pom"),
                 {
                     "group_id": project["basePackage"],
-                    "parent_artifact": project["modulePrefix"],
+                    "parent_artifact": root_artifact,
                     "artifact_id": modules[key],
+                    "project_version": ctx.profile.project_version,
+                    "properties": ctx.profile.module_properties_xml(key, project),
                     "dependencies": dependencies,
                     "build_plugins": ctx.profile.module_build_xml(key, project),
                 },
@@ -1936,6 +2008,14 @@ inside a managed anchor region (`ir-engine:managed:start/end`); code outside
 managed regions and files matched by `{IGNORE_FILE}` survive regeneration.
 
 Crypto and regional configuration sources contain reference names only.
+
+## Test report
+
+`TEST-REPORT.md` is written together with the code: it records module and
+code-size statistics, the normal/exception case inventory, and — when generated
+with `--run-tests` — the real execution result of
+`{modules['impl']}/src/test/java/**/selftest/AdapterSelfTest.java`
+(plain JDK, no JUnit dependency).
 """
     if ctx.profile.name == "spring-boot":
         content += f"""
@@ -1952,6 +2032,29 @@ SOCKET-only adapter, `servlet` otherwise).
 
 Pending integration: `CryptoPrimitives` implementation, the downstream ESB client,
 and every `TODO(人工业务)` stub.
+"""
+    elif ctx.profile.name == "hades":
+        content += f"""
+## Run (CZB hades 1.5.9 / JDK 8)
+
+```bash
+mvn clean package
+java -jar {modules['impl']}/target/{modules['impl']}-1.0.0.jar
+```
+
+父 POM 为 `com.czb:hades:1.5.9`，根 artifact 为
+`{project['modulePrefix']}-app`。业务接口通过 `InteractApi` 暴露，入口类使用
+`@RestController` 表单绑定，服务实现捕获 `BizFailureException` 并通过
+`BaseResponse.errCode/errMsg` 返回错误。
+
+Configuration: `{modules['impl']}/src/main/resources/application.properties`
+（Apollo / MyBatis / 端口）、`appCtxProvider-dubbo.xml`（Dubbo 注解扫描）、
+`log4j2.xml` 与 `mybatis-config.xml`。数据库表与 Mapper 由
+`{modules['db']}/src/test/resources/generatorConfig.xml` 配置后运行
+`mvn -pl {modules['db']} mybatis-generator:generate` 生成。
+
+Pending integration: hades 父 POM 未提供的行内依赖、Apollo 命名空间/密钥、
+Dubbo 注册中心、数据源，以及每个 `TODO(人工业务)` 业务桩。
 """
     ctx.writer.write(ctx.output_dir / "README.md", content)
 
@@ -2071,6 +2174,82 @@ def _run_post_process(
     ctx.manifest["postProcess"] = report
 
 
+def _self_test_path(ctx: GenerationContext) -> Path:
+    return selftest.self_test_path(
+        ctx.output_dir,
+        ctx.project["basePackage"],
+        ctx.project["modules"]["impl"],
+    )
+
+
+def _self_test_relative(ctx: GenerationContext) -> str:
+    return _self_test_path(ctx).relative_to(ctx.output_dir).as_posix()
+
+
+def _write_self_test(ctx: GenerationContext) -> None:
+    """Write the dependency-free self-test class and record its case inventory."""
+    if _is_minimal_skeleton(ctx):
+        # hades 骨架不包含通用 codec/utils，自检类改由内网流水线执行。
+        ctx.manifest["selfTest"] = {
+            "generated": False,
+            "source": None,
+            "normalCases": 0,
+            "exceptionCases": 0,
+            "cases": [],
+        }
+        return
+    source, cases = selftest.build_self_test(ctx.ir, ctx.profile.name)
+    normal = len([case for case in cases if case.get("kind") == "normal"])
+    ctx.manifest["selfTest"] = {
+        "generated": source is not None,
+        "source": _self_test_relative(ctx) if source is not None else None,
+        "normalCases": normal,
+        "exceptionCases": len(cases) - normal,
+        "cases": cases,
+    }
+    if source is not None:
+        ctx.writer.write(_self_test_path(ctx), source)
+
+
+def _write_test_report(
+    ctx: GenerationContext, ir_path: Path, run_tests: bool
+) -> None:
+    """Write ``TEST-REPORT.md``; optionally execute the self test first."""
+    info = ctx.manifest.setdefault(
+        "selfTest",
+        {"generated": False, "source": None, "normalCases": 0,
+         "exceptionCases": 0, "cases": []},
+    )
+    cases = info.get("cases") or []
+    execution: dict[str, Any] | None = None
+    if run_tests and cases:
+        execution = selftest.run_self_test(
+            ctx.output_dir, ctx.ir, ctx.profile.name
+        )
+    content = test_report.render_test_report(
+        ctx.output_dir,
+        ctx.ir,
+        ctx.profile.name,
+        ctx.manifest,
+        cases,
+        execution,
+        generated_at=dt.datetime.fromtimestamp(ir_path.stat().st_mtime),
+    )
+    ctx.writer.write(ctx.output_dir / test_report.TEST_REPORT_NAME, content)
+    info["report"] = test_report.TEST_REPORT_NAME
+    info["executed"] = bool(execution and execution.get("executed"))
+    if info["executed"]:
+        results = execution.get("cases") or []
+        info["passed"] = len(
+            [item for item in results if item.get("result") == "PASS"]
+        )
+        info["failed"] = len(
+            [item for item in results if item.get("result") == "FAIL"]
+        )
+    else:
+        info["reason"] = (execution or {}).get("reason") or "生成时未请求执行"
+
+
 # ---------------------------------------------------------------------------
 # Public phase API
 # ---------------------------------------------------------------------------
@@ -2166,6 +2345,7 @@ def emit_project(
     template_dirs: Iterable[Path] = (),
     post_processor: Callable[[Path, list[Path]], None] | None = None,
     formatter_argv: Sequence[str] | None = None,
+    run_tests: bool = False,
 ) -> dict[str, Any]:
     """(Re)write all IR-driven artifacts into a scaffolded project."""
     ir_path = ir_path.resolve()
@@ -2228,6 +2408,7 @@ def emit_project(
     _write_metadata_layers(ctx)
     _write_skeleton_infrastructure(ctx)
     _write_db_module(ctx)
+    _write_self_test(ctx)
 
     _remove_orphan_files(
         output_dir, previous_emitted, set(writer.emitted_paths), rules
@@ -2239,6 +2420,7 @@ def emit_project(
         if outcome.status != "ignored" and outcome.path.endswith(".java")
     ]
     _run_post_process(ctx, emitted_java, post_processor, formatter_argv)
+    _write_test_report(ctx, ir_path, run_tests)
     return _finalize_manifest(ctx)
 
 
@@ -2274,6 +2456,7 @@ def generate_project(
     post_processor: Callable[[Path, list[Path]], None] | None = None,
     formatter_argv: Sequence[str] | None = None,
     phase: str = "all",
+    run_tests: bool = False,
 ) -> dict[str, Any]:
     """Generate (or regenerate) a project.
 
@@ -2319,6 +2502,7 @@ def generate_project(
             template_dirs=template_dirs,
             post_processor=post_processor,
             formatter_argv=formatter_argv,
+            run_tests=run_tests,
         )
         _log_generation_finished(manifest, output_dir, phase, started)
         return manifest
@@ -2340,6 +2524,7 @@ def generate_project(
         template_dirs=template_dirs,
         post_processor=post_processor,
         formatter_argv=formatter_argv,
+        run_tests=run_tests,
     )
     _log_generation_finished(manifest, output_dir, phase, started)
     return manifest
@@ -2352,6 +2537,7 @@ def upgrade_project(
     *,
     profile: str | EmitterProfile | None = None,
     template_dirs: Iterable[Path] = (),
+    run_tests: bool = False,
 ) -> dict[str, Any]:
     """Re-emit into an existing project and report per-file change status."""
     output_dir = output_dir.resolve()
@@ -2368,6 +2554,7 @@ def upgrade_project(
         phase="upgrade",
         profile=profile,
         template_dirs=template_dirs,
+        run_tests=run_tests,
     )
     changes = {"added": [], "modified": [], "unchanged": [], "removed": []}
     current_files = manifest["files"]
@@ -2426,6 +2613,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="生成后格式化命令（如 'google-java-format --replace'），可执行文件不存在时跳过",
     )
+    parser.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="生成后编译并运行自检用例，把真实执行结果写入 TEST-REPORT.md",
+    )
     return parser.parse_args()
 
 
@@ -2451,6 +2643,7 @@ def main() -> int:
                 template_dirs=args.template_dir,
                 formatter_argv=formatter_argv,
                 phase=args.phase,
+                run_tests=args.run_tests,
             )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"生成失败: {error}", file=sys.stderr)

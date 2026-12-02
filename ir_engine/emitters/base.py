@@ -55,6 +55,25 @@ class EmitterProfile:
     #: Per-kind overrides of template file names (resolved on search path).
     template_overrides: dict[str, str] = field(default_factory=dict)
 
+    #: Whether the profile emits the layered manager/impl/entry skeleton.
+    layered: bool = False
+    #: DTO base class names (also used as generated message-head class names).
+    request_base_class: str = "BaseRequest"
+    response_base_class: str = "BaseResponse"
+    #: Optional parent classes for the generated message-head base classes.
+    request_base_extends: str = ""
+    response_base_extends: str = ""
+    #: Emit per-entry controller tests.
+    generate_entry_tests: bool = False
+    #: Emit security/TokenService placeholders when a token field exists.
+    token_support: bool = False
+    #: Emit only the framework-specific skeleton (boot class + resources).
+    minimal_skeleton: bool = False
+    #: Suffix appended to the root artifact id (for example ``-app``).
+    root_artifact_suffix: str = ""
+    #: Root/module POM version.
+    project_version: str = "1.0.0-SNAPSHOT"
+
     # -- Maven -------------------------------------------------------------
 
     def dependency_management_xml(self, project: dict[str, Any]) -> str:
@@ -89,6 +108,22 @@ class EmitterProfile:
     def module_build_xml(self, module_key: str, project: dict[str, Any]) -> str:
         """Extra <build> block for a module pom (for example packaging plugins)."""
         return ""
+
+    def module_properties_xml(
+        self, module_key: str, project: dict[str, Any]
+    ) -> str:
+        """Extra <properties> block for a module pom."""
+        return ""
+
+    def extra_module_files(
+        self,
+        *,
+        module_key: str,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """Extra files keyed by path relative to the module root."""
+        return {}
 
     # -- Java annotations --------------------------------------------------
 

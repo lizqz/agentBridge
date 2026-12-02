@@ -246,14 +246,19 @@ def xml_codec_class(ir: dict[str, Any], profile_name: str = "plain-java") -> str
     """XML 报文按“是否有公共报文头”选择编解码器。
 
     数据包编解码器基于 Jackson 的 ``XmlMapper``，只有带 Jackson 依赖的
-    ``spring-boot`` profile 才能编译；``plain-java`` profile 没有该依赖，
-    继续使用纯 JDK 的报文封装编解码器。
+    ``spring-boot`` / ``hades`` profile 才能编译；``plain-java`` profile
+    没有该依赖，继续使用纯 JDK 的报文封装编解码器。
     """
-    if profile_name != "spring-boot":
+    if profile_name not in {"spring-boot", "hades"}:
         return "XmlMessageCodec"
     if uses_xml_format(ir) and not has_message_envelope(ir):
         return "XmlDataPacketCodec"
     return "XmlMessageCodec"
+
+
+def requires_full_skeleton(ir: dict[str, Any]) -> bool:
+    """SOCKET/XML 入口需要传输层、编解码器与运行时装配，不能裁剪骨架。"""
+    return has_socket_entry(ir) or has_xml_entry(ir)
 
 
 def has_persistence(ir: dict[str, Any]) -> bool:

@@ -255,6 +255,9 @@ class SpringBootProfile(EmitterProfile):
                 "manager": "manager.java.tpl",
                 "interact": "interact.java.tpl",
             },
+            layered=True,
+            generate_entry_tests=True,
+            token_support=True,
         )
 
     # -- Maven -------------------------------------------------------------

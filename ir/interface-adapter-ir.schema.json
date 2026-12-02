@@ -1972,9 +1972,10 @@
         "emitterProfile": {
           "enum": [
             "plain-java",
-            "spring-boot"
+            "spring-boot",
+            "hades"
           ],
-          "description": "Java 工程发射 profile；缺省为 plain-java（纯 JDK8 骨架）。"
+          "description": "Java 工程发射 profile；hades 为 CZB hades 1.5.9 三模块骨架。"
         }
       }
     },

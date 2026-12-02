@@ -324,8 +324,10 @@ class SpringBootProfileTests(unittest.TestCase):
             encoding="utf-8",
         )
         changed = upgrade_project(IR_PATH, project)["upgrade"]
+        # 人工改动会改变代码行数统计，测试报告随之刷新。
         self.assertEqual(
-            changed["modified"], [manager.relative_to(project).as_posix()]
+            set(changed["modified"]),
+            {manager.relative_to(project).as_posix(), "TEST-REPORT.md"},
         )
         stable = upgrade_project(IR_PATH, project)["upgrade"]
         self.assertEqual(stable["modified"], [])

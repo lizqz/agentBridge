@@ -730,9 +730,9 @@ def build_generation_decisions(
         raise ValueError("前五分组校验失败:\n- " + "\n- ".join(failures))
     artifact_names = _artifact_names(partial_ir)
     seams = _code_mapping_seams(partial_ir)
-    # 默认使用 Spring Boot（JDK 8 + Spring Boot 2.7）工程形态；
-    # plain-java 作为显式可选项保留（纯 JDK 骨架，无 Spring 依赖）。
-    emitter_profile = "spring-boot"
+    # 默认使用 CZB hades 1.5.9 工程形态（父 POM + service-api/db/service-impl）；
+    # spring-boot / plain-java 作为显式可选项保留，便于回归与独立部署。
+    emitter_profile = "hades"
 
     return {
         "project": {
