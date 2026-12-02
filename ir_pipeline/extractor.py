@@ -1604,8 +1604,65 @@ def _structured_field_tables(
             )
         ]
         if field_table["requestFields"] or field_table["responseFields"]:
+            _apply_sample_casing(evidence, field_table)
             result.append(field_table)
     return result
+
+
+def _sample_spellings(
+    evidence: DocumentEvidence, transaction_code: str
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return sample element/root spellings keyed by lower-cased name."""
+    spellings: dict[str, str] = {}
+    roots: dict[str, str] = {}
+    for sample in getattr(evidence, "xml_samples", []) or []:
+        if str(sample.get("interfaceCode") or "") != transaction_code:
+            continue
+        root = str(sample.get("root") or "")
+        if root:
+            roots.setdefault(root.casefold(), root)
+        for name in sample.get("elements") or []:
+            spellings.setdefault(str(name).casefold(), str(name))
+    return spellings, roots
+
+
+def _apply_sample_spelling(field: dict[str, Any], spellings: dict[str, str]) -> None:
+    for key in ("documentName", "name"):
+        current = str(field.get(key) or "")
+        if not current:
+            continue
+        spelling = spellings.get(current.casefold())
+        if spelling is None:
+            continue
+        if spelling != current:
+            # 示例优先：仅改大小写，不增删字段。
+            field["documentName"] = spelling
+        break
+    for child in field.get("subFields") or []:
+        if isinstance(child, dict):
+            _apply_sample_spelling(child, spellings)
+
+
+def _apply_sample_casing(
+    evidence: DocumentEvidence, field_table: dict[str, Any]
+) -> None:
+    """Align annotation names with the message sample when one exists."""
+    spellings, roots = _sample_spellings(
+        evidence, str(field_table.get("transactionCode") or "")
+    )
+    if not spellings and not roots:
+        return
+    for direction in ("requestFields", "responseFields"):
+        for field in field_table.get(direction) or []:
+            if isinstance(field, dict):
+                _apply_sample_spelling(field, spellings)
+    for key in ("requestPayloadName", "responsePayloadName"):
+        name = str(field_table.get(key) or "")
+        if not name:
+            continue
+        root = roots.get(name.casefold())
+        if root and root != name:
+            field_table[key] = root
 
 
 _NUMBERED_HEADING_RE = re.compile(

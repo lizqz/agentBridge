@@ -291,6 +291,20 @@ class CodeSnippet:
 
 
 @dataclass(frozen=True)
+class XmlSample:
+    """A message sample captured from paragraph text.
+
+    Only the element spelling is retained: the sample decides the case of
+    annotation names, while the field table still decides the field set.
+    """
+
+    interface_code: Optional[str]
+    context_heading: str
+    root: str
+    elements: List[str]
+
+
+@dataclass(frozen=True)
 class DocumentParseResult:
     source_name: str
     table_count: int
@@ -299,6 +313,7 @@ class DocumentParseResult:
     skipped_table_indices: List[int]
     code_snippets: List[CodeSnippet] = field(default_factory=list)
     unrecognized_tables: List[ParsedTable] = field(default_factory=list)
+    xml_samples: List[XmlSample] = field(default_factory=list)
 
     @property
     def field_tables(self) -> List[ParsedTable]:
@@ -1250,6 +1265,39 @@ _CODE_FEATURE_MARKERS = (
 )
 _FENCED_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*")
 _FENCED_CLOSE_RE = re.compile(r"\s*```\s*$")
+_XML_LINE_RE = re.compile(r"^\s*<[A-Za-z_][A-Za-z0-9_.\-]*[^>]*>|^\s*</[A-Za-z_]")
+_XML_ELEMENT_RE = re.compile(r"<\s*(/?)\s*([A-Za-z_][A-Za-z0-9_.\-]*)")
+
+
+def _is_xml_sample_line(text: str) -> bool:
+    return bool(_XML_LINE_RE.match(text))
+
+
+def _xml_sample_from_lines(
+    interface_code: Optional[str], heading: str, lines: List[str]
+) -> Optional[XmlSample]:
+    """Build a sample record from contiguous tag-shaped paragraph lines."""
+    text = "\n".join(lines)
+    root: Optional[str] = None
+    elements: List[str] = []
+    for match in _XML_ELEMENT_RE.finditer(text):
+        if match.group(1):
+            continue
+        name = match.group(2)
+        if name.casefold() == "xml":
+            continue
+        if root is None:
+            root = name
+        elif name not in elements:
+            elements.append(name)
+    if not root:
+        return None
+    return XmlSample(
+        interface_code=interface_code,
+        context_heading=heading,
+        root=root,
+        elements=elements,
+    )
 
 
 def _detect_language(text: str) -> str:
@@ -1337,6 +1385,19 @@ def parse_docx(
     code_heading_active = False
     paragraph_index = -1
     last_field_table: Optional[ParsedTable] = None
+    xml_samples: List[XmlSample] = []
+    xml_lines: Optional[List[str]] = None
+
+    def flush_xml_lines() -> None:
+        nonlocal xml_lines
+        if xml_lines is None:
+            return
+        parsed_xml = _xml_sample_from_lines(
+            current_interface, current_section, xml_lines
+        )
+        if parsed_xml:
+            xml_samples.append(parsed_xml)
+        xml_lines = None
 
     def flush_code_buffer() -> None:
         nonlocal code_buffer, code_start_index, code_end_index
@@ -1365,6 +1426,15 @@ def parse_docx(
                 continue
 
             paragraph_index += 1
+
+            # XML 报文示例：连续以 '<' 开头的段落归为一块，仅用于名称大小写。
+            if _is_xml_sample_line(text):
+                flush_code_buffer()
+                if xml_lines is None:
+                    xml_lines = []
+                xml_lines.append(text)
+                continue
+            flush_xml_lines()
 
             if sample_lines is not None:
                 flush_code_buffer()
@@ -1573,6 +1643,7 @@ def parse_docx(
             table_index += 1
 
     flush_code_buffer()
+    flush_xml_lines()
 
     sample_fields: Dict[Tuple[str, str], List[str]] = {}
     for sample in samples:
@@ -1597,4 +1668,5 @@ def parse_docx(
         skipped_table_indices=skipped,
         code_snippets=code_snippets,
         unrecognized_tables=unrecognized,
+        xml_samples=xml_samples,
     )

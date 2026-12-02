@@ -219,6 +219,8 @@ class DocumentEvidence:
     redaction_count: int
     #: 文档中“命令字/方向/请求数据包/应答数据包”定义表解析出的数据包名。
     transaction_definitions: list[dict[str, Any]] = field(default_factory=list)
+    #: XML 报文示例的根元素与子元素拼写，用于对齐注解大小写。
+    xml_samples: list[dict[str, Any]] = field(default_factory=list)
 
     def general_payload(self) -> dict[str, Any]:
         """Return bounded transaction-list evidence for the legacy caller."""
@@ -316,6 +318,11 @@ class DocumentEvidence:
                 definition
                 for definition in self.transaction_definitions
                 if definition.get("transactionCode") == transaction_code
+            ],
+            xml_samples=[
+                sample
+                for sample in self.xml_samples
+                if sample.get("interfaceCode") == transaction_code
             ],
         )
 
@@ -1010,6 +1017,15 @@ def load_document_evidence(
             }
             for table in parsed.transaction_definitions
         ]
+        xml_samples = [
+            {
+                "interfaceCode": sample.interface_code,
+                "contextHeading": sample.context_heading,
+                "root": sample.root,
+                "elements": list(sample.elements),
+            }
+            for sample in parsed.xml_samples
+        ]
         field_tables = [
             item
             for table in parsed.tables
@@ -1074,6 +1090,7 @@ def load_document_evidence(
         code_tables = []
         samples = []
         transaction_definitions = []
+        xml_samples = []
     else:
         raise ValueError("任务 4 目前支持 .docx、.md 和 .txt 接口文档")
 
@@ -1108,4 +1125,5 @@ def load_document_evidence(
         samples=redact_value(samples),
         redaction_count=redaction_count,
         transaction_definitions=redact_value(transaction_definitions),
+        xml_samples=redact_value(xml_samples),
     )

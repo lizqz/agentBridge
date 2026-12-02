@@ -4,6 +4,7 @@ import unittest
 
 from ir_pipeline.document import DocumentEvidence
 from ir_pipeline.extractor import (
+    _apply_sample_casing,
     _discovered_transaction_codes,
     _structured_field_tables,
     _structured_sample_fields,
@@ -118,6 +119,47 @@ class SampleFieldMappingTests(unittest.TestCase):
         self.assertTrue(
             any(field["name"] == "HandKey" for field in table["responseFields"])
         )
+
+
+class SampleCasingTests(unittest.TestCase):
+    def test_sample_spelling_overrides_field_table_case(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "2132",
+                    "contextHeading": "6.1.1.3 数据样例",
+                    "root": "AccountOpenApplyInfo",
+                    "elements": ["ReqCode", "AdmiArea"],
+                }
+            ],
+        )
+        field_table = {
+            "transactionCode": "2132",
+            "requestPayloadName": "accountopenapplyinfo",
+            "responseFields": [],
+            "requestFields": [
+                {"name": "reqcode", "documentName": "reqcode"},
+                {"name": "admiArea"},
+                {"name": "status"},
+            ],
+        }
+
+        _apply_sample_casing(evidence, field_table)
+
+        self.assertEqual("AccountOpenApplyInfo", field_table["requestPayloadName"])
+        self.assertEqual("ReqCode", field_table["requestFields"][0]["documentName"])
+        self.assertEqual("AdmiArea", field_table["requestFields"][1]["documentName"])
+        self.assertNotIn("documentName", field_table["requestFields"][2])
 
 
 if __name__ == "__main__":
