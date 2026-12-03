@@ -292,7 +292,9 @@ class SpringBootProfileTests(unittest.TestCase):
             '@PostMapping(value = "/api/example-query", consumes = "application/json")',
             controller,
         )
-        self.assertIn("@RequestBody ExampleQueryRequest request", controller)
+        # 加解密由传输层 CryptoMessageAdvice 处理，控制器以原始报文进出。
+        self.assertIn("@RequestBody String rawBody", controller)
+        self.assertNotIn("decrypt(", controller)
 
         root_pom = (project / "pom.xml").read_text("utf-8")
         self.assertIn("jackson-bom", root_pom)

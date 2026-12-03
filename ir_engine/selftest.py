@@ -121,6 +121,39 @@ def _codec_class(ir: dict[str, Any], profile_name: str) -> str | None:
     return skeleton.xml_codec_class(ir, profile_name)
 
 
+def _trailer_constant(ir: dict[str, Any]) -> str | None:
+    """Return the declared trailing marker (for example EndSign ``0``)."""
+    for communication in skeleton.communications(ir):
+        socket = communication.get("socket") or {}
+        for segment in socket.get("frameFields") or []:
+            if str(segment.get("role") or "").upper() != "TRAILER":
+                continue
+            constant = segment.get("constant")
+            if constant is not None and str(constant) != "":
+                return str(constant)
+        if socket.get("frameFields"):
+            return None
+    return None
+
+
+def _frame_trailer_bytes(ir: dict[str, Any]) -> int:
+    """Total byte width of the segments that follow the PAYLOAD segment."""
+    total = 0
+    payload_seen = False
+    for communication in skeleton.communications(ir):
+        socket = communication.get("socket") or {}
+        for segment in socket.get("frameFields") or []:
+            role = str(segment.get("role") or "").upper()
+            if role == "PAYLOAD":
+                payload_seen = True
+                continue
+            if payload_seen:
+                total += int(segment.get("lengthBytes") or 0)
+        if total or payload_seen:
+            return total
+    return total
+
+
 def _normal_case_methods(
     ir: dict[str, Any], codec_class: str
 ) -> tuple[list[str], list[dict[str, str]]]:
@@ -188,6 +221,57 @@ def build_self_test(
         return None, []
 
     normal_lines, cases = _normal_case_methods(ir, codec_class)
+    crypto = skeleton.has_any_crypto(ir) and profile_name == "spring-boot"
+    if crypto:
+        # 加解密用例需要 BouncyCastle 与 GeneratedCryptoPrimitives，仅在 spring-boot
+        # 画像（自检会带上 BC jar）里生成，避免其它画像因缺依赖被判为编译失败。
+        normal_lines.extend(
+            [
+                '        CryptoPrimitives primitives = new GeneratedCryptoPrimitives("HEX");',
+                '        String sm4Key = "0123456789abcdeffedcba9876543210";',
+                '        String sm4Iv = "000102030405060708090a0b0c0d0e0f";',
+                '        String sm4Plain = "SM4 加解密往返";',
+                '        String sm4Cipher = primitives.sm4Encrypt(sm4Plain, sm4Key, "CBC", sm4Iv);',
+                '        check("N-CRYPTO-SM4", "SM4/CBC 加解密往返",',
+                "                !sm4Cipher.equals(sm4Plain)",
+                '                        && sm4Plain.equals(primitives.sm4Decrypt('
+                'sm4Cipher, sm4Key, "CBC", sm4Iv)));',
+                '        String aesKey = "000102030405060708090a0b0c0d0e0f'
+                '101112131415161718191a1b1c1d1e1f";',
+                '        String aesIv = "000102030405060708090a0b";',
+                '        String aesPlain = "AES 加解密往返";',
+                '        String aesCipher = primitives.aesEncrypt(aesPlain, aesKey, "GCM", aesIv);',
+                '        check("N-CRYPTO-AES", "AES/GCM 加解密往返",',
+                "                !aesCipher.equals(aesPlain)",
+                '                        && aesPlain.equals(primitives.aesDecrypt('
+                'aesCipher, aesKey, "GCM", aesIv)));',
+                '        check("N-CRYPTO-VEC-SM4", "SM4 国标 GB/T 32907 测试向量",',
+                '                primitives.sm4EncryptHex(sm4Key, sm4Key, "ECB", null)',
+                '                        .startsWith("681edf34d206965e86b3e94f536e4246"));',
+                '        check("N-CRYPTO-VEC-AES", "AES FIPS-197 测试向量",',
+                '                primitives.aesEncryptHex('
+                '"00112233445566778899aabbccddeeff",',
+                '                        "000102030405060708090a0b0c0d0e0f", "ECB", null)',
+                '                        .startsWith("69c4e0d86a7b0430d8cdb78070b4c55a"));',
+                "",
+            ]
+        )
+        cases.extend(
+            [
+                {"id": "N-CRYPTO-SM4", "kind": "normal", "name": "SM4/CBC 加解密往返"},
+                {"id": "N-CRYPTO-AES", "kind": "normal", "name": "AES/GCM 加解密往返"},
+                {
+                    "id": "N-CRYPTO-VEC-SM4",
+                    "kind": "normal",
+                    "name": "SM4 国标 GB/T 32907 测试向量",
+                },
+                {
+                    "id": "N-CRYPTO-VEC-AES",
+                    "kind": "normal",
+                    "name": "AES FIPS-197 测试向量",
+                },
+            ]
+        )
     exception_lines: list[str] = []
     exception_cases: list[dict[str, str]] = []
     binary = skeleton.has_binary_frame(ir) and skeleton.has_socket_entry(ir)
@@ -274,12 +358,135 @@ def build_self_test(
             "",
         ]
     )
+    # 帧尾标记、空 payload、定长字段超宽与路由/业务异常用例。
+    router_cases = False
+    if binary and packet:
+        transaction = offsets.get("TRANSACTION_CODE")
+        frame_code = _first_transaction_code(ir)
+        if transaction and transaction[1] > 0:
+            frame_code = frame_code[: transaction[1]]
+        result_code = offsets.get("RESULT_CODE")
+        trailer_constant = _trailer_constant(ir)
+        trailer_bytes = _frame_trailer_bytes(ir)
+        if trailer_constant is not None and trailer_bytes > 0:
+            marker = "1" if trailer_constant != "1" else "2"
+            exception_cases.append(
+                {"id": "E-006", "kind": "exception", "name": "EndSign 非 0 应被拒绝"}
+            )
+            exception_lines.extend(
+                [
+                    "        byte[] badTrailer = frame.clone();",
+                    f"        badTrailer[badTrailer.length - 1] = '{marker}';",
+                    '        expectFailure("E-006", "EndSign 非 0 应被拒绝",'
+                    ' () -> frameCodec.decode(badTrailer, "GBK"));',
+                ]
+            )
+        exception_cases.append(
+            {
+                "id": "E-007",
+                "kind": "exception",
+                "name": "空 payload 应编码为零长度报文并原样解码",
+            }
+        )
+        exception_lines.extend(
+            [
+                f'        byte[] emptyFrame = frameCodec.encode("", "GBK", "{frame_code}", "", "00000002", null);',
+                '        check("E-007", "空 payload 应编码为零长度报文并原样解码",',
+                '                "".equals(frameCodec.decode(emptyFrame, "GBK")));',
+            ]
+        )
+        if transaction and transaction[1] > 0:
+            oversized_code = "9" * (transaction[1] + 1)
+            exception_cases.append(
+                {
+                    "id": "E-008",
+                    "kind": "exception",
+                    "name": "定长字段超长应被拒绝",
+                }
+            )
+            exception_lines.extend(
+                [
+                    '        expectFailure("E-008", "定长字段超长应被拒绝",',
+                    f'                () -> frameCodec.encode("", "GBK", "{oversized_code}", "", null, null));',
+                ]
+            )
+        if binary and skeleton.has_socket_entry(ir):
+            router_cases = True
+            exception_cases.append(
+                {
+                    "id": "E-009",
+                    "kind": "exception",
+                    "name": "交易码未注册应返回路由错误",
+                }
+            )
+            exception_lines.extend(
+                [
+                    "        TransactionCodeRouter router = new TransactionCodeRouter();",
+                    "        TransportRequest unknownRequest = new TransportRequest();",
+                    '        unknownRequest.setTransactionCode("NOT_REGISTERED");',
+                    "        boolean routeFailed = false;",
+                    "        try {",
+                    "            router.route(unknownRequest);",
+                    "        } catch (BusinessException error) {",
+                    "            routeFailed = error.getErrorCode() == ErrorCode.ROUTE_NOT_FOUND;",
+                    "        }",
+                    '        check("E-009", "交易码未注册应返回路由错误", routeFailed);',
+                ]
+            )
+            if result_code and transaction and transaction[1] > 0:
+                failure_code = "FAIL"[: transaction[1]]
+                exception_cases.append(
+                    {
+                        "id": "E-010",
+                        "kind": "exception",
+                        "name": "业务处理异常应回错误结果码",
+                    }
+                )
+                exception_lines.extend(
+                    [
+                        "        TransactionCodeRouter failureRouter = new TransactionCodeRouter();",
+                        f'        failureRouter.register("{failure_code}", request -> {{',
+                        '            throw new IllegalStateException("业务处理异常");',
+                        "        });",
+                        "        SocketGatewayServer gateway = new SocketGatewayServer(",
+                        '                "default", new SelftestProfileRegistry(), frameCodec,',
+                        '                new SelftestEnvelopeCodec(), failureRouter, ""'
+                        + (", null" if crypto else "") + ");",
+                        f'        byte[] failureFrame = frameCodec.encode("<Ping/>", "GBK", "{failure_code}", "", "00000003", null);',
+                        "        byte[] failureResponse = gateway.handle(failureFrame);",
+                        '        check("E-010", "业务处理异常应回错误结果码",',
+                        '                "1".equals(frameCodec.resultCode(failureResponse)));',
+                    ]
+                )
+    if crypto:
+        exception_cases.append(
+            {
+                "id": "E-011",
+                "kind": "exception",
+                "name": "篡改密文必须解密失败",
+            }
+        )
+        exception_lines.extend(
+            [
+                '        CryptoPrimitives primitives = new GeneratedCryptoPrimitives("HEX");',
+                '        String aesKey = "000102030405060708090a0b0c0d0e0f";',
+                '        String gcmIv = "000102030405060708090a0b";',
+                '        String sealed = primitives.aesEncrypt("篡改检测", aesKey, "GCM", gcmIv);',
+                '        String tampered = (sealed.startsWith("0") ? "1" : "0")'
+                " + sealed.substring(1);",
+                '        expectFailure("E-011", "篡改密文必须解密失败",',
+                '                () -> primitives.aesDecrypt(tampered, aesKey, "GCM", gcmIv));',
+                "",
+            ]
+        )
     cases.extend(exception_cases)
 
     source = _render_source(
         base_package,
         codec_class,
         binary,
+        router_cases,
+        crypto,
         _dto_imports(ir),
         normal_lines,
         exception_lines,
@@ -322,6 +529,8 @@ def _render_source(
     base_package: str,
     codec_class: str,
     binary: bool,
+    router_cases: bool,
+    crypto: bool,
     dto_imports: list[str],
     normal_lines: list[str],
     exception_lines: list[str],
@@ -330,6 +539,62 @@ def _render_source(
     imports.extend(dto_imports)
     if binary:
         imports.append(f"import {base_package}.socket.BinaryFrameCodec;")
+    if crypto:
+        imports.extend(
+            [
+                f"import {base_package}.utils.crypto.CryptoPrimitives;",
+                f"import {base_package}.utils.crypto.GeneratedCryptoPrimitives;",
+            ]
+        )
+    if router_cases:
+        imports.extend(
+            [
+                f"import {base_package}.config.RegionProfile;",
+                f"import {base_package}.config.RegionProfileRegistry;",
+                f"import {base_package}.controller.TransportRequest;",
+                f"import {base_package}.excep.BusinessException;",
+                f"import {base_package}.excep.ErrorCode;",
+                f"import {base_package}.socket.SocketGatewayServer;",
+                f"import {base_package}.socket.TransactionCodeRouter;",
+                f"import {base_package}.utils.MessageCodec;",
+            ]
+        )
+    stubs = []
+    if router_cases:
+        stubs = [
+            "    private static final class SelftestProfileRegistry"
+            " implements RegionProfileRegistry {",
+            "        private final RegionProfile profile = new RegionProfile();",
+            "",
+            "        @Override",
+            "        public RegionProfile load(String regionId) {",
+            "            return profile;",
+            "        }",
+            "    }",
+            "",
+            "    private static final class SelftestEnvelopeCodec implements MessageCodec {",
+            "        @Override",
+            "        public <T> T decode(String text, Class<T> type) {",
+            "            return null;",
+            "        }",
+            "",
+            "        @Override",
+            "        public String encode(Object value, String transactionCode) {",
+            '            return "";',
+            "        }",
+            "",
+            "        @Override",
+            "        public String transactionCode(String text) {",
+            '            return "";',
+            "        }",
+            "",
+            "        @Override",
+            "        public String format() {",
+            '            return "JSON";',
+            "        }",
+            "    }",
+            "",
+        ]
     header = [
         f"package {base_package}.{SELF_TEST_DIR};",
         "",
@@ -370,6 +635,7 @@ def _render_source(
         *(exception_lines or ["        // 无可用异常用例"]),
         "    }",
         "",
+        *stubs,
         "    private interface Body {",
         "        void run() throws Exception;",
         "    }",
@@ -401,22 +667,30 @@ def _render_source(
     return "\n".join(header)
 
 
-def _dependency_jars(profile_name: str) -> list[Path]:
-    if profile_name != "spring-boot":
-        return []
+def _dependency_jars(profile_name: str, *, crypto: bool = False) -> list[Path]:
     repository = Path.home() / ".m2" / "repository"
     if not repository.is_dir():
         return []
-    patterns = (
-        "com/fasterxml/jackson/core/jackson-annotations/*/*.jar",
-        "com/fasterxml/jackson/core/jackson-core/*/*.jar",
-        "com/fasterxml/jackson/core/jackson-databind/*/*.jar",
-        "com/fasterxml/jackson/dataformat/jackson-dataformat-xml/*/*.jar",
-        "com/fasterxml/woodstox/woodstox-core/*/*.jar",
-        "org/codehaus/woodstox/stax2-api/*/*.jar",
-        "javax/validation/validation-api/*/*.jar",
-        "jakarta/validation/jakarta.validation-api/*/*.jar",
-    )
+    patterns: tuple[str, ...] = ()
+    if profile_name == "spring-boot":
+        patterns += (
+            "com/fasterxml/jackson/core/jackson-annotations/*/*.jar",
+            "com/fasterxml/jackson/core/jackson-core/*/*.jar",
+            "com/fasterxml/jackson/core/jackson-databind/*/*.jar",
+            "com/fasterxml/jackson/dataformat/jackson-dataformat-xml/*/*.jar",
+            "com/fasterxml/woodstox/woodstox-core/*/*.jar",
+            "org/codehaus/woodstox/stax2-api/*/*.jar",
+            "javax/validation/validation-api/*/*.jar",
+            "jakarta/validation/jakarta.validation-api/*/*.jar",
+        )
+    if crypto:
+        # GeneratedCryptoPrimitives 依赖 BouncyCastle；缺失时自检降级而非误报。
+        patterns += (
+            "org/bouncycastle/bcprov-jdk18on/*/*.jar",
+            "org/bouncycastle/bcprov-jdk15to18/*/*.jar",
+        )
+    if not patterns:
+        return []
     jars: list[Path] = []
     for pattern in patterns:
         matches = sorted(repository.glob(pattern))
@@ -426,7 +700,11 @@ def _dependency_jars(profile_name: str) -> list[Path]:
 
 
 def _compile_sources(
-    project_dir: Path, project: dict[str, Any], base_package: str
+    project_dir: Path,
+    project: dict[str, Any],
+    base_package: str,
+    *,
+    crypto: bool = False,
 ) -> list[Path]:
     """只编译自检必需的源文件：DTO 所在 api 模块 + 编解码器。
 
@@ -449,10 +727,28 @@ def _compile_sources(
         "utils/XmlDataPacketCodec.java",
         "utils/XmlUtil.java",
         "socket/BinaryFrameCodec.java",
+        # 交易码路由与业务异常转换用例所需的边界类。
+        "controller/TransportRequest.java",
+        "controller/TransportResponse.java",
+        "excep/BusinessException.java",
+        "excep/ErrorCode.java",
+        "config/RegionProfile.java",
+        "config/RegionProfileRegistry.java",
+        "socket/TransactionCodeRouter.java",
+        "socket/TransactionHandler.java",
+        "socket/SocketGatewayServer.java",
     ):
         path = impl_root / Path(*relative.split("/"))
         if path.is_file():
             sources.append(path)
+    if crypto:
+        for relative in (
+            "utils/crypto/CryptoPrimitives.java",
+            "utils/crypto/GeneratedCryptoPrimitives.java",
+        ):
+            path = impl_root / Path(*relative.split("/"))
+            if path.is_file():
+                sources.append(path)
     return sources
 
 
@@ -480,9 +776,14 @@ def run_self_test(
     java = shutil.which("java")
     if not javac or not java:
         return {"executed": False, "reason": "未找到 javac/java"}
-    sources = _compile_sources(project_dir, project, base_package)
+    sources = _compile_sources(
+        project_dir, project, base_package,
+        crypto=skeleton.has_any_crypto(ir),
+    )
     sources.append(test_source)
-    jars = _dependency_jars(profile_name)
+    jars = _dependency_jars(
+        profile_name, crypto=skeleton.has_any_crypto(ir)
+    )
     classpath = ";".join(str(jar) for jar in jars)
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="adapter-selftest-") as temp_dir:

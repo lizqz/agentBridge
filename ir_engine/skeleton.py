@@ -60,16 +60,16 @@ IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/utils_XmlMessageCodec.java.tpl", "utils/XmlMessageCodec.java", "utils"),
     ("skeleton/utils_XmlUtil.java.tpl", "utils/XmlUtil.java", "utils"),
     ("skeleton/utils_crypto_CipherResult.java.tpl", "utils/crypto/CipherResult.java", "utils.crypto"),
-    ("skeleton/utils_crypto_CryptoBoundary.java.tpl", "utils/crypto/CryptoBoundary.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CipherSuite.java.tpl", "utils/crypto/CipherSuite.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoConfig.java.tpl", "utils/crypto/CryptoConfig.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoPrimitives.java.tpl", "utils/crypto/CryptoPrimitives.java", "utils.crypto"),
     ("skeleton/utils_crypto_CryptoProvider.java.tpl", "utils/crypto/CryptoProvider.java", "utils.crypto"),
+    ("skeleton/utils_crypto_CryptoTransport.java.tpl", "utils/crypto/CryptoTransport.java", "utils.crypto"),
     ("skeleton/utils_crypto_EnvelopeCryptoProvider.java.tpl", "utils/crypto/EnvelopeCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_GeneratedCryptoPrimitives.java.tpl", "utils/crypto/GeneratedCryptoPrimitives.java", "utils.crypto"),
     ("skeleton/utils_crypto_NoopCryptoProvider.java.tpl", "utils/crypto/NoopCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_StaticSm4EcbCryptoProvider.java.tpl", "utils/crypto/StaticSm4EcbCryptoProvider.java", "utils.crypto"),
     ("skeleton/utils_crypto_SymmetricCryptoProvider.java.tpl", "utils/crypto/SymmetricCryptoProvider.java", "utils.crypto"),
-    ("skeleton/utils_crypto_Sm4EcbCodec.java.tpl", "utils/crypto/Sm4EcbCodec.java", "utils.crypto"),
     ("skeleton/ws_cxf_interceptor_SoapClientInterceptor.java.tpl", "ws/cxf/interceptor/SoapClientInterceptor.java", "ws.cxf.interceptor"),
     ("skeleton/ws_cxf_interceptor_SoapServerInterceptor.java.tpl", "ws/cxf/interceptor/SoapServerInterceptor.java", "ws.cxf.interceptor"),
 )
@@ -130,16 +130,16 @@ DB_INFERRED_PATHS: frozenset[str] = frozenset(
 
 DB_MAPPER_RESOURCE = "db2/mapper/AdapterRecordMapper.xml"
 
-#: Provider abstractions are only needed for the envelope scheme. A
-#: STATIC_SM4_ECB project uses the Hutool-based ``Sm4EcbCodec`` utility class
-#: instead, so these files are trimmed unless an envelope policy exists.
+#: Provider abstractions are only emitted when the IR declares a scheme other
+#: than NONE; a project without cryptography keeps no crypto package at all.
 CRYPTO_PROVIDER_PATHS: frozenset[str] = frozenset(
     {
         "utils/crypto/CipherResult.java",
-        "utils/crypto/CryptoBoundary.java",
+        "utils/crypto/CipherSuite.java",
         "utils/crypto/CryptoConfig.java",
         "utils/crypto/CryptoPrimitives.java",
         "utils/crypto/CryptoProvider.java",
+        "utils/crypto/CryptoTransport.java",
         "utils/crypto/EnvelopeCryptoProvider.java",
         "utils/crypto/GeneratedCryptoPrimitives.java",
         "utils/crypto/NoopCryptoProvider.java",
@@ -147,7 +147,19 @@ CRYPTO_PROVIDER_PATHS: frozenset[str] = frozenset(
         "utils/crypto/SymmetricCryptoProvider.java",
     }
 )
-SM4_CODEC_PATH = "utils/crypto/Sm4EcbCodec.java"
+
+#: 生成期枚举校验：IR 出现枚举外的取值必须在此失败，不能悄悄回落到 SM4/ECB。
+CRYPTO_SCHEMES: frozenset[str] = frozenset(
+    {"NONE", "ENVELOPE_SM2_SM4", "STATIC_SM4_ECB", "SYMMETRIC", "ENVELOPE"}
+)
+CRYPTO_PAYLOAD_CIPHERS: frozenset[str] = frozenset({"NONE", "SM4", "AES", "TRIPLE_DES"})
+CRYPTO_MODES: frozenset[str] = frozenset({"NONE", "ECB", "CBC", "GCM", "CFB"})
+CRYPTO_IV_POLICIES: frozenset[str] = frozenset(
+    {"NONE", "STATIC_REFERENCE", "RANDOM_PER_MESSAGE"}
+)
+CRYPTO_CIPHERTEXT_ENCODINGS: frozenset[str] = frozenset({"NONE", "BASE64", "HEX"})
+#: 需要每报文 IV 的模式；ECB 不使用 IV。
+CRYPTO_IV_MODES: frozenset[str] = frozenset({"CBC", "GCM", "CFB"})
 
 #: Template noise that no longer matches a maintainable Spring project:
 #: empty business/context scaffolding, the unused method-level router, the
@@ -177,10 +189,6 @@ def crypto_schemes(ir: dict[str, Any]) -> set[str]:
     }
 
 
-def has_static_sm4(ir: dict[str, Any]) -> bool:
-    return "STATIC_SM4_ECB" in crypto_schemes(ir)
-
-
 def has_envelope_crypto(ir: dict[str, Any]) -> bool:
     return "ENVELOPE_SM2_SM4" in crypto_schemes(ir)
 
@@ -191,6 +199,55 @@ def has_any_crypto(ir: dict[str, Any]) -> bool:
         crypto_schemes(ir)
         & {"ENVELOPE_SM2_SM4", "STATIC_SM4_ECB", "SYMMETRIC", "ENVELOPE"}
     )
+
+
+def validate_crypto_policies(ir: dict[str, Any]) -> None:
+    """生成期校验加解密枚举，避免未知取值被静默降级成 SM4/ECB。
+
+    JSON Schema 已约束枚举，但生成器也可能吃到旧版/手工拼装的 IR；这里再
+    校验一次，错误信息直接指出交易码与字段，便于确认环节定位。
+    """
+    deviations: list[str] = []
+    policies = (ir.get("cryptography") or {}).get("policies") or []
+    for index, policy in enumerate(policies):
+        if not isinstance(policy, dict):
+            continue
+        transaction_code = str(policy.get("transactionCode") or f"#{index}")
+        scheme = str(policy.get("schemeId") or "").upper()
+        if scheme not in CRYPTO_SCHEMES:
+            deviations.append(
+                f"{transaction_code}: schemeId={scheme!r} 不在 {sorted(CRYPTO_SCHEMES)} 内"
+            )
+        algorithms = policy.get("algorithms") or {}
+        if not isinstance(algorithms, dict):
+            algorithms = {}
+        cipher = str(algorithms.get("payloadCipher") or "").upper()
+        if cipher and cipher not in CRYPTO_PAYLOAD_CIPHERS:
+            deviations.append(
+                f"{transaction_code}: payloadCipher={cipher!r} 不在 {sorted(CRYPTO_PAYLOAD_CIPHERS)} 内"
+            )
+        mode = str(algorithms.get("mode") or "").upper()
+        if isinstance(algorithms.get("mode"), str) and mode not in CRYPTO_MODES:
+            deviations.append(
+                f"{transaction_code}: mode={mode!r} 不在 {sorted(CRYPTO_MODES)} 内"
+            )
+        iv_policy = str(policy.get("ivPolicy") or "").upper()
+        if iv_policy and iv_policy not in CRYPTO_IV_POLICIES:
+            deviations.append(
+                f"{transaction_code}: ivPolicy={iv_policy!r} 不在 {sorted(CRYPTO_IV_POLICIES)} 内"
+            )
+        encoding = policy.get("ciphertextEncoding")
+        if isinstance(encoding, str):
+            upper = encoding.upper()
+            if upper not in CRYPTO_CIPHERTEXT_ENCODINGS:
+                deviations.append(
+                    f"{transaction_code}: ciphertextEncoding={encoding!r} 不在 "
+                    f"{sorted(CRYPTO_CIPHERTEXT_ENCODINGS)} 内"
+                )
+    if deviations:
+        from ir_engine.common import IRValidationError
+
+        raise IRValidationError(deviations)
 
 
 def communications(ir: dict[str, Any]) -> list[dict[str, Any]]:
@@ -293,8 +350,6 @@ def impl_java_file_enabled(
         )
         return relative_posix == keep
     if relative_posix in CRYPTO_PROVIDER_PATHS and not has_any_crypto(ir):
-        return False
-    if relative_posix == SM4_CODEC_PATH and not has_static_sm4(ir):
         return False
     return True
 

@@ -11,6 +11,12 @@ import re
 from typing import Any
 
 from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
+from ir_engine.rendering import (
+    enum_pattern,
+    field_enum_codes,
+    field_is_fixed_length,
+    format_hint_regex,
+)
 
 JACKSON_VERSION = "2.17.2"
 SPRING_WEB_VERSION = "5.3.39"
@@ -216,18 +222,15 @@ def _validation_annotations(
             imports.append("javax.validation.constraints.NotNull")
     length = type_info.get("length")
     if target == "STRING" and isinstance(length, int) and length > 0:
-        annotations.append(f"@Size(max = {length})")
+        if field_is_fixed_length(field_def):
+            # 定长字段按最小=最大约束，长度不符时由校验框架直接拒绝。
+            annotations.append(f"@Size(min = {length}, max = {length})")
+        else:
+            annotations.append(f"@Size(max = {length})")
         imports.append("javax.validation.constraints.Size")
-    hint = str(field_def.get("formatHint") or "")
-    patterns = {
-        "yyyy-MM-dd HH:mm:ss": r"^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
-        "yyyyMMddHHmmssSSS": r"^\\d{17}$",
-        "yyyy-MM-dd": r"^\\d{4}-\\d{2}-\\d{2}$",
-        "yyyyMMdd": r"^\\d{8}$",
-    }
-    regex = next((value for key, value in patterns.items() if key in hint), None)
-    if regex:
-        annotations.append(f'@Pattern(regexp = "{regex}")')
+    pattern = _field_pattern(field_def, target)
+    if pattern:
+        annotations.append(f'@Pattern(regexp = "{_java_regex_literal(pattern)}")')
         imports.append("javax.validation.constraints.Pattern")
     note = str(field_def.get("note") or "")
     numeric = target in {"INTEGER", "LONG", "DECIMAL"}
@@ -242,6 +245,19 @@ def _validation_annotations(
     return annotations, imports
 
 
+def _field_pattern(field_def: dict[str, Any], target: str) -> str | None:
+    """字段取值正则：内联枚举优先，其次格式声明；同一字段只产出一个 @Pattern。"""
+    enum_pattern_value = enum_pattern(field_enum_codes(field_def))
+    if target == "STRING" and enum_pattern_value:
+        return enum_pattern_value
+    return format_hint_regex(str(field_def.get("formatHint") or ""))
+
+
+def _java_regex_literal(regex: str) -> str:
+    """Java 字符串里的反斜杠需要再次转义，否则 \\d 会被当成非法转义。"""
+    return regex.replace("\\", "\\\\").replace('"', '\\"')
+
+
 class SpringBootProfile(EmitterProfile):
     def __init__(self) -> None:
         # dataclass 字段必须通过 __init__ 赋值；子类类属性会被实例字段默认值遮蔽。
@@ -252,6 +268,7 @@ class SpringBootProfile(EmitterProfile):
                 "dto": "dto.java.tpl.j2",
                 "entry": "entry.java.tpl",
                 "entry_crypto": "entry_crypto.java.tpl",
+                "crypto-message-advice": "crypto_message_advice.java.tpl",
                 "manager": "manager.java.tpl",
                 "interact": "interact.java.tpl",
             },

@@ -1,7 +1,7 @@
 import Editor, { loader } from '@monaco-editor/react'
 import { FileCode, SpinnerGap, Warning } from '@phosphor-icons/react'
 import * as monaco from 'monaco-editor/editor/editor.api'
-import editorWorker from 'monaco-editor/editor/editor.worker?worker'
+import editorWorker from './monaco-worker?worker'
 import 'monaco-editor/language/json/monaco.contribution'
 import 'monaco-editor/languages/definitions/ini/register'
 import 'monaco-editor/languages/definitions/java/register'

@@ -58,6 +58,9 @@ class HadesProfile(SpringBootProfile):
         super(SpringBootProfile, self).__init__(
             name="hades",
             template_subdir="hades",
+            # 公共设施模板（统一异常出口、脱敏日志）复用 spring-boot 画像，
+            # 避免每个派生画像各自维护一份完全相同的模板。
+            template_fallback_subdirs=("spring-boot",),
             template_overrides={
                 "root-pom": "root-pom.xml.tpl",
                 "module-pom": "module-pom.xml.tpl",

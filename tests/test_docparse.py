@@ -545,6 +545,22 @@ class SectionScopedTransactionTests(unittest.TestCase):
         self.assertIsNone(frame_table.interface_code)
         self.assertIsNone(frame_table.direction)
 
+    def test_generic_definition_heading_is_not_a_transaction_code(self):
+        document = Document()
+        document.add_paragraph("·5.6.2 一般性请求数据（ReqCodeInfo）")
+        self._add_table(
+            document,
+            ("参数名称", "类型", "长度", "必填", "说明"),
+            [("ReqCode", "string", "50", "是", "申请单编号")],
+        )
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(1, len(parsed.field_tables))
+        self.assertIsNone(parsed.field_tables[0].interface_code)
+
 
 if __name__ == "__main__":
     unittest.main()

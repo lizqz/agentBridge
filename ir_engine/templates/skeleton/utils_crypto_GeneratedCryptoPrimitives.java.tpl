@@ -100,6 +100,30 @@ public class GeneratedCryptoPrimitives implements CryptoPrimitives {
     }
 
     @Override
+    public String sm4EncryptHex(String plainHex, String key, String mode, String iv) {
+        return Hex.toHexString(transform(
+                true, "SM4", mode, paddingFor(mode), Hex.decode(plainHex), key, iv));
+    }
+
+    @Override
+    public String sm4DecryptHex(String cipherHex, String key, String mode, String iv) {
+        return Hex.toHexString(transform(
+                false, "SM4", mode, paddingFor(mode), Hex.decode(cipherHex), key, iv));
+    }
+
+    @Override
+    public String aesEncryptHex(String plainHex, String key, String mode, String iv) {
+        return Hex.toHexString(transform(
+                true, "AES", mode, paddingFor(mode), Hex.decode(plainHex), key, iv));
+    }
+
+    @Override
+    public String aesDecryptHex(String cipherHex, String key, String mode, String iv) {
+        return Hex.toHexString(transform(
+                false, "AES", mode, paddingFor(mode), Hex.decode(cipherHex), key, iv));
+    }
+
+    @Override
     public String desEdeEncrypt(String plain, String key, String mode, String iv) {
         return encrypt("DESede", mode, paddingFor(mode), plain, key, iv);
     }
@@ -122,26 +146,32 @@ public class GeneratedCryptoPrimitives implements CryptoPrimitives {
     private String encrypt(
             String algorithm, String mode, String padding,
             String plain, String keyHex, String ivHex) {
-        try {
-            Cipher cipher = Cipher.getInstance(transformation(algorithm, mode, padding), PROVIDER);
-            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(Hex.decode(keyHex), algorithm),
-                    ivSpec(mode, ivHex));
-            return encode(cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8)));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(algorithm + " 加密失败", e);
-        }
+        return encode(transform(
+                true, algorithm, mode, padding,
+                plain.getBytes(StandardCharsets.UTF_8), keyHex, ivHex));
     }
 
     private String decrypt(
             String algorithm, String mode, String padding,
             String cipherText, String keyHex, String ivHex) {
+        return new String(
+                transform(false, algorithm, mode, padding,
+                        decode(cipherText), keyHex, ivHex),
+                StandardCharsets.UTF_8);
+    }
+
+    /** 原始字节加解密：文本接口按 UTF-8 包装，HEX 接口直接传字节。 */
+    private byte[] transform(
+            boolean encryptMode, String algorithm, String mode, String padding,
+            byte[] input, String keyHex, String ivHex) {
         try {
             Cipher cipher = Cipher.getInstance(transformation(algorithm, mode, padding), PROVIDER);
-            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(Hex.decode(keyHex), algorithm),
+            cipher.init(encryptMode ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE,
+                    new SecretKeySpec(Hex.decode(keyHex), algorithm),
                     ivSpec(mode, ivHex));
-            return new String(cipher.doFinal(decode(cipherText)), StandardCharsets.UTF_8);
+            return cipher.doFinal(input);
         } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(algorithm + " 解密失败", e);
+            throw new IllegalStateException(algorithm + " 加解密失败", e);
         }
     }
 

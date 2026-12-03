@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from ir_engine.generator import generate_project
+from ir_engine.generator import emit_project, generate_project, scaffold_project
 from ir_engine.templating import TemplateEngine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -306,11 +308,78 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
                     "        final Bdc001SocketHandler handler = new Bdc001SocketHandler(\n"
                     "                applicationContext.getBean(Bdc001InteractImpl.class));"
                 ),
+                "crypto_transport_imports": "",
+                "crypto_transport_param": "",
+                "crypto_transport_arg": "",
             },
         )
 
         self.assertIn("applicationContext.getBean", rendered)
         self.assertIn("ApplicationContext applicationContext", rendered)
+
+
+class ProfileResolutionTests(unittest.TestCase):
+    """画像优先级：CLI > 环境变量 > IR 决策 > 默认 plain-java。"""
+
+    def test_environment_variable_selects_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {"ADAPTER_EMITTER_PROFILE": "spring-boot"}
+        ):
+            project = Path(directory) / "env-project"
+            manifest = generate_project(IR_PATH, project)
+
+            self.assertEqual("spring-boot", manifest["emitterProfile"])
+            self.assertEqual("environment", manifest["profileSource"])
+            scaffold = json.loads(
+                (project / "scaffold-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual("spring-boot", scaffold["emitterProfile"])
+            self.assertEqual("environment", scaffold["profileSource"])
+
+    def test_cli_profile_overrides_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {"ADAPTER_EMITTER_PROFILE": "hades"}
+        ):
+            project = Path(directory) / "cli-project"
+            manifest = generate_project(IR_PATH, project, profile="spring-boot")
+
+            self.assertEqual("spring-boot", manifest["emitterProfile"])
+            self.assertEqual("cli", manifest["profileSource"])
+
+    def test_ir_profile_used_without_cli_or_environment(self) -> None:
+        ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
+        ir["generationDecisions"]["emitterProfile"] = "spring-boot"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {}, clear=False
+        ):
+            os.environ.pop("ADAPTER_EMITTER_PROFILE", None)
+            ir_path = Path(directory) / "ir.json"
+            ir_path.write_text(
+                json.dumps(ir, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            manifest = generate_project(ir_path, Path(directory) / "ir-project")
+
+            self.assertEqual("spring-boot", manifest["emitterProfile"])
+            self.assertEqual("ir", manifest["profileSource"])
+
+    def test_invalid_environment_profile_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {"ADAPTER_EMITTER_PROFILE": "nope"}
+        ):
+            with self.assertRaises(ValueError) as context:
+                generate_project(IR_PATH, Path(directory) / "bad-project")
+            self.assertIn("ADAPTER_EMITTER_PROFILE", str(context.exception))
+
+    def test_existing_scaffold_cannot_switch_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "fixed-project"
+            scaffold_project(IR_PATH, project)
+            with mock.patch.dict(
+                os.environ, {"ADAPTER_EMITTER_PROFILE": "spring-boot"}
+            ):
+                with self.assertRaises(ValueError) as context:
+                    emit_project(IR_PATH, project)
+            self.assertIn("不能切换", str(context.exception))
 
 
 if __name__ == "__main__":

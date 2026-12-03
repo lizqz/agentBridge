@@ -11,7 +11,13 @@ from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from core.docparse import CODE_TABLE, FIELD_TABLE, ParsedTable, parse_docx
+from core.docparse import (
+    CODE_TABLE,
+    FIELD_TABLE,
+    GENERIC_DEFINITION_MARKERS,
+    ParsedTable,
+    parse_docx,
+)
 from ir_pipeline.document_format import (
     DocumentFormatError,
     describe_document_format,
@@ -873,7 +879,11 @@ def _section_transaction_code(title: str) -> str | None:
 
     Sections such as "消息头格式" or "消息类型" describe the frame, not a
     transaction; promoting them to SECTION_* codes would create phantom trades.
+    Sections such as "一般性请求数据" describe a shared payload definition
+    instead of one business transaction, so they get no section code either.
     """
+    if any(marker in title for marker in GENERIC_DEFINITION_MARKERS):
+        return None
     if not any(term in title for term in ("请求", "应答", "响应")):
         return None
     section = _section_id(title)

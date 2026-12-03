@@ -157,6 +157,15 @@ ${frame_segments_java}
         return readText(frame, offset, lengthOf("SEQUENCE"));
     }
 
+    /** 读取应答帧中的结果码；帧内无结果码段时返回空串。 */
+    public String resultCode(byte[] frame) {
+        int offset = offsetOf("RESULT_CODE");
+        if (offset < 0 || frame == null || frame.length < FRAME_PREFIX_LENGTH) {
+            return "";
+        }
+        return readText(frame, offset, lengthOf("RESULT_CODE"));
+    }
+
     /** 按帧头“编码方式”返回报文编码：空或 0 为 GBK，1 为 UTF-8。 */
     public String charsetOf(byte[] frame) {
         int offset = offsetOf("ENCODING");
@@ -179,10 +188,42 @@ ${frame_segments_java}
                 + FRAME_TRAILER_LENGTH) {
             throw new IllegalArgumentException("Socket 帧长度与帧头不一致");
         }
+        verifyTrailer(frame, payloadLength);
         String charset = charsetName == null || charsetName.isEmpty()
                 ? DEFAULT_CHARSET : charsetName;
         return new String(frame, FRAME_PREFIX_LENGTH, payloadLength,
                 Charset.forName(charset));
+    }
+
+    /**
+     * 校验帧尾定长标记（如 EndSign）：IR 声明了常量时，实际值必须与之一致。
+     *
+     * <p>帧尾标记是银行侧识别报文结束的关键位，标记非 0 通常意味着报文被截断
+     * 或链路串包，必须拒绝而不是继续解析。
+     */
+    private static void verifyTrailer(byte[] frame, int payloadLength) {
+        if (FRAME_TRAILER_LENGTH <= 0) {
+            return;
+        }
+        int offset = FRAME_PREFIX_LENGTH + payloadLength;
+        boolean payloadSeen = false;
+        for (Segment segment : SEGMENTS) {
+            if ("PAYLOAD".equals(segment.role)) {
+                payloadSeen = true;
+                continue;
+            }
+            if (!payloadSeen) {
+                continue;
+            }
+            if ("TRAILER".equals(segment.role) && segment.constant != null) {
+                String actual = readText(frame, offset, segment.length);
+                if (!segment.constant.equals(actual)) {
+                    throw new IllegalArgumentException(
+                            "帧尾标记非法: " + actual + "，期望 " + segment.constant);
+                }
+            }
+            offset += segment.length;
+        }
     }
 
     private static int offsetOf(String role) {

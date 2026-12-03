@@ -22,6 +22,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import os
 
 import shutil
 import subprocess
@@ -53,15 +54,24 @@ from ir_engine.common import (
     validate_and_load_ir,
     write_text,
 )
-from ir_engine.emitters import DEFAULT_PROFILE_NAME, EmitterProfile, get_profile
+from ir_engine.emitters import (
+    DEFAULT_PROFILE_NAME,
+    EmitterProfile,
+    available_profiles,
+    get_profile,
+)
 from ir_engine.code_enum import render_code_enum_source
 from ir_engine.rendering import (
     RESULT_MESSAGE_FIELD_NAMES,
     RESULT_STATUS_FIELD_NAMES,
     accessor_lines,
     collect_type_imports,
+    conditional_validation_method,
+    field_default_literal,
     field_java_type,
     field_javadoc,
+    fixed_length_pad_expression,
+    has_conditional_rules,
     nested_dto_class_name,
     nested_key,
     response_initializer_lines,
@@ -80,6 +90,9 @@ LOGGER = logging.getLogger(__name__)
 OUTPUT_MARKER = ".ir-engine-output"
 MANIFEST_NAME = "generation-manifest.json"
 SCAFFOLD_MANIFEST = "scaffold-manifest.json"
+
+#: 环境变量名：未显式传 --profile 时用于切换发射画像。
+PROFILE_ENV_VAR = "ADAPTER_EMITTER_PROFILE"
 
 #: Version of the built-in template pack; bumped when base templates change.
 TEMPLATE_PACK_VERSION = "2"
@@ -363,13 +376,21 @@ def _render_dto(
         accessor = upper_first(name)
         declarations.append(_field_javadoc(field))
         declarations.extend(f"    {annotation}" for annotation in annotations)
+        default_literal = field_default_literal(field)
+        initializer = f" = {default_literal}" if default_literal else ""
         declarations.extend(
             [
-                f"    private {java_type} {name};",
+                f"    private {java_type} {name}{initializer};",
                 "",
             ]
         )
-        methods.extend(accessor_lines(java_type, name))
+        pad_expression = fixed_length_pad_expression(
+            field, java_type, f"{base_package}.utils.CommonUtil"
+        )
+        if pad_expression:
+            imports.add(f"{base_package}.utils.CommonUtil")
+        assignment = pad_expression or f"this.{name} = {name};"
+        methods.extend(accessor_lines(java_type, name, assignment=assignment))
         field_rows.append(
             {
                 "name": name,
@@ -378,8 +399,14 @@ def _render_dto(
                 "required": bool(field.get("required")),
                 "javadoc": _field_javadoc(field),
                 "annotations": list(annotations),
+                "initializer": initializer,
+                "setter_body": assignment,
             }
         )
+
+    validation_method = conditional_validation_method(fields)
+    if validation_method:
+        methods.append(validation_method + "\n")
 
     # --- Phase 4: render nested classes as separate top-level files ---
     if nested_outputs is not None:
@@ -414,6 +441,7 @@ def _render_dto(
                 "fields": "\n".join(declarations).rstrip(),
                 "methods": "\n".join(methods).rstrip(),
                 "field_rows": field_rows,
+                "validation_method": validation_method,
                 "inner_classes": "",
             },
         )
@@ -861,6 +889,15 @@ def _write_service_infrastructure(
             {"package": f"{base_package}.utils"},
         ),
     )
+    if ctx.profile.name == "spring-boot" and skeleton.has_any_crypto(ctx.ir):
+        # HTTP 侧加解密统一交给传输层 Advice，控制器只处理明文。
+        ctx.writer.write(
+            java_root / "web" / "CryptoMessageAdvice.java",
+            ctx.engine.render(
+                ctx.profile.template("crypto-message-advice"),
+                {"package": f"{base_package}.web", "base_package": base_package},
+            ),
+        )
 
 
 def _is_minimal_skeleton(ctx: GenerationContext) -> bool:
@@ -1083,6 +1120,12 @@ def _write_impl_transactions(ctx: GenerationContext) -> None:
                     ),
                     "parameter_annotations": "".join(
                         f"{item} " for item in hooks.parameter_annotations
+                    ),
+                    # 存在条件必填规则时，入口在转发前执行 DTO 的运行时校验。
+                    "request_validation": (
+                        "        request.validate();\n"
+                        if has_conditional_rules(field_by_tx[tx]["requestFields"])
+                        else ""
                     ),
                     "codec_class": (
                         skeleton.xml_codec_class(ctx.ir, ctx.profile.name)
@@ -1659,21 +1702,28 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     ]
     if communications:
         xml_codec = skeleton.xml_codec_class(ctx.ir, ctx.profile.name)
-        start_block = "\n".join(
-            base_start_lines
-            + [
-                "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
-                "                .register(new JsonMessageCodec())",
-                f"                .register(new {xml_codec}());",
-                "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
-                f"                {java_string('default')}, registry,",
-                "                codecs.resolve(profile.getMessageFormat()),",
-                '                System.getProperty("adapter.socket.node-number", ""));',
-                "        int port = Integer.parseInt(",
-                '                System.getProperty("adapter.socket.port", "9000"));',
-                "        new SocketServer(gateway, port).start();",
+        has_crypto = skeleton.has_any_crypto(ctx.ir)
+        start_lines = list(base_start_lines)
+        if has_crypto:
+            # 与 HTTP 共用同一个 CryptoTransport，Socket 侧不再单独实现加解密。
+            start_lines += [
+                "        CryptoTransport cryptoTransport = new CryptoTransport(",
+                '                new CryptoConfig(new GeneratedCryptoPrimitives("HEX")), profile);',
             ]
-        )
+        start_lines += [
+            "        MessageCodecRegistry codecs = new MessageCodecRegistry()",
+            "                .register(new JsonMessageCodec())",
+            f"                .register(new {xml_codec}());",
+            "        SocketGatewayServer gateway = new SocketConstruct().gateway(",
+            f"                {java_string('default')}, registry,",
+            "                codecs.resolve(profile.getMessageFormat()),",
+            '                System.getProperty("adapter.socket.node-number", "")'
+            + (", cryptoTransport);" if has_crypto else ");"),
+            "        int port = Integer.parseInt(",
+            '                System.getProperty("adapter.socket.port", "9000"));',
+            "        new SocketServer(gateway, port).start();",
+        ]
+        start_block = "\n".join(start_lines)
         base_package = ctx.project["basePackage"]
         socket_config_imports = "\n".join(
             [
@@ -1694,12 +1744,23 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
                 "import org.springframework.context.ApplicationContext;",
             ]
         ) + "\n"
+        if has_crypto:
+            socket_config_imports += "\n".join(
+                [
+                    f"import {base_package}.utils.crypto.CryptoConfig;",
+                    f"import {base_package}.utils.crypto.CryptoTransport;",
+                    f"import {base_package}.utils.crypto.GeneratedCryptoPrimitives;",
+                ]
+            ) + "\n"
+            socket_config_imports_spring += (
+                f"import {base_package}.utils.crypto.CryptoTransport;\n"
+            )
         socket_config_beans = """
     @Bean
     public MessageCodec envelopeCodec(RegionProfile profile) {
         MessageCodecRegistry codecs = new MessageCodecRegistry()
                 .register(new JsonMessageCodec())
-                .register(new %s());
+                .register(new %(codec)s());
         return codecs.resolve(profile.getMessageFormat());
     }
 
@@ -1708,13 +1769,17 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
             RegionProfile profile,
             RegionProfileRegistry registry,
             MessageCodec envelopeCodec,
-            ApplicationContext applicationContext,
+            ApplicationContext applicationContext,${crypto_param}
             @Value("${adapter.socket.node-number:}") String nodeNumber) {
         return new SocketConstruct().gateway(
                 profile.getRegionId(), registry, envelopeCodec,
-                applicationContext, nodeNumber);
+                applicationContext, nodeNumber${crypto_arg});
     }
-""" % xml_codec
+""" % {
+            "codec": xml_codec,
+            "crypto_param": "\n            CryptoTransport cryptoTransport," if has_crypto else "",
+            "crypto_arg": ", cryptoTransport" if has_crypto else "",
+        }
     else:
         start_block = "\n".join(
             base_start_lines + ["        // 当前 IR 未声明 SOCKET 入口。"]
@@ -1727,7 +1792,38 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     wrapper = envelope.get("wrapper") if isinstance(envelope, dict) else {}
     if not isinstance(wrapper, dict):
         wrapper = {}
+    has_crypto = skeleton.has_any_crypto(ctx.ir)
+    base_package = ctx.project["basePackage"]
     return {
+        # Socket 与 HTTP 共用 CryptoTransport；未启用加解密时钩子直通，也不生成 import。
+        "crypto_transport_imports": (
+            f"import {base_package}.utils.crypto.CryptoTransport;\n"
+            if has_crypto
+            else ""
+        ),
+        "crypto_transport_field": (
+            "    private final CryptoTransport cryptoTransport;" if has_crypto else ""
+        ),
+        "crypto_transport_ctor_param": (
+            ",\n            CryptoTransport cryptoTransport" if has_crypto else ""
+        ),
+        "crypto_transport_assignment": (
+            "        this.cryptoTransport = cryptoTransport;" if has_crypto else ""
+        ),
+        "crypto_transport_param": (
+            ",\n            CryptoTransport cryptoTransport" if has_crypto else ""
+        ),
+        "crypto_transport_arg": ", cryptoTransport" if has_crypto else "",
+        "crypto_transport_decrypt_body": (
+            "        return cryptoTransport.decrypt(transactionCode, null, null, body);"
+            if has_crypto
+            else "        return body;"
+        ),
+        "crypto_transport_encrypt_body": (
+            "        return cryptoTransport.encrypt(transactionCode, body).getMessage();"
+            if has_crypto
+            else "        return body;"
+        ),
         "fixed_length_bytes": str(length_bytes),
         "header_bytes": str(header_bytes),
         "length_bytes": str(length_bytes),
@@ -1779,9 +1875,9 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     base_package = ctx.project["basePackage"]
     imports = "\n".join(
         [
-            f"import {base_package}.utils.crypto.CryptoBoundary;",
             f"import {base_package}.utils.crypto.CryptoConfig;",
             f"import {base_package}.utils.crypto.CryptoPrimitives;",
+            f"import {base_package}.utils.crypto.CryptoTransport;",
             f"import {base_package}.utils.crypto.GeneratedCryptoPrimitives;",
         ]
     ) + "\n"
@@ -1798,8 +1894,8 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     }
 
     @Bean
-    public CryptoBoundary cryptoBoundary(CryptoConfig cryptoConfig, RegionProfile profile) {
-        return new CryptoBoundary(cryptoConfig, profile);
+    public CryptoTransport cryptoTransport(CryptoConfig cryptoConfig, RegionProfile profile) {
+        return new CryptoTransport(cryptoConfig, profile);
     }
 """
     return {"crypto_config_imports_spring": imports, "crypto_config_beans": beans}
@@ -2059,12 +2155,18 @@ Dubbo 注册中心、数据源，以及每个 `TODO(人工业务)` 业务桩。
     ctx.writer.write(ctx.output_dir / "README.md", content)
 
 
-def _new_manifest(ir: dict[str, Any], profile: EmitterProfile, override_dirs: Sequence[Path]) -> dict[str, Any]:
+def _new_manifest(
+    ir: dict[str, Any],
+    profile: EmitterProfile,
+    override_dirs: Sequence[Path],
+    profile_source: str,
+) -> dict[str, Any]:
     project = ir["generationDecisions"]["project"]
-    return {
+    manifest = {
         "generatorVersion": __version__,
         "templatePackVersion": TEMPLATE_PACK_VERSION,
         "emitterProfile": profile.name,
+        "profileSource": profile_source,
         "templateOverrides": [str(item) for item in override_dirs],
         "irVersion": ir["irVersion"],
         "irSha256": canonical_ir_hash(ir),
@@ -2079,6 +2181,7 @@ def _new_manifest(ir: dict[str, Any], profile: EmitterProfile, override_dirs: Se
         "postProcess": {"formatter": None, "applied": False, "reason": "not configured"},
         "templatePackMigration": None,
     }
+    return manifest
 
 
 def _finalize_manifest(ctx: GenerationContext) -> dict[str, Any]:
@@ -2107,21 +2210,46 @@ def _load_validated_ir(
     ir = validate_and_load_ir(ir_path, schema_path.resolve())
     require_java_field_names(ir)
     _validate_generation_contract(ir)
+    skeleton.validate_crypto_policies(ir)
     return ir
+
+
+def _explicit_profile_request(
+    profile: str | EmitterProfile | None,
+) -> tuple[str | EmitterProfile | None, str | None]:
+    """返回显式画像请求及其来源：CLI/调用方参数优先，其次环境变量。"""
+    if profile is not None:
+        return profile, "cli"
+    env_value = (os.environ.get(PROFILE_ENV_VAR) or "").strip()
+    if env_value:
+        return env_value, "environment"
+    return None, None
 
 
 def _resolve_profile(
     ir: dict[str, Any], profile: str | EmitterProfile | None
-) -> EmitterProfile:
-    if isinstance(profile, EmitterProfile):
-        return profile
-    if profile is not None:
-        return get_profile(profile)
-    ir_profile = ir.get("generationDecisions", {}).get(
-        "emitterProfile", DEFAULT_PROFILE_NAME
-    )
-    # 显式 profile 优先；默认 plain-java，HTTP 的 spring-boot 由决策阶段写入。
-    return get_profile(ir_profile)
+) -> tuple[EmitterProfile, str]:
+    """解析实际使用的画像及其来源。
+
+    优先级：CLI/显式参数 > 环境变量 ``ADAPTER_EMITTER_PROFILE`` >
+    IR ``generationDecisions.emitterProfile`` > 默认 plain-java。任何一层给出的
+    画像名非法都直接抛 ``ValueError``，不做静默回落。
+    """
+    explicit, source = _explicit_profile_request(profile)
+    if explicit is not None:
+        try:
+            return get_profile(explicit), source or "cli"
+        except ValueError as error:
+            if source == "environment":
+                raise ValueError(
+                    f"环境变量 {PROFILE_ENV_VAR} 指定的画像非法: {explicit!r}；"
+                    f"可用画像: {', '.join(available_profiles())}"
+                ) from error
+            raise
+    ir_profile = ir.get("generationDecisions", {}).get("emitterProfile")
+    if ir_profile:
+        return get_profile(ir_profile), "ir"
+    return get_profile(DEFAULT_PROFILE_NAME), "default"
 
 
 def _run_post_process(
@@ -2268,10 +2396,17 @@ def scaffold_project(
     ir_path = ir_path.resolve()
     output_dir = output_dir.resolve()
     ir = _load_validated_ir(ir_path, schema_path)
-    emitter = _resolve_profile(ir, profile)
+    emitter, profile_source = _resolve_profile(ir, profile)
+    LOGGER.info(
+        "画像解析 profile=%s source=%s（scaffold 阶段确定，后续 emit 不可切换）",
+        emitter.name,
+        profile_source,
+    )
     override_dirs = tuple(Path(item) for item in template_dirs)
     engine = TemplateEngine(
-        override_dirs=override_dirs, profile_subdir=emitter.template_subdir
+        override_dirs=override_dirs,
+        profile_subdir=emitter.template_subdir,
+        fallback_subdirs=emitter.template_fallback_subdirs,
     )
 
     existing = (output_dir / SCAFFOLD_MANIFEST).is_file()
@@ -2318,6 +2453,7 @@ def scaffold_project(
         "generatorVersion": __version__,
         "templatePackVersion": TEMPLATE_PACK_VERSION,
         "emitterProfile": emitter.name,
+        "profileSource": profile_source,
         "templateOverrides": [str(item) for item in override_dirs],
         "basePackage": project["basePackage"],
         "modulePrefix": project["modulePrefix"],
@@ -2359,9 +2495,27 @@ def emit_project(
             f"scaffold manifest missing in {output_dir}; run scaffold first"
         )
     scaffold = json.loads(scaffold_path.read_text(encoding="utf-8"))
-    # 未显式指定 profile 时，沿用既有脚手架记录的 profile（升级/重放场景）。
-    effective_profile = profile or scaffold.get("emitterProfile")
-    emitter = _resolve_profile(ir, effective_profile)
+    scaffold_profile = scaffold.get("emitterProfile")
+    explicit, explicit_source = _explicit_profile_request(profile)
+    if explicit is None:
+        # 未显式请求画像时沿用 scaffold 阶段定下的结论，来源也沿用其记录。
+        emitter = get_profile(scaffold_profile)
+        profile_source = str(scaffold.get("profileSource") or "scaffold")
+    else:
+        emitter, profile_source = _resolve_profile(ir, profile)
+        if scaffold_profile and scaffold_profile != emitter.name:
+            raise ValueError(
+                f"现有脚手架使用画像 {scaffold_profile!r}（来源 "
+                f"{scaffold.get('profileSource') or 'scaffold'}），不能切换为 "
+                f"{emitter.name!r}（来源 {explicit_source}）：profile 只在 scaffold "
+                "阶段确定一次，如需切换请换一个输出目录重新生成"
+            )
+    LOGGER.info(
+        "画像解析 profile=%s source=%s（scaffold 记录=%s）",
+        emitter.name,
+        profile_source,
+        scaffold_profile,
+    )
     project = ir["generationDecisions"]["project"]
     if scaffold.get("emitterProfile") != emitter.name:
         raise ValueError(
@@ -2385,9 +2539,11 @@ def emit_project(
         if str(relative).replace("\\", "/") not in protected
     }
     engine = TemplateEngine(
-        override_dirs=override_dirs, profile_subdir=emitter.template_subdir
+        override_dirs=override_dirs,
+        profile_subdir=emitter.template_subdir,
+        fallback_subdirs=emitter.template_fallback_subdirs,
     )
-    manifest = _new_manifest(ir, emitter, override_dirs)
+    manifest = _new_manifest(ir, emitter, override_dirs, profile_source)
     previous_pack = previous_manifest.get("templatePackVersion")
     if previous_pack is not None and previous_pack != TEMPLATE_PACK_VERSION:
         manifest["templatePackMigration"] = {
@@ -2432,12 +2588,13 @@ def _log_generation_finished(
 ) -> None:
     files = manifest.get("files", {})
     LOGGER.info(
-        "节点④生成完成 phase=%s outputDir=%s files=%d profile=%s transactions=%d "
-        "codeTables=%d seams=%d durationMs=%.1f",
+        "节点④生成完成 phase=%s outputDir=%s files=%d profile=%s profileSource=%s "
+        "transactions=%d codeTables=%d seams=%d durationMs=%.1f",
         phase,
         output_dir,
         len(files) if isinstance(files, dict) else "-",
         manifest.get("emitterProfile", "plain-java"),
+        manifest.get("profileSource", "-"),
         len(manifest.get("transactions", [])),
         len(manifest.get("codeTables", [])),
         len(manifest.get("adaptationSeams", [])),
@@ -2472,12 +2629,14 @@ def generate_project(
     output_dir = output_dir.resolve()
     started = time.perf_counter()
     LOGGER.info(
-        "节点④生成开始 ir=%s outputDir=%s phase=%s clean=%s profileRequested=%s templateDirs=%s",
+        "节点④生成开始 ir=%s outputDir=%s phase=%s clean=%s profileRequested=%s "
+        "envProfile=%s templateDirs=%s",
         ir_path,
         output_dir,
         phase,
         clean,
         profile if isinstance(profile, str) else getattr(profile, "name", profile),
+        (os.environ.get(PROFILE_ENV_VAR) or "").strip() or "-",
         template_dirs,
     )
 
@@ -2599,7 +2758,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--profile",
         default=None,
-        help="发射 profile（默认读取 IR generationDecisions.emitterProfile）",
+        help=(
+            "发射 profile；优先级：--profile > 环境变量 "
+            f"{PROFILE_ENV_VAR} > IR generationDecisions.emitterProfile > plain-java"
+        ),
     )
     parser.add_argument(
         "--template-dir",
@@ -2650,7 +2812,8 @@ def main() -> int:
         return 1
     print(
         f"生成完成: {args.output.resolve()} | "
-        f"profile={manifest.get('emitterProfile', 'plain-java')} | "
+        f"profile={manifest.get('emitterProfile', 'plain-java')} "
+        f"({manifest.get('profileSource', '-')}) | "
         f"交易 {len(manifest.get('transactions', []))} | "
         f"码表 {len(manifest.get('codeTables', []))} | "
         f"seam {len(manifest.get('adaptationSeams', []))}"

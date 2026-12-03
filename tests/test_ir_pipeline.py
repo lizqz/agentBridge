@@ -21,7 +21,13 @@ from ir_pipeline.document import (
     load_document_evidence,
 )
 from ir_pipeline.extractor import (
+    PROMPT_VERSION,
+    _apply_reference_fields,
+    _arbitrate_transactions,
+    _enrich_field_semantics,
+    _field_error_pendings,
     _ground_field_table,
+    _reconcile_field_tables,
     _section_references,
     _shared_definition_codes,
     _shared_payload_definitions,
@@ -54,6 +60,7 @@ def extraction_responses() -> dict[str, dict[str, Any]]:
     return {
         "transactions": {"transactions": ir["transactions"]},
         "fieldTables:TX_A": {"fieldTable": raw_field_table},
+        "fieldSemantics": {"fields": []},
         "codeTables": {"codeTables": ir["codeTables"]},
         "cryptography": {"cryptography": ir["cryptography"]},
         "communications": {"communications": ir["communications"]},
@@ -677,10 +684,11 @@ comm filler 6
                 "codeTables",
                 "cryptography",
                 "communications",
+                "fieldSemantics",
             },
             set(fake.counts),
         )
-        self.assertEqual(5, len(fake.messages))
+        self.assertEqual(6, len(fake.messages))
         for messages in fake.messages:
             system = messages[0]["content"]
             self.assertNotIn("generationDecisions", system)
@@ -838,6 +846,33 @@ comm filler 6
         self.assertEqual(3, pending[0]["attempts"])
         with self.assertRaisesRegex(ValueError, "待人工确认"):
             decide_complete_ir(artifact)
+
+    def test_explicit_skipped_answer_does_not_retry_or_fabricate(self) -> None:
+        fake = RoutedFakeLLM(
+            {
+                "codeTables": [
+                    {"skipped": True, "reason": "文档只给了码值说明，没有码值表"}
+                ]
+            }
+        )
+
+        artifact = extract_document_to_ir(DOCUMENT, llm_callable=fake)
+
+        self.assertEqual([], artifact["partialIr"]["codeTables"])
+        traces = [
+            item
+            for item in artifact["taskTraces"]
+            if item["taskId"] == "codeTables"
+        ]
+        self.assertEqual(1, len(traces))
+        self.assertTrue(traces[0]["passed"])
+        pending = [
+            item
+            for item in artifact["pendingConfirmations"]
+            if item["taskId"] == "codeTables"
+        ]
+        self.assertEqual(1, len(pending))
+        self.assertIn("已跳过", pending[0]["reason"])
 
     def test_resume_reuses_valid_groups_without_new_llm_calls(self) -> None:
         first_fake = RoutedFakeLLM()
@@ -1099,8 +1134,9 @@ class SectionScopedEvidenceTests(unittest.TestCase):
         self.assertIsNone(
             _section_transaction_code("·5.2 消息类型（Message Type）")
         )
+        self.assertIsNone(_section_transaction_code("·5.6.2 一般性请求数据"))
         self.assertEqual(
-            "SECTION_5_6", _section_transaction_code("·5.6.2 一般性请求数据")
+            "SECTION_6_1", _section_transaction_code("·6.1.1 请求数据包")
         )
 
     def test_field_table_without_code_column_is_grounded_by_section(self):
@@ -1288,6 +1324,519 @@ class SectionReferenceResolutionTests(unittest.TestCase):
         self.assertEqual({"ReqCodeInfo", "ResultInfo"}, _shared_definition_codes(
             definitions, references
         ))
+
+    def test_generic_definition_siblings_are_shared_without_references(self) -> None:
+        document = Document()
+        document.add_paragraph("·5.6 一般性约定")
+        document.add_paragraph("·5.6.2 一般性请求数据（ReqCodeInfo）")
+        table = document.add_table(rows=2, cols=3)
+        for cell, value in zip(
+            table.rows[0].cells, ("字段名称", "数据类型", "备注")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            table.rows[1].cells, ("ReqCode", "string", "申请单编码")
+        ):
+            cell.text = value
+        document.add_paragraph("·5.6.4 对账请求数据（ReqCheck）")
+        table = document.add_table(rows=2, cols=3)
+        for cell, value in zip(
+            table.rows[0].cells, ("字段名称", "数据类型", "备注")
+        ):
+            cell.text = value
+        for cell, value in zip(
+            table.rows[1].cells, ("ReqDate", "string", "对账日期")
+        ):
+            cell.text = value
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "generic-definitions.docx"
+            document.save(path)
+            evidence = load_document_evidence(path)
+
+        definitions = _shared_payload_definitions(evidence, {})
+        self.assertEqual({"ReqCodeInfo", "ReqCheck"}, set(definitions))
+        self.assertEqual(
+            {"ReqCodeInfo", "ReqCheck"}, _shared_definition_codes(definitions, [])
+        )
+
+
+class TransactionArbitrationTests(unittest.TestCase):
+    def test_arbitration_is_off_by_default(self) -> None:
+        fake = RoutedFakeLLM()
+
+        artifact = extract_document_to_ir(DOCUMENT, llm_callable=fake)
+
+        self.assertFalse(artifact["transactionArbitration"]["enabled"])
+        self.assertEqual("disabled", artifact["transactionArbitration"]["status"])
+        self.assertEqual(
+            ["TX_A"],
+            [
+                item["transactionCode"]
+                for item in artifact["partialIr"]["transactions"]
+            ],
+        )
+        self.assertNotIn(
+            "transactions:arbitration",
+            [trace["taskId"] for trace in artifact["taskTraces"]],
+        )
+
+    def test_model_can_veto_phantom_transaction(self) -> None:
+        evidence = load_document_evidence(DOCUMENT)
+        transactions = [
+            {"transactionCode": "TX_A", "transactionName": "示例信息查询"},
+            {"transactionCode": "PHANTOM", "transactionName": "公共数据包"},
+        ]
+        decisions = {
+            "decisions": [
+                {
+                    "transactionCode": "PHANTOM",
+                    "keep": False,
+                    "kind": "SHARED_PAYLOAD",
+                    "reason": "5.2 公共数据包",
+                }
+            ]
+        }
+
+        kept, audit = _arbitrate_transactions(
+            transactions, evidence, lambda _messages: decisions
+        )
+
+        self.assertEqual(["TX_A"], [item["transactionCode"] for item in kept])
+        self.assertEqual("ok", audit["status"])
+        self.assertEqual(["PHANTOM"], audit["droppedCodes"])
+
+    def test_arbitration_failure_keeps_rule_result(self) -> None:
+        evidence = load_document_evidence(DOCUMENT)
+        transactions = [
+            {"transactionCode": "TX_A", "transactionName": "示例信息查询"},
+            {"transactionCode": "PHANTOM", "transactionName": "公共数据包"},
+        ]
+
+        def failing(_messages):
+            raise RuntimeError("裁决服务不可用")
+
+        kept, audit = _arbitrate_transactions(transactions, evidence, failing)
+
+        self.assertEqual(
+            ["TX_A", "PHANTOM"],
+            [item["transactionCode"] for item in kept],
+        )
+        self.assertEqual("error", audit["status"])
+
+    def test_arbitration_records_trace_when_enabled(self) -> None:
+        class ArbitratingFake(RoutedFakeLLM):
+            def __call__(self, messages):
+                if "[IR_NARROW_TASK:" not in messages[0]["content"]:
+                    return {
+                        "decisions": [
+                            {
+                                "transactionCode": "TX_A",
+                                "keep": False,
+                                "kind": "NOT_TRANSACTION",
+                                "reason": "示例章节",
+                            }
+                        ]
+                    }
+                return super().__call__(messages)
+
+        artifact = extract_document_to_ir(
+            DOCUMENT,
+            llm_callable=ArbitratingFake(),
+            arbitrate_transactions=True,
+        )
+
+        self.assertTrue(artifact["transactionArbitration"]["enabled"])
+        self.assertEqual("ok", artifact["transactionArbitration"]["status"])
+        self.assertEqual(
+            ["TX_A"], artifact["transactionArbitration"]["droppedCodes"]
+        )
+        self.assertEqual([], artifact["partialIr"]["transactions"])
+        self.assertIn(
+            "transactions:arbitration",
+            [trace["taskId"] for trace in artifact["taskTraces"]],
+        )
+
+
+class SharedPayloadMergeTests(unittest.TestCase):
+    def test_existing_field_absorbs_missing_metadata(self) -> None:
+        field_tables = {
+            "TX": {
+                "transactionCode": "TX",
+                "requestFields": [
+                    {
+                        "name": "ReqCode",
+                        "description": "请求码",
+                        "type": {"documentType": "Char(2)"},
+                        "required": True,
+                    }
+                ],
+                "responseFields": [],
+            }
+        }
+        definitions = {
+            "ReqCodeInfo": {
+                "section": "5.6.2",
+                "fields": [
+                    {
+                        "name": "ReqCode",
+                        "description": "请求码",
+                        "type": {"documentType": "Char(2)"},
+                        "required": True,
+                        "note": "0-失败；1-成功",
+                        "requiredWhen": "每笔必填",
+                    }
+                ],
+            }
+        }
+
+        _apply_reference_fields(
+            field_tables,
+            [("TX", "request", "ReqCodeInfo")],
+            definitions,
+            {},
+        )
+
+        fields = field_tables["TX"]["requestFields"]
+        self.assertEqual(1, len(fields))
+        self.assertEqual("0-失败；1-成功", fields[0]["note"])
+        self.assertEqual("每笔必填", fields[0]["requiredWhen"])
+
+    def test_duplicate_fields_are_merged_not_repeated(self) -> None:
+        field_tables = {
+            "TX": {
+                "transactionCode": "TX",
+                "requestFields": [
+                    {
+                        "name": "AcctNo",
+                        "description": "账号",
+                        "type": {"documentType": "Char(32)"},
+                        "required": True,
+                    },
+                    {
+                        "name": "AcctNo",
+                        "description": "账号",
+                        "type": {"documentType": "Char(32)"},
+                        "required": True,
+                        "note": "账户账号",
+                    },
+                ],
+                "responseFields": [],
+            }
+        }
+
+        _apply_reference_fields(field_tables, [], {}, {})
+
+        fields = field_tables["TX"]["requestFields"]
+        self.assertEqual(1, len(fields))
+        self.assertEqual("账户账号", fields[0]["note"])
+
+    def test_nested_shared_children_are_merged_by_name(self) -> None:
+        field_tables = {
+            "TX": {
+                "transactionCode": "TX",
+                "requestFields": [
+                    {
+                        "name": "Detail",
+                        "description": "明细",
+                        "type": {"documentType": "Object", "targetType": "OBJECT"},
+                        "required": True,
+                        "subFields": [
+                            {
+                                "name": "Amount",
+                                "description": "金额",
+                                "type": {"documentType": "Number"},
+                                "required": True,
+                            }
+                        ],
+                    }
+                ],
+                "responseFields": [],
+            }
+        }
+        definitions = {
+            "DetailInfo": {
+                "section": "5.6.3",
+                "fields": [
+                    {
+                        "name": "Detail",
+                        "description": "明细",
+                        "type": {"documentType": "Object"},
+                        "required": True,
+                        "subFields": [
+                            {
+                                "name": "Amount",
+                                "description": "金额",
+                                "type": {"documentType": "Number"},
+                                "required": True,
+                                "note": "两位小数",
+                            },
+                            {
+                                "name": "Currency",
+                                "description": "币种",
+                                "type": {"documentType": "Char(3)"},
+                                "required": False,
+                            },
+                        ],
+                    }
+                ],
+            }
+        }
+
+        _apply_reference_fields(
+            field_tables,
+            [("TX", "request", "DetailInfo")],
+            definitions,
+            {},
+        )
+
+        parent = field_tables["TX"]["requestFields"][0]
+        children = {child["name"]: child for child in parent["subFields"]}
+        self.assertEqual({"Amount", "Currency"}, set(children))
+        self.assertEqual("两位小数", children["Amount"]["note"])
+
+
+class FieldErrorPendingTests(unittest.TestCase):
+    def test_field_errors_map_to_exact_confirmation_paths(self) -> None:
+        errors = [
+            "[0].requestFields[2].name: '' is too short",
+            "[0].requestFields[2].type.documentType: 'x' is not one of ['String']",
+            "[0].responseFields[0].required: None is not of type 'boolean'",
+            "字段 Foo 未在文档中找到证据",
+        ]
+
+        pending = _field_error_pendings(errors, "2132")
+        reasons = {item.path: item.reason for item in pending}
+
+        self.assertEqual(3, len(pending))
+        self.assertIn(
+            "is too short", reasons["$.fieldTables[2132].requestFields[2]"]
+        )
+        self.assertIn(
+            "None is not of type 'boolean'",
+            reasons["$.fieldTables[2132].responseFields[0]"],
+        )
+        self.assertIn(
+            "字段 Foo 未在文档中找到证据", reasons["$.fieldTables[2132]"]
+        )
+        for item in pending:
+            self.assertEqual("fieldTables:2132", item.task_id)
+
+
+class ReconciliationTests(unittest.TestCase):
+    def _evidence(self, samples: list[dict[str, Any]]) -> Any:
+        return replace(load_document_evidence(DOCUMENT), samples=samples)
+
+    def _field(self, name: str, **extra) -> dict[str, Any]:
+        field = {
+            "name": name,
+            "description": name,
+            "type": {"documentType": "Char(8)"},
+            "required": True,
+        }
+        field.update(extra)
+        return field
+
+    def test_sample_field_missing_from_table_is_reported(self) -> None:
+        evidence = self._evidence(
+            [
+                {
+                    "interfaceCode": "TX_A",
+                    "direction": "request",
+                    "data": {"knownField": "1", "ghostField": "2"},
+                }
+            ]
+        )
+        table = {
+            "transactionCode": "TX_A",
+            "requestFields": [self._field("knownField")],
+            "responseFields": [],
+        }
+
+        audit = _reconcile_field_tables([table], [], evidence)
+
+        kinds = {(issue["kind"], issue["field"]) for issue in audit["issues"]}
+        self.assertIn(("SAMPLE_FIELD_MISSING_IN_TABLE", "ghostField"), kinds)
+        self.assertNotIn(("SAMPLE_FIELD_MISSING_IN_TABLE", "knownField"), kinds)
+        self.assertEqual(audit["issueCount"], len(audit["issues"]))
+
+    def test_sample_value_checks_enum_and_length(self) -> None:
+        evidence = self._evidence(
+            [
+                {
+                    "interfaceCode": "TX_A",
+                    "direction": "request",
+                    "data": {"Status": "9", "Name": "ABCDEF"},
+                }
+            ]
+        )
+        table = {
+            "transactionCode": "TX_A",
+            "requestFields": [
+                self._field(
+                    "Status",
+                    enumValues=[
+                        {"code": "0", "meaning": "否"},
+                        {"code": "1", "meaning": "是"},
+                    ],
+                    type={"documentType": "Char(1)", "length": 1},
+                ),
+                self._field(
+                    "Name", type={"documentType": "Char(4)", "length": 4}
+                ),
+            ],
+            "responseFields": [],
+        }
+
+        audit = _reconcile_field_tables([table], [], evidence)
+
+        kinds = {(issue["kind"], issue["field"]) for issue in audit["issues"]}
+        self.assertIn(("SAMPLE_VALUE_OUTSIDE_ENUM", "Status"), kinds)
+        self.assertIn(("SAMPLE_VALUE_TOO_LONG", "Name"), kinds)
+
+    def test_code_dimension_and_enum_consistency_are_checked(self) -> None:
+        table = {
+            "transactionCode": "TX_A",
+            "requestFields": [
+                self._field("PayType", codeDimension="支付类型码"),
+                self._field(
+                    "TradeType",
+                    codeDimension="交易类型码",
+                    enumValues=[
+                        {"code": "01", "meaning": "转账"},
+                        {"code": "03", "meaning": "其他"},
+                    ],
+                ),
+            ],
+            "responseFields": [],
+        }
+        code_tables = [
+            {
+                "dimensionName": "交易类型码",
+                "values": [
+                    {"code": "01", "meaning": "转账"},
+                    {"code": "02", "meaning": "现金"},
+                ],
+            }
+        ]
+
+        audit = _reconcile_field_tables([table], code_tables, self._evidence([]))
+
+        kinds = {(issue["kind"], issue["field"]) for issue in audit["issues"]}
+        self.assertIn(("CODE_DIMENSION_UNRESOLVED", "PayType"), kinds)
+        self.assertIn(("ENUM_CODE_TABLE_MISMATCH", "TradeType"), kinds)
+
+
+class FieldSemanticsTests(unittest.TestCase):
+    def _table(self, note: str, **extra) -> dict:
+        field = {
+            "name": "ApplyDate",
+            "description": "申请日期",
+            "type": {"documentType": "Char(8)", "targetType": "STRING"},
+            "required": True,
+            "note": note,
+        }
+        field.update(extra)
+        return {
+            "transactionCode": "2132",
+            "requestFields": [field],
+            "responseFields": [],
+        }
+
+    def test_model_fills_missing_semantics_from_note(self) -> None:
+        table = self._table("格式为YYYYMMDD；当交易类型为01时必填")
+
+        audit = _enrich_field_semantics(
+            [table],
+            lambda _messages: {
+                "fields": [
+                    {
+                        "path": "2132.requestFields[0]",
+                        "formatHint": "YYYYMMDD",
+                        "requiredWhen": "当交易类型为01时必填",
+                    }
+                ]
+            },
+        )
+
+        field = table["requestFields"][0]
+        self.assertEqual("YYYYMMDD", field["formatHint"])
+        self.assertEqual("当交易类型为01时必填", field["requiredWhen"])
+        self.assertEqual("ok", audit["status"])
+        self.assertEqual(2, audit["appliedCount"])
+
+    def test_values_not_present_in_note_are_ignored(self) -> None:
+        table = self._table("格式为YYYYMMDD")
+
+        audit = _enrich_field_semantics(
+            [table],
+            lambda _messages: {
+                "fields": [
+                    {
+                        "path": "2132.requestFields[0]",
+                        "requiredWhen": "当交易类型为01时必填",
+                        "enumValues": [
+                            {"code": "01", "meaning": "转账"},
+                            {"code": "02", "meaning": "现金"},
+                        ],
+                    }
+                ]
+            },
+        )
+
+        field = table["requestFields"][0]
+        self.assertNotIn("requiredWhen", field)
+        self.assertNotIn("enumValues", field)
+        self.assertEqual(0, audit["appliedCount"])
+
+    def test_rule_derived_keys_are_never_overwritten(self) -> None:
+        table = self._table("格式为YYYYMMDD", formatHint="YYYYMMDD")
+
+        _enrich_field_semantics(
+            [table],
+            lambda _messages: {
+                "fields": [
+                    {
+                        "path": "2132.requestFields[0]",
+                        "formatHint": "YYYYMMDD",
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual("YYYYMMDD", table["requestFields"][0]["formatHint"])
+
+    def test_switch_off_skips_model_call(self) -> None:
+        table = self._table("格式为YYYYMMDD")
+        calls: list[Any] = []
+
+        with patch.dict("os.environ", {"IR_FIELD_SEMANTICS": "off"}, clear=True):
+            audit = _enrich_field_semantics(
+                [table], lambda messages: calls.append(messages) or {"fields": []}
+            )
+
+        self.assertFalse(audit["enabled"])
+        self.assertEqual([], calls)
+
+
+class PromptAndStatisticsTests(unittest.TestCase):
+    def test_artifact_records_prompt_version_and_task_statistics(self) -> None:
+        fake = RoutedFakeLLM()
+
+        artifact = extract_document_to_ir(DOCUMENT, llm_callable=fake)
+
+        self.assertEqual(PROMPT_VERSION, artifact["promptVersion"])
+        self.assertIn(
+            f"[IR_PROMPT_VERSION:{PROMPT_VERSION}]",
+            fake.messages[0][0]["content"],
+        )
+        stats = artifact["extractionStats"]
+        self.assertEqual(PROMPT_VERSION, stats["promptVersion"])
+        self.assertGreater(stats["totalAttempts"], 0)
+        self.assertGreaterEqual(stats["successRate"], 0.0)
+        self.assertLessEqual(stats["successRate"], 1.0)
+        self.assertGreaterEqual(stats["retryRate"], 0.0)
+        self.assertLessEqual(stats["retryRate"], 1.0)
 
 
 if __name__ == "__main__":

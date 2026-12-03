@@ -21,6 +21,6 @@ public class ${entry_class} {
 
 ${method_annotations}
     public ${response_class} ${api_method}(${parameter_annotations}${request_class} request) {
-        return interact.${api_method}(request);
+${request_validation}        return interact.${api_method}(request);
     }
 }

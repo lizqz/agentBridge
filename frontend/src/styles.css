@@ -3374,6 +3374,25 @@ a.secondary-button:active {
   min-height: 14px;
 }
 
+.field-generation-hints {
+  width: 100%;
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.field-generation-hints > span {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
 .field-record .remove-field {
   width: 14px;
   height: 14px;

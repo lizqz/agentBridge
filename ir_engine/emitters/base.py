@@ -52,6 +52,8 @@ class EmitterProfile:
     name: str = "plain-java"
     #: Sub-directory under ir_engine/templates/ checked before base templates.
     template_subdir: str | None = None
+    #: 父画像模板目录，仅当本画像缺少该模板时兜底使用。
+    template_fallback_subdirs: tuple[str, ...] = ()
     #: Per-kind overrides of template file names (resolved on search path).
     template_overrides: dict[str, str] = field(default_factory=dict)
 

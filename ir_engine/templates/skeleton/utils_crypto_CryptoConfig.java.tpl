@@ -24,26 +24,29 @@ public class CryptoConfig {
         if (primitives == null) {
             throw new IllegalStateException("加密开启时必须注入 CryptoPrimitives");
         }
-        String algorithm = payloadAlgorithm(profile, transactionCode);
+        String algorithm = payloadAlgorithm(profile.cryptoAlgorithm(transactionCode));
         String mode = defaultMode(profile.cryptoMode(transactionCode));
         boolean randomIv = isRandomIv(profile, transactionCode);
         String staticIv = staticIv(profile, mode, randomIv);
         if ("ENVELOPE".equals(family)) {
+            // 信封方案的载荷密钥来自每条报文的会话密钥，基础 suite 不绑定静态密钥。
+            CipherSuite suite = new CipherSuite(
+                    family, algorithm, mode, "", staticIv, randomIv);
             return new EnvelopeCryptoProvider(
-                    primitives, algorithm, mode,
+                    primitives, suite,
                     required(profile.getPeerPublicKey(), "peerPublicKey"),
-                    required(profile.getSelfPrivateKey(), "selfPrivateKey"),
-                    staticIv, randomIv);
+                    required(profile.getSelfPrivateKey(), "selfPrivateKey"));
         }
         if ("STATIC_SM4_ECB".equals(family)) {
-            return new StaticSm4EcbCryptoProvider(
-                    primitives, required(profile.getStaticSm4Key(), "staticSm4Key"));
+            return new StaticSm4EcbCryptoProvider(primitives, new CipherSuite(
+                    family, "SM4", "ECB",
+                    required(profile.getStaticSm4Key(), "staticSm4Key"), null, false));
         }
         if ("SYMMETRIC".equals(family)) {
-            return new SymmetricCryptoProvider(
-                    primitives, algorithm, mode,
+            return new SymmetricCryptoProvider(primitives, new CipherSuite(
+                    family, algorithm, mode,
                     required(keyFor(profile, algorithm), "keyFor(" + algorithm + ")"),
-                    staticIv, randomIv);
+                    staticIv, randomIv));
         }
         throw new IllegalArgumentException("交易未配置解密方案: " + transactionCode);
     }
@@ -66,20 +69,21 @@ public class CryptoConfig {
         if ("SYMMETRIC".equals(upper)) {
             return "SYMMETRIC";
         }
-        return upper;
+        throw new IllegalArgumentException("未知加解密方案: " + scheme);
     }
 
     /** IR 的 TRIPLE_DES 归一为 JCE 算法名 DESede；缺省（NONE/空）按 SM4。 */
-    private String payloadAlgorithm(RegionProfile profile, String transactionCode) {
-        String algorithm = profile.cryptoAlgorithm(transactionCode);
+    private String payloadAlgorithm(String algorithm) {
         if (CommonUtil.isBlank(algorithm) || "NONE".equalsIgnoreCase(algorithm)) {
             return "SM4";
         }
         if ("TRIPLE_DES".equalsIgnoreCase(algorithm) || "DESEDE".equalsIgnoreCase(algorithm)) {
             return "DESede";
         }
-        return "AES".equalsIgnoreCase(algorithm)
-                ? "AES" : "SM4".equalsIgnoreCase(algorithm) ? "SM4" : algorithm;
+        if ("AES".equalsIgnoreCase(algorithm) || "SM4".equalsIgnoreCase(algorithm)) {
+            return algorithm.toUpperCase();
+        }
+        throw new IllegalArgumentException("不支持的载荷算法: " + algorithm);
     }
 
     private String keyFor(RegionProfile profile, String algorithm) {

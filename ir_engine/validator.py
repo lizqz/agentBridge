@@ -573,6 +573,9 @@ def check_key_literals(project_dir: Path) -> dict[str, Any]:
             continue
         if "/src/" not in path.as_posix():
             continue
+        # 生成器自带的自检类使用公开测试向量（SM4/AES 国标向量），不是业务密钥。
+        if _is_self_test_asset(path, project_dir):
+            continue
         scanned.append(path)
         source = path.read_text(encoding="utf-8", errors="replace")
         relative = str(path.relative_to(project_dir))
@@ -1460,8 +1463,11 @@ def check_ir_landing(
     minimal_skeleton = (
         profile_name == "hades" and not skeleton.requires_full_skeleton(ir)
     )
-    request_base_name = "CommRequest" if minimal_skeleton else "BaseRequest"
-    response_base_name = "CommResponse" if minimal_skeleton else "BaseResponse"
+    # hades 画像无论骨架是否完整都使用 Comm* 作为公共基类；
+    # spring-boot / plain-java 画像使用 Base*。
+    hades_profile = profile_name == "hades"
+    request_base_name = "CommRequest" if hades_profile else "BaseRequest"
+    response_base_name = "CommResponse" if hades_profile else "BaseResponse"
 
     envelope_head_names = {
         f"in/base/{request_base_name}.java": _envelope_head_field_names(
@@ -1609,10 +1615,11 @@ def check_ir_landing(
         impl_root / "utils/XmlMessageCodec.java",
         impl_root / "utils/XmlUtil.java",
         impl_root / "utils/crypto/CipherResult.java",
-        impl_root / "utils/crypto/CryptoBoundary.java",
+        impl_root / "utils/crypto/CipherSuite.java",
         impl_root / "utils/crypto/CryptoConfig.java",
         impl_root / "utils/crypto/CryptoPrimitives.java",
         impl_root / "utils/crypto/CryptoProvider.java",
+        impl_root / "utils/crypto/CryptoTransport.java",
         impl_root / "utils/crypto/EnvelopeCryptoProvider.java",
         impl_root / "utils/crypto/GeneratedCryptoPrimitives.java",
         impl_root / "utils/crypto/NoopCryptoProvider.java",
@@ -1699,6 +1706,9 @@ def check_ir_landing(
                 )
         expected_files.add(impl_root / "web" / "GlobalExceptionHandler.java")
         expected_files.add(impl_root / "utils" / "SensitiveLog.java")
+        if profile_name == "spring-boot" and skeleton.has_any_crypto(ir):
+            # HTTP 加解密由传输层 Advice 承担，控制器只处理明文。
+            expected_files.add(impl_root / "web" / "CryptoMessageAdvice.java")
         if any(
             str(field.get("name") or "").casefold() == "token"
             for table in ir["fieldTables"]
@@ -1762,8 +1772,6 @@ def check_ir_landing(
                 impl_root / Path(*relative.split("/"))
                 for relative in skeleton.CRYPTO_PROVIDER_PATHS
             }
-        if skeleton.has_static_sm4(ir):
-            expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
         if not skeleton.has_persistence(ir):
             expected_files -= {
                 db_root / Path(*relative.split("/"))

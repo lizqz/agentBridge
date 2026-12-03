@@ -16,7 +16,8 @@ from docx.text.paragraph import Paragraph
 
 DocxInput = Union[str, Path, bytes]
 HeaderMapper = Callable[
-    [Sequence[str], Sequence[Sequence[str]]], Optional[List[str]]
+    [Sequence[str], Sequence[Sequence[str]], Optional[Dict[str, str]]],
+    Optional[List[str]],
 ]
 FIELD_TABLE = "field_definition"
 CODE_TABLE = "code_value"
@@ -726,9 +727,25 @@ _GENERIC_HEADING_CODE_TOKENS = frozenset(
     }
 )
 
+#: 章节标题出现这些词时，括号里的标识描述的是共享数据包或说明对象，不是交易码。
+#: 例如“·5.6.2 一般性请求数据（ReqCodeInfo）”“·5.6.4 对账请求数据（ReqCheck）”。
+GENERIC_DEFINITION_MARKERS = (
+    "一般性",
+    "通用",
+    "公共",
+    "约定",
+    "数据字典",
+    "示例",
+    "附录",
+)
 
-def _single_identifier_code(value: str) -> Optional[str]:
+
+def _single_identifier_code(
+    value: str, heading: str = ""
+) -> Optional[str]:
     """Accept a single parenthesized identifier heading such as （ReqCheck）."""
+    if any(marker in heading for marker in GENERIC_DEFINITION_MARKERS):
+        return None
     compact = _clean_text(value)
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{2,31}", compact):
         return None
@@ -757,7 +774,7 @@ def _transaction_code_from_text(
                 or any(marker in text for marker in _NUMERIC_CODE_HEADING_MARKERS)
             ):
                 return candidate
-            single = _single_identifier_code(trailing.group(1))
+            single = _single_identifier_code(trailing.group(1), text)
             if single:
                 return single
         legacy = _unique_transaction_match(_ZJSZ_TRANSACTION_RE, text)
@@ -1051,7 +1068,9 @@ def _content_normalized_headers(
 
 
 def _table_values(
-    table: Table, header_mapper: Optional[HeaderMapper] = None
+    table: Table,
+    header_mapper: Optional[HeaderMapper] = None,
+    context: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[str], List[List[str]]]:
     if not table.rows:
         return [], []
@@ -1076,7 +1095,7 @@ def _table_values(
         if normalized is not None:
             headers = normalized
         elif header_mapper is not None:
-            mapped = header_mapper(headers, rows)
+            mapped = header_mapper(headers, rows, context)
             if mapped and classify_table(mapped) == FIELD_TABLE:
                 headers = list(mapped)
     kind = classify_table(headers)
@@ -1556,7 +1575,14 @@ def parse_docx(
                 last_field_table = None
                 table_index += 1
                 continue
-            headers, rows = _table_values(block, header_mapper)
+            headers, rows = _table_values(
+                block,
+                header_mapper,
+                {
+                    "title": current_section or f"表格 {table_index}",
+                    "heading": current_section,
+                },
+            )
             kind = classify_table(headers)
             if (
                 raw_values

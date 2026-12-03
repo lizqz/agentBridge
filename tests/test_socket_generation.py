@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ir_engine.generator import generate_project
+from ir_engine.generator import emit_project, generate_project, scaffold_project
+from ir_engine.selftest import run_self_test
 from ir_engine.validator import validate_project
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +88,97 @@ class SocketGenerationTests(unittest.TestCase):
         self.assertTrue(
             report["passed"],
             json.dumps(report, ensure_ascii=False, indent=2),
+        )
+
+
+    def test_hades_ir_with_socket_uses_constructor_injected_entry(self) -> None:
+        """hades + SOCKET：入口改为构造器注入，与 socket 注册代码的 new(...) 签名一致。"""
+        ir = self._socket_ir()
+        ir["generationDecisions"]["emitterProfile"] = "hades"
+        ir_path = self.path / "hades-socket-ir.json"
+        ir_path.write_text(
+            json.dumps(ir, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        project = self.path / "hades-socket-project"
+
+        manifest = generate_project(ir_path, project)
+
+        # SOCKET 不再触发画像回退：仍是 hades，来源取 IR 决策。
+        self.assertEqual(manifest["emitterProfile"], "hades")
+        self.assertEqual(manifest["profileSource"], "ir")
+        self.assertNotIn("profileFallback", manifest)
+
+        scaffold = json.loads(
+            (project / "scaffold-manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(scaffold["emitterProfile"], "hades")
+        self.assertEqual(scaffold["profileSource"], "ir")
+
+        impl = (
+            project
+            / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
+        )
+        handler = (impl / "socket/ExampleQuerySocketHandler.java").read_text(
+            encoding="utf-8"
+        )
+        # hades 入口用构造器注入，socket 注册代码可以按同一签名 new 出来。
+        self.assertIn(
+            "public ExampleQuerySocketHandler(ExampleQueryInteractImpl interact)",
+            handler,
+        )
+        self.assertIn("this.interact = interact;", handler)
+        self.assertNotIn("@Autowired", handler)
+        socket_construct = (impl / "config/SocketConstruct.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "new ExampleQuerySocketHandler(\n"
+            "                applicationContext.getBean(ExampleQueryInteractImpl.class))",
+            socket_construct,
+        )
+        # hades 画像仍应保留 Comm* 基类。
+        request_dto = next(project.rglob("ExampleQueryRequest.java")).read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("extends CommRequest", request_dto)
+
+        report = validate_project(ir_path, project)
+        # hades 依赖只在公司内网仓库，离线环境会跳过 Maven 编译；关键是不能有失败项。
+        self.assertEqual(
+            [item for item in report["checks"] if item["status"] == "failed"],
+            [],
+            json.dumps(report, ensure_ascii=False, indent=2),
+        )
+        compile_check = next(
+            item for item in report["checks"] if item["id"] == "compile"
+        )
+        self.assertIn(compile_check["status"], {"passed", "skipped"})
+
+        result = run_self_test(project, ir, "hades")
+        if result.get("executed"):
+            failed = [
+                case for case in result.get("cases", [])
+                if case.get("result") != "PASS"
+            ]
+            self.assertEqual(
+                failed, [], json.dumps(result, ensure_ascii=False, indent=2)
+            )
+
+        # 显式 --profile hades 同样生成 hades 工程，scaffold/emit 结论一致。
+        overridden = self.path / "hades-explicit-project"
+        scaffold_project(ir_path, overridden, profile="hades")
+        emit_project(ir_path, overridden, profile="hades")
+        emitted = json.loads(
+            (overridden / "generation-manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(emitted["emitterProfile"], "hades")
+        self.assertEqual(emitted["profileSource"], "cli")
+        self.assertEqual(
+            json.loads(
+                (overridden / "scaffold-manifest.json").read_text(encoding="utf-8")
+            )["emitterProfile"],
+            "hades",
         )
 
 

@@ -275,8 +275,8 @@ def render_test_report(
     ]
     if skeleton.has_binary_frame(ir):
         lines.append(
-            "- 定长帧的 `DataSize`/`EndSign` 目前只写入不强制校验，"
-            "相关异常由银行侧或联调阶段验证。"
+            "- 定长帧的 `EndSign` 已按 IR 常量强制校验；`DataSize` 仍只写入不校验，"
+            "由银行侧或联调阶段验证。"
         )
     lines += [
         "",

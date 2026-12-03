@@ -51,6 +51,7 @@ class TemplateEngine:
         *,
         override_dirs: Iterable[Path] = (),
         profile_subdir: str | None = None,
+        fallback_subdirs: Iterable[str] = (),
         base_dir: Path | None = None,
     ) -> None:
         self.base_dir = (base_dir or BUILTIN_TEMPLATE_DIR).resolve()
@@ -60,12 +61,17 @@ class TemplateEngine:
         self.profile_dir = (
             (self.base_dir / profile_subdir).resolve() if profile_subdir else None
         )
+        #: 派生画像可复用父画像目录下的模板（例如 hades 复用 spring-boot 的公共设施模板）。
+        self.fallback_dirs = tuple(
+            (self.base_dir / name).resolve() for name in fallback_subdirs
+        )
 
     @property
     def search_dirs(self) -> tuple[Path, ...]:
         dirs = self.override_dirs
         if self.profile_dir is not None:
             dirs = dirs + (self.profile_dir,)
+        dirs = dirs + self.fallback_dirs
         return dirs + (self.base_dir,)
 
     def resolve(self, template_name: str) -> Path:

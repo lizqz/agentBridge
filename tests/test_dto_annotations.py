@@ -31,7 +31,7 @@ def nested_request_ir() -> dict:
     return ir
 
 
-class DtoAnnotationTests(unittest.TestCase):
+class _DtoTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(prefix="dto-annotations-")
         self.root = Path(self.temp_dir.name)
@@ -58,6 +58,8 @@ class DtoAnnotationTests(unittest.TestCase):
     def read_all(self, files: list[Path]) -> str:
         return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
+
+class DtoAnnotationTests(_DtoTestBase):
     def test_xml_dtos_use_jackson_xml_annotations(self) -> None:
         ir = nested_request_ir()
         self.set_formats(ir, "XML")
@@ -205,3 +207,99 @@ class DtoAnnotationTests(unittest.TestCase):
             ),
             "JSON",
         )
+
+
+def constraint_ir() -> dict:
+    """构造带定长、枚举、格式、默认值与条件必填的请求字段。"""
+    ir = json.loads(EXAMPLE_IR.read_text(encoding="utf-8"))
+    ir["fieldTables"][0]["requestFields"][:0] = [
+        {
+            "name": "TransType",
+            "description": "交易类型",
+            "type": {"documentType": "Char(2)", "targetType": "STRING", "length": 2},
+            "required": True,
+            "enumValues": [
+                {"code": "01", "meaning": "转账"},
+                {"code": "02", "meaning": "查询"},
+            ],
+        },
+        {
+            "name": "SendDate",
+            "description": "发送日期",
+            "type": {"documentType": "Char(8)", "targetType": "STRING", "length": 8},
+            "required": True,
+            "formatHint": "yyyyMMdd",
+            "note": "定长，右补空格",
+        },
+        {
+            "name": "PayAmt",
+            "description": "金额",
+            "type": {
+                "documentType": "DECIMAL(16,2)",
+                "targetType": "DECIMAL",
+                "length": 16,
+                "precision": 16,
+                "scale": 2,
+            },
+            "required": False,
+            "note": "默认值：0.00",
+        },
+        {
+            "name": "Memo",
+            "description": "备注",
+            "type": {"documentType": "Char(60)", "targetType": "STRING", "length": 60},
+            "required": False,
+            "requiredWhen": "当交易类型为01时必填",
+        },
+        {
+            "name": "Extra",
+            "description": "补充说明",
+            "type": {"documentType": "Char(60)", "targetType": "STRING", "length": 60},
+            "required": False,
+            "requiredWhen": "当不存在的字段为XX时必填",
+        },
+    ]
+    return ir
+
+
+class DtoConstraintTests(_DtoTestBase):
+    def request_source(self, ir: dict) -> str:
+        project = self.generate(ir)
+        return self.read_all(self.dto_files(project, "in"))
+
+    def test_fixed_length_uses_min_max_and_padding(self) -> None:
+        source = self.request_source(constraint_ir())
+        self.assertIn("@Size(min = 8, max = 8)", source)
+        self.assertIn("CommonUtil.padRight(SendDate, 8)", source)
+        self.assertIn("import", source)
+        self.assertIn(".utils.CommonUtil;", source)
+
+    def test_inline_enum_becomes_pattern_and_javadoc(self) -> None:
+        source = self.request_source(constraint_ir())
+        self.assertIn('@Pattern(regexp = "^(?:01|02)$")', source)
+        self.assertIn("可选值: 01-转账；02-查询", source)
+
+    def test_format_hint_becomes_pattern(self) -> None:
+        source = self.request_source(constraint_ir())
+        self.assertIn('@Pattern(regexp = "^\\\\d{4}\\\\d{2}\\\\d{2}$")', source)
+
+    def test_constant_default_value_is_initialized(self) -> None:
+        source = self.request_source(constraint_ir())
+        self.assertIn('private BigDecimal PayAmt = new BigDecimal("0.00");', source)
+
+    def test_conditional_required_generates_runtime_validation(self) -> None:
+        project = self.generate(constraint_ir())
+        request_source = self.read_all(self.dto_files(project, "in"))
+        self.assertIn("条件必填: 当交易类型为01时必填", request_source)
+        self.assertIn("public void validate() {", request_source)
+        self.assertIn(
+            'if ("01".equals(this.TransType) && '
+            "(this.Memo == null || this.Memo.isEmpty())) {",
+            request_source,
+        )
+        self.assertIn("TODO 条件必填规则未能自动解析", request_source)
+        entry_source = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in project.rglob("src/main/java/**/controller/*.java")
+        )
+        self.assertIn("request.validate();", entry_source)

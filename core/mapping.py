@@ -18,6 +18,9 @@ from .llm import (
 
 AlignmentItem = Dict[str, Any]
 
+#: 码值映射提示词版本号，写入产物便于回溯“哪版提示词产出了这份结果”。
+MAPPING_PROMPT_VERSION = "2026-12-03.1"
+
 
 def _normalize_items(value: InputData, label: str) -> List[Dict[str, str]]:
     loaded = load_json_data(value)
@@ -84,7 +87,7 @@ def _build_messages(
 2. 目标码必须按当前目标子集中给出的名称解释。如果 code 是“业务子集+码”的复合键，不得混入其他子集中的同码含义。
 3. 只有语义确实对应才匹配；没有对应项或拿不准时 matched_code 必须为 null，禁止硬配，reason 需明确标注“无对应”。
 4. confidence 是 0 到 1 的数字；reason 用简洁中文说明名称语义依据或无法匹配的原因。
-5. 只能返回一个 JSON 数组，不要 Markdown，不要解释。
+5. 只能返回一个 JSON 对象，顶层结构必须是 {"results": [...]}，不要 Markdown，不要解释。
    每项严格包含：src_code、src_name、matched_code、confidence、reason。
 6. src_code 和 src_name 必须原样返回，且每个源项恰好返回一次。"""
     user_prompt = "请完成以下映射任务：\n" + json.dumps(
@@ -120,7 +123,9 @@ def _normalize_results(
 ) -> Tuple[List[AlignmentItem], List[str]]:
     returned = _result_array(data)
     if returned is None:
-        return [], ["模型 JSON 顶层不是数组"]
+        return [], [
+            '模型 JSON 顶层必须是 {"results": [...]}（兼容旧的裸数组格式）'
+        ]
 
     by_identity: Dict[Tuple[str, str], Dict[str, Any]] = {}
     warnings: List[str] = []
@@ -199,6 +204,7 @@ def align_code_values(
 
     artifact: Dict[str, Any] = {
         "schema_version": 1,
+        "prompt_version": MAPPING_PROMPT_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "model": get_configured_model(),
         "status": "parse_error" if parse_error else "ok",

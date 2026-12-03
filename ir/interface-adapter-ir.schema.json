@@ -227,6 +227,11 @@
           "type": "string",
           "maxLength": 1000
         },
+        "requiredWhen": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "文档给出的条件必填规则原文，如“当交易类型为01时必填”；required 仍表示是否恒为必填。"
+        },
         "encryptedPayload": {
           "type": "boolean",
           "description": "该字段传输时为密文字符串（加密载荷），生成 DTO 时使用 String。"
@@ -237,6 +242,15 @@
         "formatHint": {
           "type": "string",
           "maxLength": 256
+        },
+        "enumValues": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/CodeValue"
+          },
+          "description": "文档备注/描述中内联声明的枚举取值；与 codeTables 中的码值一致时两者并存，供字段级校验和生成侧直接使用。"
         },
         "confidence": {
           "enum": ["HIGH", "MEDIUM", "LOW"],

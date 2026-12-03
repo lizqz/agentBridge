@@ -32,6 +32,7 @@ from ir_engine.common import (
 from ir_engine.managed import end_marker, start_marker
 from ir_engine.rendering import (
     accessor_lines,
+    field_default_literal,
     field_java_type,
     field_javadoc,
     nested_field_definitions,
@@ -743,8 +744,10 @@ def _render_dto(
         )
         imports.update(type_imports)
         name = field["name"]
+        default_literal = field_default_literal(field)
+        initializer = f" = {default_literal}" if default_literal else ""
         declarations.extend(
-            [field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name}{initializer};", ""]
         )
         methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}
@@ -859,8 +862,10 @@ def _render_inner_dto(
         )
         imports.update(type_imports)
         name = field["name"]
+        default_literal = field_default_literal(field)
+        initializer = f" = {default_literal}" if default_literal else ""
         declarations.extend(
-            [field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name}{initializer};", ""]
         )
         methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}

@@ -5,7 +5,6 @@ import ${base_package}.in.${request_class};
 import ${base_package}.out.${response_class};
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 ${extra_imports}
 
 /** ${api_method} 控制器；IR 通讯决策对应的 hades REST 入口。 */
@@ -18,13 +17,17 @@ public class ${entry_class} {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(${entry_class}.class);
 
-    @Autowired
-    private ${interact_class} interact;
+    private final ${interact_class} interact;
+
+    /** 构造器注入：既供 Spring 装配控制器，也让 socket 注册代码可直接 new。 */
+    public ${entry_class}(${interact_class} interact) {
+        this.interact = interact;
+    }
 
 ${method_annotations}
     public ${response_class} ${api_method}(${parameter_annotations}${request_class} request) {
         LOGGER.info("controller input transaction={} request={}", TRANSACTION_CODE, request);
-        ${response_class} response = interact.${api_method}(request);
+${request_validation}        ${response_class} response = interact.${api_method}(request);
         LOGGER.info("controller output transaction={} response={}", TRANSACTION_CODE, response);
         return response;
     }
