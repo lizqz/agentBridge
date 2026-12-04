@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
+from ir_engine import generator
 from ir_engine.templating import TemplateEngine
+
+CRYPTO_VALUES = generator._crypto_skeleton_values(
+    SimpleNamespace(
+        ir={"cryptography": {"policies": [{"schemeId": "ENVELOPE_SM2_SM4"}]}},
+        project={"basePackage": "com.example.gjjadapter"},
+    )
+)
 
 CONTEXT = {
     "package": "com.example.gjjadapter.utils.crypto",
     "base_package": "com.example.gjjadapter",
+    **CRYPTO_VALUES,
 }
 
 
@@ -136,6 +146,7 @@ class CryptoPrimitiveTemplateTests(unittest.TestCase):
                 "base_package": "com.example.gjjadapter",
                 "socket_config_imports_spring": "",
                 "socket_config_beans": "",
+                **CRYPTO_VALUES,
                 "crypto_config_imports_spring": (
                     "import com.example.gjjadapter.utils.crypto.CryptoTransport;\n"
                 ),
@@ -210,6 +221,84 @@ class CryptoPrimitiveTemplateTests(unittest.TestCase):
         self.assertNotIn("decrypt(", text)
         self.assertNotIn("encrypt(", text)
         self.assertNotIn("CryptoTransport", text)
+
+
+class SocketApplicationConstructTemplateTests(unittest.TestCase):
+    """SOCKET 入口下 ApplicationConstruct 的模板渲染回归用例。
+
+    旧用例 ``test_spring_application_construct_wires_crypto_beans`` 直接手工传
+    ``socket_config_beans=""``，绕过了 ``_socket_skeleton_values``，因此没能覆盖
+    「SOCKET + 无加密」时 socket_config_beans 真正含值、且含 ``@Value`` Spring
+    占位符的渲染路径——这正是 ``${crypto_param}`` 泄漏进生成物却没有被 CI 拦截的原因。
+    """
+
+    @staticmethod
+    def _socket_only_ir() -> dict:
+        return {
+            "generationDecisions": {
+                "project": {"basePackage": "com.example.gjjadapter"},
+                "artifactNames": [
+                    {
+                        "transactionCode": "2132",
+                        "classBaseName": "Tx2132",
+                        "requestClassName": "Tx2132Request",
+                        "responseClassName": "Tx2132Response",
+                        "interactClassName": "Tx2132InteractImpl",
+                        "managerClassName": "Tx2132Manager",
+                        "apiMethodName": "tx2132",
+                    }
+                ],
+            },
+            "communications": [
+                {
+                    "communicationId": "TX2132_COMMUNICATION",
+                    "transactionCodes": ["2132"],
+                    "entryType": "SOCKET",
+                    "messageFormat": "XML",
+                    "characterEncoding": "GBK",
+                    "socket": {},
+                }
+            ],
+            "cryptography": {
+                "policies": [{"transactionCode": "2132", "schemeId": "NONE"}]
+            },
+            "messageEnvelopes": [],
+        }
+
+    def test_socket_without_crypto_has_no_template_placeholders(self) -> None:
+        from types import SimpleNamespace
+
+        from ir_engine import generator, skeleton
+
+        ir = self._socket_only_ir()
+        ctx = SimpleNamespace(
+            ir=ir,
+            profile=SimpleNamespace(name="spring-boot"),
+            project=ir["generationDecisions"]["project"],
+        )
+
+        socket_values = generator._socket_skeleton_values(ctx)
+        beans = socket_values["socket_config_beans"]
+        self.assertIn("socketGatewayServer", beans)
+        self.assertNotIn("${crypto_param}", beans)
+        self.assertNotIn("${crypto_arg}", beans)
+
+        values = dict(socket_values)
+        values.update(generator._crypto_skeleton_values(ctx))
+        values["base_package"] = "com.example.gjjadapter"
+        values["package"] = "com.example.gjjadapter.config"
+
+        engine = TemplateEngine(profile_subdir="spring-boot")
+        text = engine.render("skeleton/config_ApplicationConstruct.java.tpl", values)
+
+        self.assertNotIn("${crypto_param}", text)
+        self.assertNotIn("${crypto_arg}", text)
+        # 合法的 Spring 属性占位符必须保留，证明既没泄漏模板变量、也没误删配置键。
+        self.assertIn('@Value("${adapter.socket.node-number:}")', text)
+        # 无加密场景不应注入 CryptoTransport。
+        self.assertNotIn("cryptoTransport", text)
+        # 代码区不得残留任何模板占位符（字符串字面量内的 @Value 会被自动排除）。
+        self.assertEqual(skeleton.scan_template_placeholders(text), [])
 
 
 class CryptoPolicyValidationTests(unittest.TestCase):

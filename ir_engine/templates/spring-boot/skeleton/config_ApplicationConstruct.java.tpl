@@ -3,7 +3,7 @@ package ${package};
 import ${base_package}.config.InMemoryRegionProfileRegistry;
 import ${base_package}.config.RegionProfile;
 import ${base_package}.config.RegionProfileRegistry;
-import ${base_package}.utils.crypto.GeneratedCryptoBootstrap;
+${crypto_bootstrap_import}
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,27 +17,14 @@ public class ApplicationConstruct {
             @Value("$${adapter.region-id:default}") String regionId,
             @Value("$${adapter.charset:UTF-8}") String charset,
             @Value("$${adapter.message-format:JSON}") String messageFormat,
-            @Value("$${adapter.downstream.address:}") String downstreamAddress,
-            @Value("$${adapter.crypto.peer-public-key:}") String peerPublicKey,
-            @Value("$${adapter.crypto.self-private-key:}") String selfPrivateKey,
-            @Value("$${adapter.crypto.static-sm4-key:}") String staticSm4Key,
-            @Value("$${adapter.crypto.aes-key:}") String aesKey,
-            @Value("$${adapter.crypto.des-ede-key:}") String desEdeKey,
-            @Value("$${adapter.crypto.iv:}") String cryptoIv,
-            @Value("$${adapter.encryption-enabled:false}") boolean encryptionEnabled) {
+            @Value("$${adapter.downstream.address:}") String downstreamAddress${crypto_config_params}) {
         RegionProfile profile = new RegionProfile();
         profile.setRegionId(regionId);
         profile.setCharset(charset);
         profile.setMessageFormat(messageFormat);
         profile.setDownstreamAddress(downstreamAddress);
-        profile.setEncryptionEnabled(encryptionEnabled);
-        profile.setPeerPublicKey(peerPublicKey);
-        profile.setSelfPrivateKey(selfPrivateKey);
-        profile.setStaticSm4Key(staticSm4Key);
-        profile.setAesKey(aesKey);
-        profile.setDesEdeKey(desEdeKey);
-        profile.setCryptoIv(cryptoIv);
-        GeneratedCryptoBootstrap.initialize(profile);
+${crypto_profile_setters}
+${crypto_bootstrap_initialize}
         return profile;
     }
 

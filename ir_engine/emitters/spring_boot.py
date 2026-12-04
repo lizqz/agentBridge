@@ -141,15 +141,12 @@ def _application_yaml(ir: dict[str, Any]) -> str:
     message_format = formats[0] if formats else "JSON"
     charset = charsets[0] if charsets else "UTF-8"
     policies = (ir.get("cryptography") or {}).get("policies") or []
-    encryption_enabled = (
-        "true"
-        if any(
-            str(policy.get("schemeId") or "").upper() not in ("", "NONE")
-            for policy in policies
-            if isinstance(policy, dict)
-        )
-        else "false"
+    has_crypto = any(
+        str(policy.get("schemeId") or "").upper() not in ("", "NONE")
+        for policy in policies
+        if isinstance(policy, dict)
     )
+    encryption_enabled = "true" if has_crypto else "false"
     web_type = "none" if has_socket and not has_http else "servlet"
     ciphertext_encodings = [
         policy.get("ciphertextEncoding")
@@ -174,8 +171,11 @@ def _application_yaml(ir: dict[str, Any]) -> str:
         "  region-id: ${ADAPTER_REGION_ID:default}",
         f"  charset: ${{ADAPTER_CHARSET:{charset}}}",
         f"  message-format: {message_format}",
-        f"  encryption-enabled: ${{ADAPTER_CRYPTO_ENABLED:{encryption_enabled}}}",
     ]
+    if has_crypto:
+        lines.append(
+            f"  encryption-enabled: ${{ADAPTER_CRYPTO_ENABLED:{encryption_enabled}}}"
+        )
     lines += _crypto_yaml_lines(policies, ciphertext_encoding)
     if any(
         str(field.get("name") or "").casefold() == "token"

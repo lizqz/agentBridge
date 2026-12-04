@@ -8,7 +8,13 @@ prevents the "generated but unexpected" and "expected but missing" drift.
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+#: 模板占位符形如 ``${interact_class}``，只由小写字母/数字/下划线组成。
+TEMPLATE_PLACEHOLDER_RE = re.compile(r"\$\{[a-z][a-z0-9_]*\}")
+#: Java 字符串字面量（含转义），用于排除 ``@Value("${...}")`` 这类 Spring 属性占位符。
+JAVA_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 #: (template_name, relative_posix_path_within_java_root, package_suffix)
 IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
@@ -362,3 +368,19 @@ def db_java_file_enabled(relative_posix: str, ir: dict[str, Any]) -> bool:
 
 def db_mapper_resource_enabled(ir: dict[str, Any]) -> bool:
     return has_persistence(ir)
+
+
+def scan_template_placeholders(source: str) -> list[tuple[int, str]]:
+    """扫描 Java 源码里残留的模板占位符，返回 ``(行号, 占位符)`` 列表。
+
+    字符串字面量内的 ``${...}`` 是合法的 Spring 属性占位符（如
+    ``@Value("${adapter.socket.node-number:}")``），必须保留，因此先屏蔽字面量
+    再匹配；占位符名限定为 ``[a-z][a-z0-9_]*``，避免把含点号/短横线的配置键
+    当成模板变量。
+    """
+    findings: list[tuple[int, str]] = []
+    for line_number, line in enumerate(source.splitlines(), start=1):
+        masked = JAVA_STRING_LITERAL_RE.sub('""', line)
+        for match in TEMPLATE_PLACEHOLDER_RE.finditer(masked):
+            findings.append((line_number, match.group(0)))
+    return findings

@@ -171,7 +171,7 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             "fieldTables": [],
         }
         rendered = _application_yaml(none_ir)
-        self.assertIn("encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:false}", rendered)
+        self.assertNotIn("encryption-enabled", rendered)
         self.assertNotIn("crypto:", rendered)
 
         envelope_ir = {
@@ -197,6 +197,57 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             "encryption-enabled: ${ADAPTER_CRYPTO_ENABLED:true}",
             _application_yaml(envelope_ir),
         )
+
+    def test_none_crypto_emits_no_crypto_content(self) -> None:
+        from ir_engine.validator import validate_project
+        from ir_pipeline.decision import decide_complete_ir
+
+        ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
+        ir.pop("generationDecisions", None)
+        policy = ir["cryptography"]["policies"][0]
+        policy["schemeId"] = "NONE"
+        policy["algorithms"] = {
+            "keyTransport": "NONE",
+            "payloadCipher": "NONE",
+            "mode": "NONE",
+            "signature": "NONE",
+        }
+        policy["ciphertextEncoding"] = "NONE"
+        policy["keyReferences"] = []
+        policy.pop("sessionKey", None)
+        ir["cryptography"]["policies"] = [policy]
+        decided = decide_complete_ir({"partialIr": ir, "complete": True}).ir
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            ir_path = base / "none-ir.json"
+            ir_path.write_text(
+                json.dumps(decided, ensure_ascii=False), encoding="utf-8"
+            )
+            project = base / "project"
+            generate_project(ir_path, project, profile="spring-boot")
+
+            crypto_paths = [
+                path
+                for path in project.rglob("*")
+                if "crypto" in str(path.relative_to(project)).lower()
+            ]
+            self.assertEqual([], crypto_paths)
+            for path in project.rglob("*"):
+                if path.is_file() and path.suffix in {
+                    ".java",
+                    ".yml",
+                    ".properties",
+                    ".xml",
+                }:
+                    text = path.read_text(encoding="utf-8", errors="ignore").lower()
+                    self.assertNotIn("crypto", text, str(path))
+                    self.assertNotIn("encryption", text, str(path))
+
+            report = validate_project(ir_path, project)
+            self.assertTrue(
+                report["passed"], json.dumps(report, ensure_ascii=False, indent=2)
+            )
 
     def test_crypto_block_matches_region_profile_value_keys(self) -> None:
         from ir_engine.emitters.spring_boot import _application_yaml

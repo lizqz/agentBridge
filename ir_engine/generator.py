@@ -1210,6 +1210,7 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
     module = project["modules"]["impl"]
     base_package = project["basePackage"]
     java_root = ctx.output_dir / module / "src/main/java" / package_path(base_package)
+    skeleton_has_crypto = skeleton.has_any_crypto(ctx.ir)
 
     crypto_constants = (
         "    public static final String GLOBAL_SWITCH_REFERENCE = "
@@ -1252,18 +1253,19 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
             ),
         )
 
-    ctx.writer.write(
-        java_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
-        ctx.engine.render(
-            ctx.profile.template("constants"),
-            {
-                "package": f"{base_package}.utils.crypto",
-                "description": "加解密方案元数据；仅包含 IR 中的配置引用，不包含配置值。",
-                "class_name": "GeneratedCryptoPolicies",
-                "constants": crypto_constants,
-            },
-        ),
-    )
+    if skeleton_has_crypto:
+        ctx.writer.write(
+            java_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
+            ctx.engine.render(
+                ctx.profile.template("constants"),
+                {
+                    "package": f"{base_package}.utils.crypto",
+                    "description": "加解密方案元数据；仅包含 IR 中的配置引用，不包含配置值。",
+                    "class_name": "GeneratedCryptoPolicies",
+                    "constants": crypto_constants,
+                },
+            ),
+        )
 
     # GeneratedCryptoBootstrap: hardcode schemeId -> tx mapping so CryptoConfig.resolve() works.
     bootstrap_registrations: list[str] = []
@@ -1291,7 +1293,7 @@ def _write_metadata_layers(ctx: GenerationContext) -> None:
         )
     if not bootstrap_registrations:
         bootstrap_registrations.append("        // 当前 IR 未配置加解密策略")
-    if not _is_minimal_skeleton(ctx):
+    if skeleton_has_crypto and not _is_minimal_skeleton(ctx):
         ctx.writer.write(
             java_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java",
             ctx.engine.render(
@@ -1420,9 +1422,18 @@ def _write_db_module(ctx: GenerationContext) -> None:
 _APPLICATION_PROPERTIES_CONTENT = """\
 # 通用配置占位。地区差异由配置中心装载为 RegionProfile。
 adapter.profile.source=${ADAPTER_PROFILE_SOURCE:}
-adapter.encryption-enabled=${ADAPTER_CRYPTO_ENABLED:false}
 adapter.socket.enabled=${ADAPTER_SOCKET_ENABLED:false}
 """
+
+_ENCRYPTION_PROPERTY_LINE = "adapter.encryption-enabled=${ADAPTER_CRYPTO_ENABLED:false}"
+
+
+def _application_properties_content(ir: dict[str, Any]) -> str:
+    """无加密工程不输出任何加密配置项。"""
+    lines = _APPLICATION_PROPERTIES_CONTENT.splitlines()
+    if skeleton.has_any_crypto(ir):
+        lines.insert(2, _ENCRYPTION_PROPERTY_LINE)
+    return "\n".join(lines) + "\n"
 
 _LOG4J2_CONTENT = """\
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1697,9 +1708,12 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         f"        profile.setCharset({java_string(charset)});",
         f"        profile.setMessageFormat({java_string(message_format)});",
         '        profile.setDownstreamAddress(System.getProperty("adapter.downstream.address", ""));',
-        "        GeneratedCryptoBootstrap.initialize(profile);",
-        "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);",
     ]
+    if skeleton.has_any_crypto(ctx.ir):
+        base_start_lines.append("        GeneratedCryptoBootstrap.initialize(profile);")
+    base_start_lines.append(
+        "        RegionProfileRegistry registry = new InMemoryRegionProfileRegistry().register(profile);"
+    )
     if communications:
         xml_codec = skeleton.xml_codec_class(ctx.ir, ctx.profile.name)
         has_crypto = skeleton.has_any_crypto(ctx.ir)
@@ -1769,11 +1783,11 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
             RegionProfile profile,
             RegionProfileRegistry registry,
             MessageCodec envelopeCodec,
-            ApplicationContext applicationContext,${crypto_param}
+            ApplicationContext applicationContext,%(crypto_param)s
             @Value("${adapter.socket.node-number:}") String nodeNumber) {
         return new SocketConstruct().gateway(
                 profile.getRegionId(), registry, envelopeCodec,
-                applicationContext, nodeNumber${crypto_arg});
+                applicationContext, nodeNumber%(crypto_arg)s);
     }
 """ % {
             "codec": xml_codec,
@@ -1869,10 +1883,19 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
 
 
 def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
-    """Crypto beans are emitted only when the envelope provider set is generated."""
-    if not skeleton.has_any_crypto(ctx.ir):
-        return {"crypto_config_imports_spring": "", "crypto_config_beans": ""}
+    """Crypto values are emitted only when a non-NONE scheme is declared."""
     base_package = ctx.project["basePackage"]
+    if not skeleton.has_any_crypto(ctx.ir):
+        return {
+            "crypto_config_imports_spring": "",
+            "crypto_config_beans": "",
+            "crypto_bootstrap_import": "",
+            "crypto_bootstrap_initialize": "",
+            "crypto_config_params": "",
+            "crypto_profile_setters": "",
+            "crypto_profile_fields": "",
+            "crypto_profile_methods": "",
+        }
     imports = "\n".join(
         [
             f"import {base_package}.utils.crypto.CryptoConfig;",
@@ -1898,7 +1921,96 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         return new CryptoTransport(cryptoConfig, profile);
     }
 """
-    return {"crypto_config_imports_spring": imports, "crypto_config_beans": beans}
+    config_params = """,
+            @Value("${adapter.crypto.peer-public-key:}") String peerPublicKey,
+            @Value("${adapter.crypto.self-private-key:}") String selfPrivateKey,
+            @Value("${adapter.crypto.static-sm4-key:}") String staticSm4Key,
+            @Value("${adapter.crypto.aes-key:}") String aesKey,
+            @Value("${adapter.crypto.des-ede-key:}") String desEdeKey,
+            @Value("${adapter.crypto.iv:}") String cryptoIv,
+            @Value("${adapter.encryption-enabled:false}") boolean encryptionEnabled"""
+    profile_setters = """        profile.setEncryptionEnabled(encryptionEnabled);
+        profile.setPeerPublicKey(peerPublicKey);
+        profile.setSelfPrivateKey(selfPrivateKey);
+        profile.setStaticSm4Key(staticSm4Key);
+        profile.setAesKey(aesKey);
+        profile.setDesEdeKey(desEdeKey);
+        profile.setCryptoIv(cryptoIv);"""
+    profile_fields = """    private boolean encryptionEnabled;
+    private String peerPublicKey;
+    private String selfPrivateKey;
+    private String staticSm4Key;
+    private String aesKey;
+    private String desEdeKey;
+    private String cryptoIv;
+    private final Map<String, String> cryptoSchemes = new LinkedHashMap<>();
+    private final Map<String, String> cryptoAlgorithms = new LinkedHashMap<>();
+    private final Map<String, String> cryptoModes = new LinkedHashMap<>();
+    private final Map<String, String> cryptoPaddings = new LinkedHashMap<>();
+    private final Map<String, String> cryptoIvPolicies = new LinkedHashMap<>();"""
+    profile_methods = """    public boolean isEncryptionEnabled() { return encryptionEnabled; }
+    public void setEncryptionEnabled(boolean encryptionEnabled) { this.encryptionEnabled = encryptionEnabled; }
+    public String getPeerPublicKey() { return peerPublicKey; }
+    public void setPeerPublicKey(String peerPublicKey) { this.peerPublicKey = peerPublicKey; }
+    public String getSelfPrivateKey() { return selfPrivateKey; }
+    public void setSelfPrivateKey(String selfPrivateKey) { this.selfPrivateKey = selfPrivateKey; }
+    public String getStaticSm4Key() { return staticSm4Key; }
+    public void setStaticSm4Key(String staticSm4Key) { this.staticSm4Key = staticSm4Key; }
+    public String getAesKey() { return aesKey; }
+    public void setAesKey(String aesKey) { this.aesKey = aesKey; }
+    public String getDesEdeKey() { return desEdeKey; }
+    public void setDesEdeKey(String desEdeKey) { this.desEdeKey = desEdeKey; }
+    public String getCryptoIv() { return cryptoIv; }
+    public void setCryptoIv(String cryptoIv) { this.cryptoIv = cryptoIv; }
+
+    public void putCryptoScheme(String transactionCode, String scheme) {
+        cryptoSchemes.put(transactionCode, scheme);
+    }
+
+    public String cryptoScheme(String transactionCode) {
+        return cryptoSchemes.get(transactionCode);
+    }
+
+    public void putCryptoAlgorithm(
+            String transactionCode, String algorithm, String mode, String padding) {
+        cryptoAlgorithms.put(transactionCode, algorithm);
+        cryptoModes.put(transactionCode, mode);
+        cryptoPaddings.put(transactionCode, padding);
+    }
+
+    public String cryptoAlgorithm(String transactionCode) {
+        return cryptoAlgorithms.get(transactionCode);
+    }
+
+    public String cryptoMode(String transactionCode) {
+        return cryptoModes.get(transactionCode);
+    }
+
+    public String cryptoPadding(String transactionCode) {
+        return cryptoPaddings.get(transactionCode);
+    }
+
+    public void putCryptoIvPolicy(String transactionCode, String policy) {
+        cryptoIvPolicies.put(transactionCode, policy);
+    }
+
+    public String cryptoIvPolicy(String transactionCode) {
+        return cryptoIvPolicies.get(transactionCode);
+    }"""
+    return {
+        "crypto_config_imports_spring": imports,
+        "crypto_config_beans": beans,
+        "crypto_bootstrap_import": (
+            f"import {base_package}.utils.crypto.GeneratedCryptoBootstrap;"
+        ),
+        "crypto_bootstrap_initialize": (
+            "        GeneratedCryptoBootstrap.initialize(profile);"
+        ),
+        "crypto_config_params": config_params,
+        "crypto_profile_setters": profile_setters,
+        "crypto_profile_fields": profile_fields,
+        "crypto_profile_methods": profile_methods,
+    }
 
 
 def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
@@ -1946,7 +2058,7 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         written.append(target.relative_to(ctx.output_dir).as_posix())
 
     impl_resource_contents = {
-        "application.properties": _APPLICATION_PROPERTIES_CONTENT,
+        "application.properties": _application_properties_content(ctx.ir),
         "log4j2.xml": _LOG4J2_CONTENT,
         "mybatis-config.xml": _MYBATIS_CONFIG_CONTENT,
         "job.xml": _JOB_XML_CONTENT,
@@ -2182,6 +2294,26 @@ def _new_manifest(
         "templatePackMigration": None,
     }
     return manifest
+
+
+def _assert_no_template_placeholders(output_dir: Path) -> None:
+    """生成后自检：Java 源码里不允许残留未替换的模板占位符。
+
+    只扫描代码区，字符串字面量里的 ``${...}``（Spring 属性占位符）会被跳过。
+    """
+    offenders: list[str] = []
+    for path in sorted(output_dir.rglob("*.java")):
+        if "target" in path.relative_to(output_dir).parts:
+            continue
+        source = path.read_text(encoding="utf-8", errors="replace")
+        for line_number, token in skeleton.scan_template_placeholders(source):
+            offenders.append(
+                f"{path.relative_to(output_dir).as_posix()}:{line_number} 残留模板占位符 {token}"
+            )
+    if offenders:
+        raise IRValidationError(
+            ["生成物包含未替换的模板占位符:"] + offenders[:20]
+        )
 
 
 def _finalize_manifest(ctx: GenerationContext) -> dict[str, Any]:
@@ -2577,6 +2709,7 @@ def emit_project(
     ]
     _run_post_process(ctx, emitted_java, post_processor, formatter_argv)
     _write_test_report(ctx, ir_path, run_tests)
+    _assert_no_template_placeholders(ctx.output_dir)
     return _finalize_manifest(ctx)
 
 

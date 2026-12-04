@@ -449,72 +449,81 @@ def _region_profile_items(
             "description": description,
         }
 
-    add(
-        "cryptoGlobalEnabled",
-        "BOOLEAN",
-        partial_ir["cryptography"]["globalSwitchReference"],
-        [],
-        "全局加解密开关引用",
+    policies = partial_ir["cryptography"]["policies"]
+    has_crypto = any(
+        str(policy.get("schemeId") or "").upper() not in ("", "NONE")
+        for policy in policies
     )
-    for policy in partial_ir["cryptography"]["policies"]:
-        transaction_code = policy["transactionCode"]
+    if has_crypto:
         add(
-            "cryptoEnabled",
+            "cryptoGlobalEnabled",
             "BOOLEAN",
-            policy["enabledReference"],
-            [transaction_code],
-            "地区交易加解密开关引用",
+            partial_ir["cryptography"]["globalSwitchReference"],
+            [],
+            "全局加解密开关引用",
         )
-        for key_reference in policy["keyReferences"]:
-            names = {
-                "PEER_PUBLIC_KEY": "peerPublicKeyRef",
-                "SELF_PRIVATE_KEY": "selfPrivateKeyRef",
-                "STATIC_SYMMETRIC_KEY": "staticSymmetricKeyRef",
-            }
+        for policy in policies:
+            transaction_code = policy["transactionCode"]
             add(
-                names[key_reference["purpose"]],
-                "STRING",
-                key_reference["reference"],
+                "cryptoEnabled",
+                "BOOLEAN",
+                policy["enabledReference"],
                 [transaction_code],
-                "密钥材料的外部引用；IR 和生成源码均不保存实际值",
-                sensitive=True,
+                "地区交易加解密开关引用",
             )
-        deferred_settings = (
-            (
-                "cryptoMode",
-                "ENUM",
-                policy["algorithms"]["mode"],
-                "分组模式待部署时按接口算法参数配置",
-            ),
-            (
-                "ciphertextEncoding",
-                "ENUM",
-                policy["ciphertextEncoding"],
-                "密文编码待部署时按上下游报文约定配置",
-            ),
-            (
-                "sessionKeyLengthBytes",
-                "INTEGER",
-                policy.get("sessionKey", {}).get("lengthBytes"),
-                "会话密钥字节数待部署时按平台密码策略配置",
-            ),
-        )
-        for item_name, value_type, reference, description in deferred_settings:
-            if isinstance(reference, dict):
+            for key_reference in policy["keyReferences"]:
+                names = {
+                    "PEER_PUBLIC_KEY": "peerPublicKeyRef",
+                    "SELF_PRIVATE_KEY": "selfPrivateKeyRef",
+                    "STATIC_SYMMETRIC_KEY": "staticSymmetricKeyRef",
+                }
                 add(
-                    item_name,
-                    value_type,
-                    reference,
+                    names[key_reference["purpose"]],
+                    "STRING",
+                    key_reference["reference"],
                     [transaction_code],
-                    description,
+                    "密钥材料的外部引用；IR 和生成源码均不保存实际值",
+                    sensitive=True,
                 )
-    add(
-        "cryptoScheme",
-        "ENUM",
-        {"referenceType": "CONFIG_ITEM", "referenceName": "adapter.region.crypto.scheme"},
-        transactions,
-        "地区交易加解密方案标识",
-    )
+            deferred_settings = (
+                (
+                    "cryptoMode",
+                    "ENUM",
+                    policy["algorithms"]["mode"],
+                    "分组模式待部署时按接口算法参数配置",
+                ),
+                (
+                    "ciphertextEncoding",
+                    "ENUM",
+                    policy["ciphertextEncoding"],
+                    "密文编码待部署时按上下游报文约定配置",
+                ),
+                (
+                    "sessionKeyLengthBytes",
+                    "INTEGER",
+                    policy.get("sessionKey", {}).get("lengthBytes"),
+                    "会话密钥字节数待部署时按平台密码策略配置",
+                ),
+            )
+            for item_name, value_type, reference, description in deferred_settings:
+                if isinstance(reference, dict):
+                    add(
+                        item_name,
+                        value_type,
+                        reference,
+                        [transaction_code],
+                        description,
+                    )
+        add(
+            "cryptoScheme",
+            "ENUM",
+            {
+                "referenceType": "CONFIG_ITEM",
+                "referenceName": "adapter.region.crypto.scheme",
+            },
+            transactions,
+            "地区交易加解密方案标识",
+        )
     add(
         "messageFormat",
         "ENUM",

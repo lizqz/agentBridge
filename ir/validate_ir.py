@@ -394,10 +394,21 @@ def semantic_errors(ir: dict[str, Any]) -> list[str]:
                 f"地区档案项 {item['itemName']} 引用了未知交易: {', '.join(unknown)}"
             )
 
-    referenced_config = [
-        ("cryptography.globalSwitchReference", ir["cryptography"]["globalSwitchReference"], False)
+    active_crypto_policies = [
+        policy
+        for policy in crypto_policies
+        if str(policy.get("schemeId") or "").upper() not in ("", "NONE")
     ]
-    for policy in crypto_policies:
+    referenced_config = []
+    if active_crypto_policies:
+        referenced_config.append(
+            (
+                "cryptography.globalSwitchReference",
+                ir["cryptography"]["globalSwitchReference"],
+                False,
+            )
+        )
+    for policy in active_crypto_policies:
         referenced_config.append(
             (f"cryptography.policies[{policy['transactionCode']}].enabledReference",
              policy["enabledReference"], False)

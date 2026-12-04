@@ -167,11 +167,11 @@ class IrTemplateEngineTests(unittest.TestCase):
         # 无 Maven 时编译检查标记 skipped、报告为 partial；关键是没有失败项
         self.assertIn(report["status"], {"passed", "partial"})
         self.assertFalse(report["status"] == "failed")
-        self.assertEqual(4, report["summary"]["total"])
+        self.assertEqual(5, report["summary"]["total"])
         self.assertEqual(0, report["summary"]["failed"])
         self.assertEqual(0, report["summary"]["issueCount"])
         self.assertEqual(
-            4,
+            5,
             report["summary"]["passed"] + report["summary"]["skipped"],
         )
 

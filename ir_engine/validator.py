@@ -631,6 +631,33 @@ def check_key_literals(project_dir: Path) -> dict[str, Any]:
     )
 
 
+def check_template_placeholders(project_dir: Path) -> dict[str, Any]:
+    """扫描 Java 源码里未替换的模板占位符（字符串字面量内的 Spring 占位符除外）。"""
+    issues: list[dict[str, Any]] = []
+    scanned: list[Path] = []
+    for path in sorted(project_dir.rglob("*.java")):
+        if "target" in path.relative_to(project_dir).parts:
+            continue
+        scanned.append(path)
+        source = path.read_text(encoding="utf-8", errors="replace")
+        relative = str(path.relative_to(project_dir))
+        for line, token in skeleton.scan_template_placeholders(source):
+            issues.append(
+                _issue(
+                    "TEMPLATE_PLACEHOLDER",
+                    f"发现未替换的模板占位符 {token}",
+                    path=relative,
+                    line=line,
+                )
+            )
+    return _check_result(
+        "template_placeholders",
+        "模板占位符残留",
+        issues,
+        {"scannedFileCount": len(scanned)},
+    )
+
+
 def _envelope_head_field_names(ir: dict[str, Any], key: str) -> list[str]:
     """公共报文头字段名，顺序与生成器写入基类时一致。"""
     names: list[str] = []
@@ -1687,9 +1714,13 @@ def check_ir_landing(
             / "BaseTest.java",
             project_dir
             / modules["db"]
-            / "src/test/resources/generatorConfig.xml",
+/ "src/test/resources/generatorConfig.xml",
             *expected_code_files,
         }
+        if not skeleton.has_any_crypto(ir):
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java"
+            )
     if layered and not minimal_skeleton:
         for artifact in decisions["artifactNames"]:
             base = artifact["classBaseName"]
@@ -1772,6 +1803,12 @@ def check_ir_landing(
                 impl_root / Path(*relative.split("/"))
                 for relative in skeleton.CRYPTO_PROVIDER_PATHS
             }
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java"
+            )
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java"
+            )
         if not skeleton.has_persistence(ir):
             expected_files -= {
                 db_root / Path(*relative.split("/"))
@@ -1829,21 +1866,24 @@ def check_ir_landing(
             "适配 seam 与 IR 不一致",
         ),
         (
-            impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
-            [
-                ir["cryptography"]["globalSwitchReference"],
-                *ir["cryptography"]["policies"],
-            ],
-            "CRYPTO_POLICIES_MISMATCH",
-            "加解密策略与 IR 不一致",
-        ),
-        (
             impl_root / "config" / "GeneratedRegionProfileItems.java",
             decisions["regionProfileItems"],
             "REGION_PROFILE_ITEMS_MISMATCH",
             "地区档案项与 IR 不一致",
         ),
     ]
+    if skeleton.has_any_crypto(ir):
+        metadata_checks.append(
+            (
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
+                [
+                    ir["cryptography"]["globalSwitchReference"],
+                    *ir["cryptography"]["policies"],
+                ],
+                "CRYPTO_POLICIES_MISMATCH",
+                "加解密策略与 IR 不一致",
+            )
+        )
     if not minimal_skeleton:
         metadata_checks.append(
             (
@@ -1901,6 +1941,7 @@ def validate_project(
         check_compile(project_dir),
         check_business_stubs(project_dir, ir),
         check_key_literals(project_dir),
+        check_template_placeholders(project_dir),
         check_ir_landing(project_dir, ir),
     ]
     # v2.1: golden-file 确定性检查

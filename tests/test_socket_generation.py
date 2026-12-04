@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ir_engine import skeleton
 from ir_engine.generator import emit_project, generate_project, scaffold_project
 from ir_engine.selftest import run_self_test
 from ir_engine.validator import validate_project
@@ -281,6 +282,74 @@ class SocketGenerationTests(unittest.TestCase):
         self.assertTrue(
             report["passed"],
             json.dumps(report, ensure_ascii=False, indent=2),
+        )
+
+    def _no_crypto_ir(self) -> dict:
+        ir = self._socket_ir()
+        policy = ir["cryptography"]["policies"][0]
+        policy["schemeId"] = "NONE"
+        policy["algorithms"] = {
+            "keyTransport": "NONE",
+            "payloadCipher": "NONE",
+            "mode": "NONE",
+            "signature": "NONE",
+        }
+        policy["ciphertextEncoding"] = "NONE"
+        policy["keyReferences"] = []
+        policy.pop("sessionKey", None)
+        return ir
+
+    def _generate_socket_bean(self, ir: dict, name: str) -> tuple[Path, str]:
+        ir_path = self.path / f"{name}.json"
+        ir_path.write_text(
+            json.dumps(ir, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        project = self.path / f"{name}-project"
+        generate_project(ir_path, project, profile="spring-boot")
+        bean = (
+            project
+            / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
+            / "config/ApplicationConstruct.java"
+        ).read_text(encoding="utf-8")
+        return ir_path, bean
+
+    def test_socket_gateway_bean_replaces_crypto_placeholders(self) -> None:
+        """有加密时 socket bean 必须把 CryptoTransport 渲染进去，不能残留模板占位符。"""
+        ir_path, bean = self._generate_socket_bean(self._socket_ir(), "crypto-socket")
+        self.assertIn("CryptoTransport cryptoTransport,", bean)
+        self.assertIn("applicationContext, nodeNumber, cryptoTransport);", bean)
+        self.assertNotIn("${crypto_param}", bean)
+        self.assertNotIn("${crypto_arg}", bean)
+        # Spring 属性占位符必须原样保留。
+        self.assertIn('@Value("${adapter.socket.node-number:}")', bean)
+        report = validate_project(ir_path, self.path / "crypto-socket-project")
+        self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False)[:2000])
+
+    def test_socket_gateway_bean_without_crypto_has_no_stray_comma(self) -> None:
+        """未启用加解密时不出现 CryptoTransport 形参，也不留下多余逗号。"""
+        ir_path, bean = self._generate_socket_bean(self._no_crypto_ir(), "none-crypto-socket")
+        self.assertIn(
+            "ApplicationContext applicationContext,\n"
+            '            @Value("${adapter.socket.node-number:}") String nodeNumber)',
+            bean,
+        )
+        self.assertIn("applicationContext, nodeNumber);", bean)
+        self.assertNotIn("CryptoTransport", bean)
+        # 只留 Spring 属性占位符，不能有 ${snake_case} 模板占位符。
+        self.assertEqual(skeleton.scan_template_placeholders(bean), [])
+        report = validate_project(ir_path, self.path / "none-crypto-socket-project")
+        self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False)[:2000])
+
+    def test_placeholder_scan_ignores_spring_value_expressions(self) -> None:
+        """扫描只认 ${snake_case} 模板占位符，@Value 里的 Spring 表达式不算。"""
+        spring_only = (
+            '    public SocketGatewayServer socketGatewayServer(\n'
+            '            @Value("${adapter.socket.node-number:}") String nodeNumber) {\n'
+        )
+        self.assertEqual(skeleton.scan_template_placeholders(spring_only), [])
+        self.assertEqual(
+            skeleton.scan_template_placeholders("        context,${crypto_param}\n"),
+            [(1, "${crypto_param}")],
         )
 
 
