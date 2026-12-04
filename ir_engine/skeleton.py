@@ -20,6 +20,7 @@ JAVA_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 IMPL_JAVA_FILES: tuple[tuple[str, str, str], ...] = (
     ("skeleton/boot_Application.java.tpl", "boot/Application.java", "boot"),
     ("skeleton/config_ApplicationConstruct.java.tpl", "config/ApplicationConstruct.java", "config"),
+    ("skeleton/config_ApolloConfig.java.tpl", "config/ApolloConfig.java", "config"),
     ("skeleton/config_BusinessConstruct.java.tpl", "config/BusinessConstruct.java", "config"),
     ("skeleton/config_DownstreamConstruct.java.tpl", "config/DownstreamConstruct.java", "config"),
     ("skeleton/config_FilterConfig.java.tpl", "config/FilterConfig.java", "config"),
@@ -112,6 +113,9 @@ TRANSPORT_IMPL_PATHS: frozenset[str] = frozenset(
         "ws/cxf/interceptor/SoapServerInterceptor.java",
     }
 )
+
+#: adapter.* 配置集中入口；只有 Spring 画像（spring-boot/hades）需要它。
+APOLLO_CONFIG_PATH = "config/ApolloConfig.java"
 
 #: XML 编解码文件：没有公共报文头时用数据包编解码器，有报文头时用报文封装编解码器。
 XML_MESSAGE_CODEC_PATH = "utils/XmlMessageCodec.java"
@@ -339,6 +343,12 @@ def impl_java_file_enabled(
 ) -> bool:
     if relative_posix in LEGACY_SKELETON_PATHS:
         return False
+    if relative_posix == APOLLO_CONFIG_PATH and profile_name not in {
+        "spring-boot",
+        "hades",
+    }:
+        # plain-java 没有 Spring，配置仍由 System.getProperty 直接读取。
+        return False
     if relative_posix in TRANSPORT_IMPL_PATHS and not has_socket_entry(ir):
         return False
     if relative_posix == "socket/SocketFrameCodec.java" and has_binary_frame(ir):
@@ -374,9 +384,9 @@ def scan_template_placeholders(source: str) -> list[tuple[int, str]]:
     """扫描 Java 源码里残留的模板占位符，返回 ``(行号, 占位符)`` 列表。
 
     字符串字面量内的 ``${...}`` 是合法的 Spring 属性占位符（如
-    ``@Value("${adapter.socket.node-number:}")``），必须保留，因此先屏蔽字面量
-    再匹配；占位符名限定为 ``[a-z][a-z0-9_]*``，避免把含点号/短横线的配置键
-    当成模板变量。
+    ``ApolloConfig`` 里的 ``@Value("${adapter.socket.node-number:}")``），必须保留，
+    因此先屏蔽字面量再匹配；占位符名限定为 ``[a-z][a-z0-9_]*``，避免把含点号/
+    短横线的配置键当成模板变量。
     """
     findings: list[tuple[int, str]] = []
     for line_number, line in enumerate(source.splitlines(), start=1):

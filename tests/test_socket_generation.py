@@ -317,11 +317,12 @@ class SocketGenerationTests(unittest.TestCase):
         """有加密时 socket bean 必须把 CryptoTransport 渲染进去，不能残留模板占位符。"""
         ir_path, bean = self._generate_socket_bean(self._socket_ir(), "crypto-socket")
         self.assertIn("CryptoTransport cryptoTransport,", bean)
-        self.assertIn("applicationContext, nodeNumber, cryptoTransport);", bean)
+        self.assertIn("applicationContext, config.getNodeNumber(), cryptoTransport);", bean)
         self.assertNotIn("${crypto_param}", bean)
         self.assertNotIn("${crypto_arg}", bean)
-        # Spring 属性占位符必须原样保留。
-        self.assertIn('@Value("${adapter.socket.node-number:}")', bean)
+        # 配置项统一由 ApolloConfig 提供，不再散写 @Value。
+        self.assertIn("ApolloConfig config", bean)
+        self.assertNotIn("@Value", bean)
         report = validate_project(ir_path, self.path / "crypto-socket-project")
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False)[:2000])
 
@@ -330,10 +331,10 @@ class SocketGenerationTests(unittest.TestCase):
         ir_path, bean = self._generate_socket_bean(self._no_crypto_ir(), "none-crypto-socket")
         self.assertIn(
             "ApplicationContext applicationContext,\n"
-            '            @Value("${adapter.socket.node-number:}") String nodeNumber)',
+            "            ApolloConfig config)",
             bean,
         )
-        self.assertIn("applicationContext, nodeNumber);", bean)
+        self.assertIn("applicationContext, config.getNodeNumber());", bean)
         self.assertNotIn("CryptoTransport", bean)
         # 只留 Spring 属性占位符，不能有 ${snake_case} 模板占位符。
         self.assertEqual(skeleton.scan_template_placeholders(bean), [])

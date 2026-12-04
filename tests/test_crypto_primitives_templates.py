@@ -158,9 +158,30 @@ class CryptoPrimitiveTemplateTests(unittest.TestCase):
             },
         )
         self.assertIn("cryptoTransport", text)
-        self.assertIn("adapter.crypto.aes-key", text)
-        self.assertIn("setAesKey", text)
-        self.assertIn("setCryptoIv", text)
+        self.assertIn("config.getAesKey()", text)
+        self.assertIn("config.getCryptoIv()", text)
+        self.assertNotIn("@Value", text)
+
+        from types import SimpleNamespace
+
+        from ir_engine import generator
+
+        ctx = SimpleNamespace(
+            ir={
+                "cryptography": {
+                    "policies": [
+                        {"transactionCode": "2132", "schemeId": "STATIC_SM4_ECB"}
+                    ]
+                },
+                "communications": [],
+                "fieldTables": [],
+            },
+            profile=SimpleNamespace(token_support=True),
+        )
+        apollo = generator._apollo_config_values(ctx)
+        # 配置键与默认值收敛到 ApolloConfig，且必须与改造前一致。
+        self.assertIn('${adapter.crypto.aes-key:}', apollo["apollo_config_fields"])
+        self.assertIn("public String getAesKey()", apollo["apollo_config_getters"])
 
     def test_http_crypto_moved_to_transport_advice(self) -> None:
         text = self.engine.render(
@@ -228,8 +249,8 @@ class SocketApplicationConstructTemplateTests(unittest.TestCase):
 
     旧用例 ``test_spring_application_construct_wires_crypto_beans`` 直接手工传
     ``socket_config_beans=""``，绕过了 ``_socket_skeleton_values``，因此没能覆盖
-    「SOCKET + 无加密」时 socket_config_beans 真正含值、且含 ``@Value`` Spring
-    占位符的渲染路径——这正是 ``${crypto_param}`` 泄漏进生成物却没有被 CI 拦截的原因。
+    「SOCKET + 无加密」时 socket_config_beans 真正含值、且把配置读取收敛到
+    ``ApolloConfig`` 的渲染路径——这正是 ``${crypto_param}`` 泄漏进生成物却没有被 CI 拦截的原因。
     """
 
     @staticmethod
@@ -293,11 +314,13 @@ class SocketApplicationConstructTemplateTests(unittest.TestCase):
 
         self.assertNotIn("${crypto_param}", text)
         self.assertNotIn("${crypto_arg}", text)
-        # 合法的 Spring 属性占位符必须保留，证明既没泄漏模板变量、也没误删配置键。
-        self.assertIn('@Value("${adapter.socket.node-number:}")', text)
+        # SOCKET bean 改为注入 ApolloConfig，不再散写 @Value。
+        self.assertIn("ApolloConfig config", text)
+        self.assertIn("config.getNodeNumber()", text)
+        self.assertNotIn("@Value", text)
         # 无加密场景不应注入 CryptoTransport。
         self.assertNotIn("cryptoTransport", text)
-        # 代码区不得残留任何模板占位符（字符串字面量内的 @Value 会被自动排除）。
+        # 代码区不得残留任何模板占位符。
         self.assertEqual(skeleton.scan_template_placeholders(text), [])
 
 

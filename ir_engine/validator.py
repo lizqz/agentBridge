@@ -1676,6 +1676,9 @@ def check_ir_landing(
         *expected_code_files,
 
     }
+    if profile_name in {"spring-boot", "hades"}:
+        # adapter.* 配置集中入口只在 Spring 画像（含 Apollo 的 hades）生成。
+        expected_files.add(impl_root / Path(*skeleton.APOLLO_CONFIG_PATH.split("/")))
     if minimal_skeleton:
         # hades 骨架只保留框架启动类、交易元数据、资源与测试基类。
         expected_files = {
@@ -1692,6 +1695,7 @@ def check_ir_landing(
             api_root / "api/PushDataApi.java",
             api_root / "api/OperateApi.java",
             impl_root / "boot/Application.java",
+            impl_root / Path(*skeleton.APOLLO_CONFIG_PATH.split("/")),
             impl_root / "constant/TransactionCodes.java",
             impl_root / "constant/GeneratedTransactions.java",
             impl_root / "constant/ErrCodeEnum.java",

@@ -1784,10 +1784,10 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
             RegionProfileRegistry registry,
             MessageCodec envelopeCodec,
             ApplicationContext applicationContext,%(crypto_param)s
-            @Value("${adapter.socket.node-number:}") String nodeNumber) {
+            ApolloConfig config) {
         return new SocketConstruct().gateway(
                 profile.getRegionId(), registry, envelopeCodec,
-                applicationContext, nodeNumber%(crypto_arg)s);
+                applicationContext, config.getNodeNumber()%(crypto_arg)s);
     }
 """ % {
             "codec": xml_codec,
@@ -1882,6 +1882,64 @@ def _socket_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     }
 
 
+#: ApolloConfig 集中声明的 adapter.* 配置：字段名、Java 类型与原 @Value 占位符。
+#: 键与默认值必须与改造前散落在各模板/生成片段中的取值完全一致。
+_APOLLO_BASE_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("regionId", "String", "${adapter.region-id:default}"),
+    ("charset", "String", "${adapter.charset:UTF-8}"),
+    ("messageFormat", "String", "${adapter.message-format:JSON}"),
+    ("downstreamAddress", "String", "${adapter.downstream.address:}"),
+)
+
+_APOLLO_CRYPTO_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("encryptionEnabled", "boolean", "${adapter.encryption-enabled:false}"),
+    ("ciphertextEncoding", "String", "${adapter.crypto.ciphertext-encoding:HEX}"),
+    ("peerPublicKey", "String", "${adapter.crypto.peer-public-key:}"),
+    ("selfPrivateKey", "String", "${adapter.crypto.self-private-key:}"),
+    ("staticSm4Key", "String", "${adapter.crypto.static-sm4-key:}"),
+    ("aesKey", "String", "${adapter.crypto.aes-key:}"),
+    ("desEdeKey", "String", "${adapter.crypto.des-ede-key:}"),
+    ("cryptoIv", "String", "${adapter.crypto.iv:}"),
+)
+
+_APOLLO_SOCKET_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("socketPort", "int", "${adapter.socket.port:9000}"),
+    ("socketTimeoutSeconds", "int", "${adapter.socket.timeout-seconds:30}"),
+    ("nodeNumber", "String", "${adapter.socket.node-number:}"),
+)
+
+_APOLLO_TOKEN_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("tokenTtlSeconds", "long", "${adapter.token.ttl-seconds:3600}"),
+)
+
+
+def _apollo_config_values(ctx: GenerationContext) -> dict[str, str]:
+    """渲染 ApolloConfig 的字段与 getter，只覆盖本项目实际用到的配置键。"""
+    fields: list[tuple[str, str, str]] = list(_APOLLO_BASE_FIELDS)
+    if skeleton.has_any_crypto(ctx.ir):
+        fields += _APOLLO_CRYPTO_FIELDS
+    if skeleton.has_socket_entry(ctx.ir):
+        fields += _APOLLO_SOCKET_FIELDS
+    if _has_token_field(ctx):
+        fields += _APOLLO_TOKEN_FIELDS
+    field_lines: list[str] = []
+    getter_lines: list[str] = []
+    for name, java_type, placeholder in fields:
+        field_lines.append(
+            f'    @Value("{placeholder}")\n    private {java_type} {name};'
+        )
+        prefix = "is" if java_type == "boolean" else "get"
+        getter_lines.append(
+            f"    public {java_type} {prefix}{upper_first(name)}() {{\n"
+            f"        return {name};\n"
+            "    }"
+        )
+    return {
+        "apollo_config_fields": "\n\n".join(field_lines),
+        "apollo_config_getters": "\n\n".join(getter_lines),
+    }
+
+
 def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     """Crypto values are emitted only when a non-NONE scheme is declared."""
     base_package = ctx.project["basePackage"]
@@ -1891,7 +1949,6 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
             "crypto_config_beans": "",
             "crypto_bootstrap_import": "",
             "crypto_bootstrap_initialize": "",
-            "crypto_config_params": "",
             "crypto_profile_setters": "",
             "crypto_profile_fields": "",
             "crypto_profile_methods": "",
@@ -1906,9 +1963,8 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
     ) + "\n"
     beans = """
     @Bean
-    public CryptoPrimitives cryptoPrimitives(
-            @Value("${adapter.crypto.ciphertext-encoding:HEX}") String ciphertextEncoding) {
-        return new GeneratedCryptoPrimitives(ciphertextEncoding);
+    public CryptoPrimitives cryptoPrimitives(ApolloConfig config) {
+        return new GeneratedCryptoPrimitives(config.getCiphertextEncoding());
     }
 
     @Bean
@@ -1921,21 +1977,13 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         return new CryptoTransport(cryptoConfig, profile);
     }
 """
-    config_params = """,
-            @Value("${adapter.crypto.peer-public-key:}") String peerPublicKey,
-            @Value("${adapter.crypto.self-private-key:}") String selfPrivateKey,
-            @Value("${adapter.crypto.static-sm4-key:}") String staticSm4Key,
-            @Value("${adapter.crypto.aes-key:}") String aesKey,
-            @Value("${adapter.crypto.des-ede-key:}") String desEdeKey,
-            @Value("${adapter.crypto.iv:}") String cryptoIv,
-            @Value("${adapter.encryption-enabled:false}") boolean encryptionEnabled"""
-    profile_setters = """        profile.setEncryptionEnabled(encryptionEnabled);
-        profile.setPeerPublicKey(peerPublicKey);
-        profile.setSelfPrivateKey(selfPrivateKey);
-        profile.setStaticSm4Key(staticSm4Key);
-        profile.setAesKey(aesKey);
-        profile.setDesEdeKey(desEdeKey);
-        profile.setCryptoIv(cryptoIv);"""
+    profile_setters = """        profile.setEncryptionEnabled(config.isEncryptionEnabled());
+        profile.setPeerPublicKey(config.getPeerPublicKey());
+        profile.setSelfPrivateKey(config.getSelfPrivateKey());
+        profile.setStaticSm4Key(config.getStaticSm4Key());
+        profile.setAesKey(config.getAesKey());
+        profile.setDesEdeKey(config.getDesEdeKey());
+        profile.setCryptoIv(config.getCryptoIv());"""
     profile_fields = """    private boolean encryptionEnabled;
     private String peerPublicKey;
     private String selfPrivateKey;
@@ -2006,7 +2054,6 @@ def _crypto_skeleton_values(ctx: GenerationContext) -> dict[str, str]:
         "crypto_bootstrap_initialize": (
             "        GeneratedCryptoBootstrap.initialize(profile);"
         ),
-        "crypto_config_params": config_params,
         "crypto_profile_setters": profile_setters,
         "crypto_profile_fields": profile_fields,
         "crypto_profile_methods": profile_methods,
@@ -2039,9 +2086,13 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
     minimal = _is_minimal_skeleton(ctx)
     socket_values = _socket_skeleton_values(ctx)
     crypto_values = _crypto_skeleton_values(ctx)
+    apollo_values = _apollo_config_values(ctx)
 
     for template_name, relative_posix, package_suffix in _SKELETON_IMPL_JAVA_FILES:
-        if minimal and relative_posix != "boot/Application.java":
+        if minimal and relative_posix not in {
+            "boot/Application.java",
+            skeleton.APOLLO_CONFIG_PATH,
+        }:
             continue
         if not skeleton.impl_java_file_enabled(
             relative_posix, ctx.ir, ctx.profile.name
@@ -2054,6 +2105,7 @@ def _write_skeleton_infrastructure(ctx: GenerationContext) -> list[str]:
         }
         values.update(socket_values)
         values.update(crypto_values)
+        values.update(apollo_values)
         ctx.writer.write(target, ctx.engine.render(template_name, values))
         written.append(target.relative_to(ctx.output_dir).as_posix())
 

@@ -1,5 +1,6 @@
 package ${package};
 
+import ${base_package}.config.ApolloConfig;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -7,11 +8,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
-/** Spring 托管的短连接 TCP 监听器：一次连接读取一帧、返回一帧后关闭。 */
+/** Spring 托管的短连接 TCP 监听器：一次连接读取一帧、返回一帧后关闭。监听参数取自 ApolloConfig。 */
 @Component
 public class SocketServer implements SmartLifecycle {
     private static final int MAX_FRAME_BYTES = ${max_frame_bytes};
@@ -24,13 +24,10 @@ public class SocketServer implements SmartLifecycle {
     private volatile boolean running;
     private volatile ServerSocket serverSocket;
 
-    public SocketServer(
-            SocketGatewayServer gateway,
-            @Value("$${adapter.socket.port:9000}") int port,
-            @Value("$${adapter.socket.timeout-seconds:30}") int timeoutSeconds) {
+    public SocketServer(SocketGatewayServer gateway, ApolloConfig config) {
         this.gateway = gateway;
-        this.port = port;
-        this.timeoutSeconds = timeoutSeconds;
+        this.port = config.getSocketPort();
+        this.timeoutSeconds = config.getSocketTimeoutSeconds();
     }
 
     @Override

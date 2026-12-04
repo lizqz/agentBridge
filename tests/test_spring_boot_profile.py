@@ -44,7 +44,14 @@ class SpringBootProfileScaffoldTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("@Configuration", application_construct)
             self.assertIn("@Bean", application_construct)
-            self.assertIn("adapter.charset", application_construct)
+            self.assertNotIn("@Value", application_construct)
+
+            apollo_config = (java_root / "config/ApolloConfig.java").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("@Configuration", apollo_config)
+            self.assertIn('@Value("${adapter.charset:UTF-8}")', apollo_config)
+            self.assertIn("public String getCharset()", apollo_config)
 
             self.assertFalse((java_root / "config/SocketConstruct.java").exists())
             self.assertFalse((java_root / "socket").exists())
