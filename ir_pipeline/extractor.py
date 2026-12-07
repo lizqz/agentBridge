@@ -2354,6 +2354,122 @@ def _match_sample_layout_leaves(
     return matched, used_fields, candidates
 
 
+_SAMPLE_LAYOUT_MATCH_PROMPT = (
+    "[IR_SAMPLE_FIELD_MATCH]\n"
+    "把报文示例字段与字段表行做一对一匹配，判断二者是否描述同一业务字段。"
+    "只输出 JSON 对象，结构为 "
+    '{"matches":[{"tag":"示例标签","field":"字段表字段名","evidence":"原文依据"}]}，'
+    "不得输出解释或其他键。evidence 必须能在该示例字段文本或该字段表行的名称/说明中"
+    "逐字找到；没有依据就不要输出该条。含义无关或无法确定时宁可不匹配。"
+)
+
+
+def _sample_match_messages(
+    leaves: list[dict[str, Any]],
+    candidates: list[tuple[dict[str, Any], bool]],
+    leaf_indexes: list[int],
+    field_indexes: list[int],
+) -> list[dict[str, str]]:
+    payload = {
+        "sampleLeaves": [
+            {"tag": leaves[index]["tag"], "text": leaves[index]["text"]}
+            for index in leaf_indexes
+        ],
+        "tableFields": [
+            {
+                "name": str(candidates[index][0].get("name") or ""),
+                "description": str(candidates[index][0].get("description") or ""),
+            }
+            for index in field_indexes
+        ],
+    }
+    return [
+        {"role": "system", "content": _SAMPLE_LAYOUT_MATCH_PROMPT},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+
+
+def _match_evidence_supported(
+    evidence: Any,
+    leaf: dict[str, Any],
+    field: dict[str, Any],
+) -> bool:
+    quote = normalize_for_evidence(str(evidence or ""))
+    if not quote:
+        return False
+    for source in (
+        leaf.get("text"),
+        leaf.get("tag"),
+        field.get("name"),
+        field.get("description"),
+        field.get("note"),
+    ):
+        if quote in normalize_for_evidence(str(source or "")):
+            return True
+    return False
+
+
+def _llm_match_sample_layout(
+    leaves: list[dict[str, Any]],
+    candidates: list[tuple[dict[str, Any], bool]],
+    matched_leaves: set[int],
+    used_fields: set[int],
+    llm_callable: LLMCallable | None,
+) -> dict[int, int]:
+    """规则匹配不到的残留字段交给模型做一次批量判断，且必须有原文依据。"""
+    leaf_indexes = [index for index in range(len(leaves)) if index not in matched_leaves]
+    field_indexes = [
+        index for index in range(len(candidates)) if index not in used_fields
+    ]
+    if not leaf_indexes or not field_indexes or llm_callable is None:
+        return {}
+    try:
+        response = _as_llm_response(
+            llm_callable(
+                _sample_match_messages(
+                    leaves, candidates, leaf_indexes, field_indexes
+                )
+            )
+        )
+    except Exception as error:  # noqa: BLE001 - 模型不可用时保持规则结果
+        LOGGER.warning("报文示例字段匹配调用模型失败: %s", error)
+        return {}
+    payload = response.data if isinstance(response.data, dict) else {}
+    items = payload.get("matches")
+    if not isinstance(items, list):
+        return {}
+    leaf_by_tag = {str(leaves[index]["tag"]): index for index in leaf_indexes}
+    field_by_name = {
+        str(candidates[index][0].get("name") or ""): index
+        for index in field_indexes
+    }
+    accepted: dict[int, int] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        leaf_index = leaf_by_tag.get(str(item.get("tag") or ""))
+        field_index = field_by_name.get(str(item.get("field") or ""))
+        if leaf_index is None or field_index is None:
+            continue
+        if leaf_index in accepted or field_index in used_fields:
+            continue
+        if not _match_evidence_supported(
+            item.get("evidence"), leaves[leaf_index], candidates[field_index][0]
+        ):
+            LOGGER.info(
+                "报文示例字段匹配缺少原文依据已忽略 tag=%s field=%s",
+                item.get("tag"),
+                item.get("field"),
+            )
+            continue
+        accepted[leaf_index] = field_index
+        used_fields.add(field_index)
+        evidence = str(item.get("evidence") or "").strip()
+        if evidence:
+            leaves[leaf_index]["llmEvidence"] = evidence
+    return accepted
+
+
 def _layout_leaf_field(
     leaf: dict[str, Any],
     order: int,
@@ -2364,19 +2480,27 @@ def _layout_leaf_field(
         field["documentName"] = leaf["tag"]
         field["required"] = bool(field.get("required"))
         field.pop("subFields", None)
+        evidence = str(leaf.get("llmEvidence") or "").strip()
+        if evidence:
+            note = str(field.get("note") or "").strip()
+            suffix = f"XML 名按报文示例 {leaf['tag']}（模型匹配依据：{evidence}）"
+            field["note"] = f"{note}；{suffix}" if note else suffix
         return field
     display = _sample_layout_display(leaf["text"])
     if not display or re.fullmatch(r"[0-9A-Za-z_.\-]*", display):
-        display = f"示例字段 {leaf['tag']}"
+        display = ""
+    # 示例里已给出中文含义时用它做字段原名（后续翻译成英文 Java 名），
+    # XML 元素名仍取示例标签，中文只进描述与 Javadoc。
+    name = display if display else _sample_layout_field_name(leaf["tag"])
     return {
-        "name": _sample_layout_field_name(leaf["tag"]),
+        "name": name,
         "documentName": leaf["tag"],
-        "description": display,
+        "description": display or f"示例字段 {leaf['tag']}",
         "type": {"documentType": "报文示例", "targetType": "STRING"},
         "required": False,
         "note": (
             f"报文示例第 {order + 1} 个字段，字段表中未定义；"
-            "已按示例补齐，类型与取值需人工确认"
+            "已按示例补齐，类型与取值待确认"
         ),
     }
 
@@ -2459,7 +2583,9 @@ def _append_layout_fallback_fields(
 
 
 def _apply_sample_layout(
-    evidence: DocumentEvidence, field_table: dict[str, Any]
+    evidence: DocumentEvidence,
+    field_table: dict[str, Any],
+    llm_callable: LLMCallable | None = None,
 ) -> None:
     """Rebuild DTO fields from the message sample when one is available.
 
@@ -2507,6 +2633,15 @@ def _apply_sample_layout(
         matched, used_fields, candidates = _match_sample_layout_leaves(
             leaves, field_table.get(suffix) or []
         )
+        llm_matches = _llm_match_sample_layout(
+            leaves,
+            candidates,
+            set(matched),
+            used_fields,
+            llm_callable,
+        )
+        for leaf_index, field_index in llm_matches.items():
+            matched[leaf_index] = candidates[field_index][0]
         state = {"leaves": leaves, "matched": matched, "cursor": 0}
         fields = [
             _build_sample_layout_fields(child, state)
@@ -2541,6 +2676,7 @@ def _structured_field_tables(
     evidence: DocumentEvidence,
     transaction_codes: list[str],
     dimensions_by_section: dict[str, str],
+    llm_callable: LLMCallable | None = None,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     sample_fields = _structured_sample_fields(evidence)
@@ -2669,7 +2805,7 @@ def _structured_field_tables(
         ]
         if field_table["requestFields"] or field_table["responseFields"]:
             _apply_sample_casing(evidence, field_table)
-            _apply_sample_layout(evidence, field_table)
+            _apply_sample_layout(evidence, field_table, llm_callable)
             result.append(field_table)
     return result
 
@@ -4495,7 +4631,10 @@ def extract_document_to_ir(
     structured_fields_by_transaction = {
         item["transactionCode"]: item
         for item in _structured_field_tables(
-            evidence, transaction_codes, dimensions_by_section
+            evidence,
+            transaction_codes,
+            dimensions_by_section,
+            llm_callable,
         )
     }
     _apply_reference_fields(

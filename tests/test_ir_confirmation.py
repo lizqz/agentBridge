@@ -106,7 +106,7 @@ class IrHumanConfirmationTests(unittest.TestCase):
         self.assertEqual([], confirmed["fieldTables"][0]["responseFields"])
         self.assertEqual("NONE", confirmed["cryptography"]["policies"][0]["schemeId"])
         self.assertEqual("UTF-8", confirmed["communications"][0]["characterEncoding"])
-        self.assertEqual("/api/tx_auto", confirmed["communications"][0]["http"]["endpointPath"])
+        self.assertEqual("/api/tx-auto", confirmed["communications"][0]["http"]["endpointPath"])
         self.assertGreaterEqual(len(defaults), 5)
         self.assertEqual(confirmed, validate_confirmed_ir(confirmed))
 

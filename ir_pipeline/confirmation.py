@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ir_engine.common import write_text
+from ir_pipeline.http_paths import semantic_endpoint_path
 from ir_pipeline.validation import validate_group, validate_predecision_ir
 
 LOGGER = logging.getLogger(__name__)
@@ -470,6 +471,10 @@ def _automatic_field(
     for key in ("note", "formatHint"):
         if isinstance(value.get(key), str):
             field[key] = value[key]
+    # 报文示例决定的 XML 元素名必须保留，否则生成物会退回 Java 字段名或中文名。
+    document_name = value.get("documentName")
+    if isinstance(document_name, str) and document_name.strip():
+        field["documentName"] = document_name.strip()
     dimension = value.get("codeDimension")
     if isinstance(dimension, str) and dimension in dimensions:
         field["codeDimension"] = dimension
@@ -598,6 +603,11 @@ def prepare_ir_for_automatic_confirmation(
         if not raw_table:
             actions.append(f"交易 {code} 缺少字段表，采用空请求与空应答结构")
         table: dict[str, Any] = {"transactionCode": code}
+        if isinstance(raw_table, dict):
+            for key in ("requestPayloadName", "responsePayloadName"):
+                payload_name = raw_table.get(key)
+                if isinstance(payload_name, str) and payload_name.strip():
+                    table[key] = payload_name.strip()
         for source_key in ("requestFields", "responseFields"):
             raw_fields = raw_table.get(source_key, []) if isinstance(raw_table, dict) else []
             if not isinstance(raw_fields, list):
@@ -703,8 +713,13 @@ def prepare_ir_for_automatic_confirmation(
         if entry_type == "HTTP":
             raw_http = raw.get("http") if isinstance(raw.get("http"), dict) else {}
             endpoint = str(raw_http.get("endpointPath", "")).strip()
+            if endpoint == f"/api/{code.lower()}":
+                # 旧版本生成的占位路径，改为按接口功能翻译的语义路径。
+                endpoint = ""
             if not re.fullmatch(r"/[A-Za-z0-9_./{}-]*", endpoint):
-                endpoint = f"/api/{code.lower()}"
+                endpoint = semantic_endpoint_path(
+                    str(transaction.get("transactionName", "")), code
+                )
                 actions.append(f"交易 {code} 的 HTTP 路径采用 {endpoint}")
             content_type = str(raw_http.get("contentType", ""))
             allowed_content_types = {

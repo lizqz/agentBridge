@@ -9,6 +9,7 @@ from typing import Any
 
 from ir_engine.common import DEFAULT_SCHEMA, load_json
 from ir_pipeline.document import contains_secret_literal
+from ir_pipeline.http_paths import semantic_endpoint_path
 
 
 class ConfirmationFormError(ValueError):
@@ -793,15 +794,20 @@ def _endpoint(
     target_count: int,
     routing_strategy: str,
     existing_endpoint: str = "",
+    transaction_name: str = "",
 ) -> str:
     explicit = str(template or "").strip()
-    if existing_endpoint and (
+    automatic = (
         not explicit
         or explicit == DEFAULT_HTTP_ENDPOINT_TEMPLATE
         or explicit in LEGACY_HTTP_ENDPOINT_TEMPLATES
-    ):
+    )
+    if existing_endpoint and automatic:
         return existing_endpoint
-    value = explicit or DEFAULT_HTTP_ENDPOINT_TEMPLATE
+    if automatic:
+        # 文档没有给出 URL 时，按接口功能翻译成有语义的英文路径。
+        return semantic_endpoint_path(transaction_name, transaction_code)
+    value = explicit
     if (
         routing_strategy == "METHOD_LEVEL"
         and target_count > 1
@@ -811,6 +817,13 @@ def _endpoint(
             "同时应用多笔交易时，端点路径必须包含 {transactionCode} 占位符"
         )
     return value.replace("{transactionCode}", transaction_code.lower())
+
+
+def _transaction_name(partial_ir: dict[str, Any], code: str) -> str:
+    for item in partial_ir.get("transactions") or []:
+        if isinstance(item, dict) and str(item.get("transactionCode")) == code:
+            return str(item.get("transactionName") or "")
+    return ""
 
 
 def apply_communication_form(
@@ -882,6 +895,7 @@ def apply_communication_form(
                     len(targets),
                     routing_strategy,
                     existing_paths.get(code, ""),
+                    _transaction_name(partial_ir, code),
                 ),
                 "contentType": content_type,
             }

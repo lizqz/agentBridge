@@ -305,6 +305,78 @@ class SampleLayoutTests(unittest.TestCase):
         self.assertEqual("身份证", summary["subFields"][1]["name"])
         self.assertEqual("zxbh", summary["subFields"][0]["name"])
 
+    def _residual_evidence(self) -> DocumentEvidence:
+        return DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 应答内容",
+                    "transactionCode": "QUERY",
+                    "direction": "response",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["字段名称", "数据类型"],
+                    "rows": [{"字段名称": "贷款标识", "数据类型": "String(50)"}],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "response",
+                    "root": "ROOT",
+                    "elements": ["BZ1"],
+                    "rawText": "<ROOT><BZ1>唯一编号</BZ1></ROOT>",
+                }
+            ],
+        )
+
+    def test_llm_matches_residual_field_with_evidence(self) -> None:
+        calls: list[list[dict[str, str]]] = []
+
+        def fake_llm(messages):
+            calls.append(messages)
+            return {
+                "matches": [
+                    {"tag": "BZ1", "field": "贷款标识", "evidence": "唯一编号"}
+                ]
+            }
+
+        table = _structured_field_tables(
+            self._residual_evidence(), ["QUERY"], {}, fake_llm
+        )[0]
+
+        self.assertEqual(1, len(calls))
+        field = table["responseFields"][0]
+        self.assertEqual("BZ1", field["documentName"])
+        self.assertEqual("贷款标识", field["name"])
+        self.assertIn("模型匹配依据：唯一编号", field["note"])
+
+    def test_llm_match_without_evidence_is_rejected(self) -> None:
+        def fake_llm(messages):
+            return {
+                "matches": [
+                    {"tag": "BZ1", "field": "贷款标识", "evidence": "原文没有这句话"}
+                ]
+            }
+
+        table = _structured_field_tables(
+            self._residual_evidence(), ["QUERY"], {}, fake_llm
+        )[0]
+
+        field = table["responseFields"][0]
+        self.assertEqual("BZ1", field["documentName"])
+        self.assertNotEqual("贷款标识", field["name"])
+        self.assertIn("待确认", field["note"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
