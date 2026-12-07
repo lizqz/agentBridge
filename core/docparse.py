@@ -293,16 +293,18 @@ class CodeSnippet:
 
 @dataclass(frozen=True)
 class XmlSample:
-    """A message sample captured from paragraph text.
+    """A message sample captured from paragraph or table text.
 
-    Only the element spelling is retained: the sample decides the case of
-    annotation names, while the field table still decides the field set.
+    ``raw_text`` 保留完整报文样例，用于按示例还原字段集合、顺序与嵌套结构；
+    仅拿到段落片段的旧路径仍然只使用 ``elements`` 对齐大小写。
     """
 
     interface_code: Optional[str]
     context_heading: str
     root: str
     elements: List[str]
+    direction: Optional[str] = None
+    raw_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -1292,8 +1294,33 @@ def _is_xml_sample_line(text: str) -> bool:
     return bool(_XML_LINE_RE.match(text))
 
 
+def _table_xml_sample_text(
+    values: Sequence[Sequence[str]],
+) -> Optional[str]:
+    """Return the raw XML sample when the whole table is a single sample cell.
+
+    接口文档常把报文样例放进 1x1 表格；这类表格不参与字段表分类，但必须作为
+    报文样例保留，否则示例优先的字段结构无从生效。
+    """
+    cells = [cell.strip() for row in values for cell in row if cell and cell.strip()]
+    if len(cells) != 1:
+        return None
+    text = cells[0]
+    if not text.startswith("<") or "</" not in text:
+        return None
+    if "<field " in text.casefold():
+        # <field name="X"> 形式由段落解析路径处理，这里不重复接管。
+        return None
+    return text
+
+
 def _xml_sample_from_lines(
-    interface_code: Optional[str], heading: str, lines: List[str]
+    interface_code: Optional[str],
+    heading: str,
+    lines: List[str],
+    *,
+    direction: Optional[str] = None,
+    raw_text: Optional[str] = None,
 ) -> Optional[XmlSample]:
     """Build a sample record from contiguous tag-shaped paragraph lines."""
     text = "\n".join(lines)
@@ -1316,6 +1343,8 @@ def _xml_sample_from_lines(
         context_heading=heading,
         root=root,
         elements=elements,
+        direction=direction,
+        raw_text=raw_text if raw_text is not None else text,
     )
 
 
@@ -1406,13 +1435,17 @@ def parse_docx(
     last_field_table: Optional[ParsedTable] = None
     xml_samples: List[XmlSample] = []
     xml_lines: Optional[List[str]] = None
+    sample_label_direction: Optional[str] = None
 
     def flush_xml_lines() -> None:
         nonlocal xml_lines
         if xml_lines is None:
             return
         parsed_xml = _xml_sample_from_lines(
-            current_interface, current_section, xml_lines
+            current_interface,
+            current_section,
+            xml_lines,
+            direction=sample_label_direction or current_direction,
         )
         if parsed_xml:
             xml_samples.append(parsed_xml)
@@ -1478,6 +1511,7 @@ def parse_docx(
                 current_interface = transaction_code
                 current_direction = None
                 sample_direction = None
+                sample_label_direction = None
                 exchange_state.clear()
             elif (
                 fallback_service_code
@@ -1489,6 +1523,7 @@ def parse_docx(
 
             if is_heading:
                 current_section = text
+                sample_label_direction = None
                 code_heading_active = any(
                     keyword in text.casefold() for keyword in _CODE_HEADING_KEYWORDS
                 )
@@ -1516,6 +1551,7 @@ def parse_docx(
                 detected_direction = _direction_from_text(text)
                 if detected_direction:
                     current_direction = detected_direction
+                    sample_label_direction = detected_direction
                     sample_direction = None
 
             detected_sample_direction = _sample_direction_from_text(text)
@@ -1554,6 +1590,20 @@ def parse_docx(
         if isinstance(block, Table):
             flush_code_buffer()
             raw_values = _raw_table_values(block)
+            xml_sample_text = _table_xml_sample_text(raw_values)
+            if xml_sample_text:
+                parsed_sample = _xml_sample_from_lines(
+                    current_interface,
+                    current_section,
+                    [xml_sample_text],
+                    direction=sample_label_direction or current_direction,
+                    raw_text=xml_sample_text,
+                )
+                if parsed_sample:
+                    xml_samples.append(parsed_sample)
+                    skipped.append(table_index)
+                    table_index += 1
+                    continue
             definition = _transaction_definition(raw_values)
             if definition is not None:
                 command_code = definition["commandCode"]
@@ -1631,6 +1681,28 @@ def parse_docx(
                 and all(item is not None for item in row_directions)
                 else None
             )
+            if (
+                kind == FIELD_TABLE
+                and resolved_direction is None
+                and last_field_table is not None
+                and last_field_table.heading == current_section
+            ):
+                # 跨页续写的字段表往往省略方向列，按同一章节上文继承方向，
+                # 否则整张续表的字段会被丢弃。
+                inherited_direction = last_field_table.direction or next(
+                    (
+                        item
+                        for item in reversed(last_field_table.row_directions)
+                        if item
+                    ),
+                    None,
+                )
+                if inherited_direction:
+                    resolved_direction = inherited_direction
+                    if not any(row_directions):
+                        row_directions = [
+                            inherited_direction for _item in row_directions
+                        ]
             direction_label = {
                 "request": "请求内容",
                 "response": "应答内容",

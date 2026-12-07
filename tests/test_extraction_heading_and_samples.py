@@ -162,5 +162,149 @@ class SampleCasingTests(unittest.TestCase):
         self.assertNotIn("documentName", field_table["requestFields"][2])
 
 
+class SampleLayoutTests(unittest.TestCase):
+    def test_table_cell_xml_sample_is_recognized(self) -> None:
+        from core.docparse import _table_xml_sample_text
+
+        raw = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<ROOT><SUMMARY><ZXBH>330801</ZXBH></SUMMARY></ROOT>"
+        )
+        self.assertEqual(_table_xml_sample_text([[raw]]), raw)
+        self.assertIsNone(_table_xml_sample_text([["<ROOT>", "<SUMMARY>"]]))
+        self.assertIsNone(_table_xml_sample_text([["普通表格内容"]]))
+
+    def test_sample_layout_overrides_field_set_order_and_root(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 应答内容",
+                    "transactionCode": "QUERY",
+                    "direction": "response",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["项目", "字段名称", "数据类型", "备注"],
+                    "rows": [
+                        {
+                            "项目": "输出",
+                            "字段名称": "商贷记录数",
+                            "数据类型": "String(2)",
+                            "备注": "",
+                        },
+                        {
+                            "项目": "以下数据项为多条记录",
+                            "字段名称": "以下数据项为多条记录",
+                            "数据类型": "以下数据项为多条记录",
+                            "备注": "以下数据项为多条记录",
+                        },
+                        {
+                            "项目": "",
+                            "字段名称": "贷款唯一识别号",
+                            "数据类型": "String(50)",
+                            "备注": "",
+                        },
+                        {
+                            "项目": "",
+                            "字段名称": "贷款状态",
+                            "数据类型": "String(1)",
+                            "备注": "",
+                        },
+                    ],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "response",
+                    "root": "ROOT",
+                    "elements": ["SUMMARY", "MSZBS", "DETAILS", "DETAIL", "BZ1"],
+                    "rawText": (
+                        "<ROOT>"
+                        "<SUMMARY><MSZBS>商贷记录数</MSZBS></SUMMARY>"
+                        "<DETAILS><DETAIL><BZ1>贷款唯一识别号</BZ1></DETAIL></DETAILS>"
+                        "</ROOT>"
+                    ),
+                }
+            ],
+        )
+
+        table = _structured_field_tables(evidence, ["QUERY"], {})[0]
+
+        self.assertEqual("ROOT", table["responsePayloadName"])
+        self.assertEqual(
+            ["SUMMARY", "DETAILS"],
+            [field["documentName"] for field in table["responseFields"]],
+        )
+        summary, details = table["responseFields"]
+        self.assertEqual(
+            ["MSZBS"], [field["documentName"] for field in summary["subFields"]]
+        )
+        detail = details["subFields"][0]
+        self.assertEqual("DETAIL", detail["documentName"])
+        self.assertEqual("ARRAY", detail["type"]["targetType"])
+        detail_names = [field["documentName"] for field in detail["subFields"]]
+        self.assertEqual(["BZ1", "贷款状态"], detail_names)
+        self.assertIn("报文示例未包含", detail["subFields"][1]["note"])
+
+    def test_sample_leaf_without_table_field_is_added(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 请求内容",
+                    "transactionCode": "QUERY",
+                    "direction": "request",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["字段名称", "数据类型"],
+                    "rows": [
+                        {
+                            "字段名称": "身份证",
+                            "数据类型": "String(18)",
+                        }
+                    ],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "request",
+                    "root": "ROOT",
+                    "elements": ["SUMMARY", "ZXBH", "SBZ1"],
+                    "rawText": (
+                        "<ROOT><SUMMARY><ZXBH>330801</ZXBH>"
+                        "<SBZ1>身份证号</SBZ1></SUMMARY></ROOT>"
+                    ),
+                }
+            ],
+        )
+
+        table = _structured_field_tables(evidence, ["QUERY"], {})[0]
+        summary = table["requestFields"][0]
+        self.assertEqual("SUMMARY", summary["documentName"])
+        self.assertEqual(
+            ["ZXBH", "SBZ1"], [field["documentName"] for field in summary["subFields"]]
+        )
+        self.assertEqual("身份证", summary["subFields"][1]["name"])
+        self.assertEqual("zxbh", summary["subFields"][0]["name"])
+
+
 if __name__ == "__main__":
     unittest.main()

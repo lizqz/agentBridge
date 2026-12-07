@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import difflib
 import hashlib
 import json
 import logging
@@ -11,6 +12,7 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2183,6 +2185,358 @@ def _sample_field(name: str) -> dict[str, Any]:
     }
 
 
+_SAMPLE_LAYOUT_FORMAT_RE = re.compile(
+    r"(?i)yy(?:yy)?[-/.]?mm[-/.]?dd(?:\s*hh:?mm:?ss)?"
+)
+_SAMPLE_LAYOUT_PUNCT_RE = re.compile(
+    r"[\s\u3000（）()\[\]【】,，.。、/\\_\-:：;；%％]+"
+)
+_SAMPLE_LAYOUT_RECORD_CONTAINERS = frozenset(
+    {"DETAILS", "RECORDS", "ITEMS", "ROWS", "LIST", "ARRAY", "DATAS"}
+)
+_SAMPLE_LAYOUT_SKIP_ROOTS = frozenset({"message", "envelope", "soap:envelope"})
+_SAMPLE_LAYOUT_MATCH_THRESHOLD = 0.6
+
+
+def _sample_layout_label(value: Any) -> str:
+    """Normalize a Chinese label so sample placeholder text can be matched."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = _SAMPLE_LAYOUT_FORMAT_RE.sub(" ", text)
+    text = re.split(r"[：:]", text)[0]
+    text = _SAMPLE_LAYOUT_PUNCT_RE.sub("", text)
+    return text.casefold()
+
+
+def _sample_layout_display(value: Any) -> str:
+    text = str(value or "").strip()
+    text = _SAMPLE_LAYOUT_FORMAT_RE.sub(" ", text)
+    return re.split(r"[：:]", text)[0].strip()
+
+
+def _sample_layout_score(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if left in right or right in left:
+        return 0.92
+    overlap = len(set(left) & set(right)) / max(len(left), len(right))
+    ratio = difflib.SequenceMatcher(None, left, right).ratio()
+    return max(overlap, ratio)
+
+
+def _sample_layout_field_name(tag: str) -> str:
+    value = re.sub(r"[^0-9A-Za-z_]+", "_", str(tag or "")).strip("_")
+    if not value:
+        return "field"
+    parts = [part for part in value.split("_") if part]
+    if value.isupper() or value.islower():
+        name = value.lower()
+    else:
+        name = parts[0][:1].lower() + parts[0][1:]
+        for part in parts[1:]:
+            name += part[:1].upper() + part[1:]
+    if name[:1].isdigit():
+        name = "f" + name
+    return name
+
+
+def _is_sample_record_container(parent_tag: str, child_tags: list[str]) -> bool:
+    if not child_tags:
+        return False
+    parent = str(parent_tag or "").upper()
+    singular = str(child_tags[0] or "").upper()
+    if parent in _SAMPLE_LAYOUT_RECORD_CONTAINERS:
+        return True
+    return parent.endswith("S") and bool(singular) and not singular.endswith("S")
+
+
+def _sample_layout_root(raw_text: Any) -> Any:
+    text = str(raw_text or "").strip()
+    if not text or "<field " in text.casefold():
+        return None
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text).strip()
+    if not text:
+        return None
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    if not isinstance(root.tag, str):
+        return None
+    if root.tag.casefold() in _SAMPLE_LAYOUT_SKIP_ROOTS:
+        return None
+    return root
+
+
+def _sample_layout_leaves(
+    element: Any,
+    path: tuple[str, ...],
+    in_record: bool,
+    leaves: list[dict[str, Any]],
+) -> None:
+    children = [child for child in list(element) if isinstance(child.tag, str)]
+    if not children:
+        leaves.append(
+            {
+                "tag": str(element.tag),
+                "text": str(element.text or "").strip(),
+                "path": path,
+                "inRecord": in_record,
+            }
+        )
+        return
+    record_context = in_record or _is_sample_record_container(
+        str(element.tag), [str(child.tag) for child in children]
+    )
+    for child in children:
+        _sample_layout_leaves(
+            child, path + (str(element.tag),), record_context, leaves
+        )
+
+
+def _iter_layout_leaf_fields(
+    fields: list[dict[str, Any]], *, in_record: bool = False
+) -> list[tuple[dict[str, Any], bool]]:
+    result: list[tuple[dict[str, Any], bool]] = []
+    for item in fields or []:
+        if not isinstance(item, dict):
+            continue
+        type_info = item.get("type")
+        sub_fields = item.get("subFields") or []
+        is_array = (
+            isinstance(type_info, dict)
+            and str(type_info.get("targetType") or "").upper() == "ARRAY"
+        )
+        if sub_fields:
+            result.extend(
+                _iter_layout_leaf_fields(
+                    sub_fields, in_record=in_record or is_array
+                )
+            )
+        else:
+            result.append((item, in_record))
+    return result
+
+
+def _match_sample_layout_leaves(
+    leaves: list[dict[str, Any]], table_fields: list[dict[str, Any]]
+) -> tuple[
+    dict[int, dict[str, Any]],
+    set[int],
+    list[tuple[dict[str, Any], bool]],
+]:
+    """Greedily match sample leaves to table fields, preferring same record scope."""
+    candidates = _iter_layout_leaf_fields(table_fields)
+    pairs: list[tuple[float, float, int, int]] = []
+    for leaf_index, leaf in enumerate(leaves):
+        target = _sample_layout_label(leaf["text"]) or _sample_layout_label(
+            leaf["tag"]
+        )
+        for field_index, (field, in_record) in enumerate(candidates):
+            score = _sample_layout_score(
+                target, _sample_layout_label(field.get("name"))
+            )
+            if score < _SAMPLE_LAYOUT_MATCH_THRESHOLD:
+                continue
+            bonus = 0.15 if bool(leaf["inRecord"]) == in_record else 0.0
+            pairs.append((score + bonus, score, leaf_index, field_index))
+    pairs.sort(key=lambda item: (-item[0], item[2], item[3]))
+    matched: dict[int, dict[str, Any]] = {}
+    used_fields: set[int] = set()
+    for _total, _score, leaf_index, field_index in pairs:
+        if leaf_index in matched or field_index in used_fields:
+            continue
+        matched[leaf_index] = candidates[field_index][0]
+        used_fields.add(field_index)
+    return matched, used_fields, candidates
+
+
+def _layout_leaf_field(
+    leaf: dict[str, Any],
+    order: int,
+    matched: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if matched is not None:
+        field = copy.deepcopy(matched)
+        field["documentName"] = leaf["tag"]
+        field["required"] = bool(field.get("required"))
+        field.pop("subFields", None)
+        return field
+    display = _sample_layout_display(leaf["text"])
+    if not display or re.fullmatch(r"[0-9A-Za-z_.\-]*", display):
+        display = f"示例字段 {leaf['tag']}"
+    return {
+        "name": _sample_layout_field_name(leaf["tag"]),
+        "documentName": leaf["tag"],
+        "description": display,
+        "type": {"documentType": "报文示例", "targetType": "STRING"},
+        "required": False,
+        "note": (
+            f"报文示例第 {order + 1} 个字段，字段表中未定义；"
+            "已按示例补齐，类型与取值需人工确认"
+        ),
+    }
+
+
+def _build_sample_layout_fields(
+    element: Any,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    children = [child for child in list(element) if isinstance(child.tag, str)]
+    if not children:
+        index = state["cursor"]
+        state["cursor"] = index + 1
+        leaf = state["leaves"][index]
+        return _layout_leaf_field(
+            leaf, index, state["matched"].get(index)
+        )
+    record_container = _is_sample_record_container(
+        str(element.tag), [str(child.tag) for child in children]
+    )
+    sub_fields = [
+        _build_sample_layout_fields(child, state)
+        for child in children
+    ]
+    if record_container:
+        for child_field in sub_fields:
+            child_field["type"] = {
+                "documentType": "报文示例",
+                "targetType": "ARRAY",
+                "itemType": "OBJECT",
+            }
+    return {
+        "name": _sample_layout_field_name(str(element.tag)),
+        "documentName": str(element.tag),
+        "description": f"报文示例分组 {element.tag}",
+        "type": {"documentType": "报文示例", "targetType": "OBJECT"},
+        "required": False,
+        "subFields": sub_fields,
+    }
+
+
+def _append_layout_fallback_fields(
+    fields: list[dict[str, Any]],
+    unmatched: list[tuple[dict[str, Any], bool]],
+) -> None:
+    if not unmatched:
+        return
+    summary = next(
+        (
+            item
+            for item in fields
+            if str(item.get("documentName") or "").casefold() == "summary"
+        ),
+        None,
+    )
+    record: dict[str, Any] | None = None
+    for item in fields:
+        for child in item.get("subFields") or []:
+            type_info = child.get("type")
+            if (
+                isinstance(type_info, dict)
+                and str(type_info.get("targetType") or "").upper() == "ARRAY"
+            ):
+                record = child
+                break
+        if record is not None:
+            break
+    for field, in_record in unmatched:
+        copy_field = copy.deepcopy(field)
+        if not copy_field.get("documentName"):
+            copy_field["documentName"] = str(copy_field.get("name") or "")
+        note = str(copy_field.get("note") or "").strip()
+        reminder = "报文示例未包含该字段，已按字段表补齐"
+        copy_field["note"] = f"{note}；{reminder}" if note else reminder
+        if in_record and record is not None:
+            record.setdefault("subFields", []).append(copy_field)
+        elif not in_record and summary is not None:
+            summary.setdefault("subFields", []).append(copy_field)
+        else:
+            fields.append(copy_field)
+
+
+def _apply_sample_layout(
+    evidence: DocumentEvidence, field_table: dict[str, Any]
+) -> None:
+    """Rebuild DTO fields from the message sample when one is available.
+
+    示例优先：根元素、字段集合、字段顺序、大小写与嵌套结构都以样例为准；
+    字段表用于补齐样例缺少的类型信息，样例未出现的字段追加并标注来源。
+    """
+    transaction_code = str(field_table.get("transactionCode") or "")
+    context_heading = str(field_table.get("contextHeading") or "")
+    for direction, suffix in (
+        ("request", "requestFields"),
+        ("response", "responseFields"),
+    ):
+        sample = next(
+            (
+                item
+                for item in getattr(evidence, "xml_samples", []) or []
+                if str(item.get("direction") or "") == direction
+                and str(item.get("rawText") or "").strip()
+                and (
+                    str(item.get("interfaceCode") or "") == transaction_code
+                    or (
+                        not item.get("interfaceCode")
+                        and context_heading
+                        and str(item.get("contextHeading") or "") == context_heading
+                    )
+                )
+            ),
+            None,
+        )
+        if not sample:
+            continue
+        root = _sample_layout_root(sample.get("rawText"))
+        if root is None:
+            continue
+        root_children = {
+            str(child.tag).upper() for child in list(root) if isinstance(child.tag, str)
+        }
+        if {"HEAD", "BODY"} <= root_children or {"HEADER", "BODY"} <= root_children:
+            # 报文头/报文体分离的样例由 messageEnvelopes 负责，不在此重排结构。
+            continue
+        leaves: list[dict[str, Any]] = []
+        _sample_layout_leaves(root, (), False, leaves)
+        if not leaves:
+            continue
+        matched, used_fields, candidates = _match_sample_layout_leaves(
+            leaves, field_table.get(suffix) or []
+        )
+        state = {"leaves": leaves, "matched": matched, "cursor": 0}
+        fields = [
+            _build_sample_layout_fields(child, state)
+            for child in list(root)
+            if isinstance(child.tag, str)
+        ]
+        unmatched = [
+            pair
+            for index, pair in enumerate(candidates)
+            if index not in used_fields
+        ]
+        _append_layout_fallback_fields(fields, unmatched)
+        field_table[suffix] = fields
+        field_table[f"{direction}PayloadName"] = str(root.tag)
+
+
+def _tables_are_continuation(tables: list[dict[str, Any]]) -> bool:
+    """True when the grouped tables are consecutive pages of the same section."""
+    if len(tables) < 2:
+        return False
+    heading = tables[0].get("contextHeading")
+    indexes = [int(table.get("tableIndex") or -1) for table in tables]
+    if any(table.get("contextHeading") != heading for table in tables[1:]):
+        return False
+    return all(
+        indexes[index] == indexes[index - 1] + 1
+        for index in range(1, len(indexes))
+    )
+
+
 def _structured_field_tables(
     evidence: DocumentEvidence,
     transaction_codes: list[str],
@@ -2255,6 +2609,29 @@ def _structured_field_tables(
                             "targetType": "OBJECT",
                         }
                         roots_by_table = roots_by_table[:1]
+            if len(roots_by_table) > 1 and _tables_are_continuation(tables):
+                # 跨页续表没有自己的分组行，内容应并入上一张表的多条记录分组。
+                base_fields = roots_by_table[0]
+                groups = [
+                    item
+                    for item in base_fields
+                    if isinstance(item.get("type"), dict)
+                    and str(item["type"].get("targetType") or "").upper()
+                    == "ARRAY"
+                    and item.get("subFields")
+                ]
+                continuation_has_group = any(
+                    isinstance(item.get("type"), dict)
+                    and str(item["type"].get("targetType") or "").upper()
+                    == "ARRAY"
+                    for roots in roots_by_table[1:]
+                    for item in roots
+                )
+                if len(groups) == 1 and not continuation_has_group:
+                    groups[0]["subFields"].extend(
+                        item for roots in roots_by_table[1:] for item in roots
+                    )
+                    roots_by_table = roots_by_table[:1]
             for roots in roots_by_table:
                 field_table[direction].extend(roots)
         sample = sample_fields.get(transaction_code, {})
@@ -2292,6 +2669,7 @@ def _structured_field_tables(
         ]
         if field_table["requestFields"] or field_table["responseFields"]:
             _apply_sample_casing(evidence, field_table)
+            _apply_sample_layout(evidence, field_table)
             result.append(field_table)
     return result
 

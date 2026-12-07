@@ -949,6 +949,9 @@ def _field_table_evidence(
     directions = table.row_directions
     if len(directions) != len(records):
         directions = [table.direction for _record in records]
+    elif table.direction:
+        # 行方向缺失（跨页续表常见）时继承整表方向，避免字段被丢弃。
+        directions = [item or table.direction for item in directions]
     grouped: dict[str | None, list[dict[str, str]]] = {}
     for direction, record in zip(directions, records):
         grouped.setdefault(direction, []).append(record)
@@ -1033,9 +1036,19 @@ def load_document_evidence(
                 "contextHeading": sample.context_heading,
                 "root": sample.root,
                 "elements": list(sample.elements),
+                "direction": sample.direction,
+                "rawText": sample.raw_text,
             }
             for sample in parsed.xml_samples
         ]
+        for sample in xml_samples:
+            if not sample["interfaceCode"]:
+                # 报文样例常放在字段表之后，本身不带交易码，按所在章节补全。
+                token = section_http_tokens.get(
+                    _section_id(sample["contextHeading"]) or ""
+                )
+                if token:
+                    sample["interfaceCode"] = token.upper()
         field_tables = [
             item
             for table in parsed.tables
