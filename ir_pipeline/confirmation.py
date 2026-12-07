@@ -471,6 +471,25 @@ def _automatic_field(
     for key in ("note", "formatHint"):
         if isinstance(value.get(key), str):
             field[key] = value[key]
+    required_when = value.get("requiredWhen")
+    if isinstance(required_when, str) and required_when.strip():
+        field["requiredWhen"] = required_when.strip()[:256]
+    # 内联枚举是文档原文的结构化结果，丢掉会让生成物缺 @Pattern 和可选值注释。
+    enum_values: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    raw_enum_values = value.get("enumValues")
+    if isinstance(raw_enum_values, list):
+        for item in raw_enum_values:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            if not code or not meaning or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            enum_values.append({"code": code[:128], "meaning": meaning[:512]})
+    if len(enum_values) >= 2:
+        field["enumValues"] = enum_values[:200]
     # 报文示例决定的 XML 元素名必须保留，否则生成物会退回 Java 字段名或中文名。
     document_name = value.get("documentName")
     if isinstance(document_name, str) and document_name.strip():

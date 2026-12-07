@@ -1415,12 +1415,25 @@ _ENUM_TOKEN_RE = re.compile(
     r"([A-Za-z0-9_.-]{1,32})\s*[-–—:：]\s*(.+?)\s*$"
 )
 _ENUM_SPLIT_RE = re.compile(
-    r"[；;\n]+|，(?=\s*[A-Za-z0-9_.-]{1,32}\s*[-–—:：])"
+    r"[；;\n]+"
+    r"|，(?=\s*[0-9]{1,4}\s*[，,])"
+    r"|\s+(?=[0-9]{1,4}\s*[，,])"
+    r"|，(?=\s*[A-Za-z0-9_.-]{1,32}\s*[-–—:：])"
 )
 _ENUM_SPACE_RE = re.compile(r"^([0-9]{1,2})\s+([\u4e00-\u9fff][^，,。;；]{0,60})$")
 _ENUM_MEASURE_PREFIXES = (
     "位", "个", "条", "次", "天", "年", "月", "日", "页", "笔", "户", "元", "米", "平方米", "万",
 )
+#: “00， 表示有记录”这类逗号分隔写法：表格清洗会把单元格换行折成空格，
+#: 因此码值和含义之间允许逗号（含全角）或空白。
+_ENUM_COMMA_RE = re.compile(
+    r"^([0-9]{1,4})\s*[，,、]\s*([\u4e00-\u9fff].{0,59})$"
+)
+
+
+def _strip_enum_filler(meaning: str) -> str:
+    """去掉“表示”这类连接词，保留文档枚举含义本身。"""
+    return re.sub(r"^表示\s*", "", str(meaning or "").strip()).strip()
 
 
 def _parse_enum_values(text: str) -> list[dict[str, str]]:
@@ -1432,13 +1445,19 @@ def _parse_enum_values(text: str) -> list[dict[str, str]]:
             code = match.group(1).strip()
             meaning = match.group(2).strip()
         else:
-            spaced = _ENUM_SPACE_RE.fullmatch(part)
-            if not spaced:
-                continue
-            code = spaced.group(1).strip()
-            meaning = spaced.group(2).strip()
-            if meaning.startswith(_ENUM_MEASURE_PREFIXES):
-                continue
+            comma = _ENUM_COMMA_RE.fullmatch(part)
+            if comma:
+                code = comma.group(1).strip()
+                meaning = comma.group(2).strip()
+            else:
+                spaced = _ENUM_SPACE_RE.fullmatch(part)
+                if not spaced:
+                    continue
+                code = spaced.group(1).strip()
+                meaning = spaced.group(2).strip()
+                if meaning.startswith(_ENUM_MEASURE_PREFIXES):
+                    continue
+        meaning = _strip_enum_filler(meaning)
         if not code or not meaning:
             continue
         if re.fullmatch(r"y{2,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2}", code, re.IGNORECASE):
@@ -1476,12 +1495,46 @@ def _raw_enum_text(
     return ""
 
 
+def _inline_enum_values(field: dict[str, Any]) -> list[dict[str, str]]:
+    """读取字段上已结构化的内联枚举，规则与模型结果都能进入码表。"""
+    raw = field.get("enumValues")
+    if not isinstance(raw, list):
+        return []
+    values: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").strip()
+        meaning = str(item.get("meaning") or "").strip()
+        if not code or not meaning:
+            continue
+        if any(value["code"] == code for value in values):
+            continue
+        values.append({"code": code, "meaning": meaning})
+    return values if len(values) >= 2 else []
+
+
+def _enum_dimension_token(field: dict[str, Any], position: int) -> str:
+    """优先用 ASCII 字段名；中文名回退到报文元素名，避免维度退化成下划线。"""
+    for key in ("name", "documentName"):
+        text = str(field.get(key) or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", text):
+            # 驼峰字段名转下划线；全大写的报文元素名（BZ13、SXYXX）保持原样。
+            return (
+                re.sub(r"(?<!^)(?=[A-Z])", "_", text)
+                if re.search(r"[a-z]", text)
+                else text
+            )
+    return f"FIELD_{position + 1}"
+
+
 def _structured_enum_code_tables(
     field_tables: list[dict[str, Any]],
     evidence: DocumentEvidence,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     seen_dimensions: set[str] = set()
+    seen_code_sets: set[str] = set()
     for table in field_tables:
         transaction_code = str(table.get("transactionCode", "")).strip()
         for direction, role in (
@@ -1489,12 +1542,13 @@ def _structured_enum_code_tables(
             ("responseFields", "TARGET"),
         ):
             def walk(fields: list[dict[str, Any]]) -> None:
-                for field in fields:
-                    values: list[dict[str, str]] = []
-                    for key in ("note", "description", "formatHint"):
-                        values = _parse_enum_values(str(field.get(key, "")))
-                        if values:
-                            break
+                for position, field in enumerate(fields):
+                    values = _inline_enum_values(field)
+                    if not values:
+                        for key in ("note", "description", "formatHint"):
+                            values = _parse_enum_values(str(field.get(key, "")))
+                            if values:
+                                break
                     if not values:
                         values = _parse_enum_values(
                             _raw_enum_text(
@@ -1505,27 +1559,30 @@ def _structured_enum_code_tables(
                             )
                         )
                     if values and "codeDimension" not in field:
-                        dimension = re.sub(
-                            r"(?<!^)(?=[A-Z])",
-                            "_",
-                            f"{transaction_code}_{field['name']}",
-                        )
-                        dimension = re.sub(
-                            r"[^A-Za-z0-9_]", "_", dimension
+                        token = _enum_dimension_token(field, position)
+                        base_dimension = re.sub(
+                            r"[^A-Za-z0-9_]", "_", f"{transaction_code}_{token}"
                         ).upper()
-                        if dimension and dimension[0].isdigit():
-                            dimension = "DIM_" + dimension
-                        code_set_id = re.sub(
+                        dimension = base_dimension
+                        suffix = 2
+                        while dimension in seen_dimensions:
+                            dimension = f"{base_dimension}_{suffix}"
+                            suffix += 1
+                        seen_dimensions.add(dimension)
+                        base_code_set_id = re.sub(
                             r"[^A-Za-z0-9_.-]",
                             "_",
-                            f"{transaction_code}_{field['name']}",
+                            f"{transaction_code}_{token}",
                         )
-                        if code_set_id and code_set_id[0].isdigit():
-                            code_set_id = "CODE_" + code_set_id
+                        if base_code_set_id and base_code_set_id[0].isdigit():
+                            base_code_set_id = "CODE_" + base_code_set_id
+                        code_set_id = base_code_set_id
+                        suffix = 2
+                        while code_set_id in seen_code_sets:
+                            code_set_id = f"{base_code_set_id}_{suffix}"
+                            suffix += 1
+                        seen_code_sets.add(code_set_id)
                         field["codeDimension"] = dimension
-                        if dimension in seen_dimensions:
-                            continue
-                        seen_dimensions.add(dimension)
                         result.append(
                             {
                                 "codeSetId": code_set_id,

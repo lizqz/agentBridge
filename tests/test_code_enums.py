@@ -63,6 +63,59 @@ class CodeEnumTests(unittest.TestCase):
             ],
         )
 
+    def test_parse_enum_values_with_comma_separator(self) -> None:
+        # 文档原文：单元格内换行会被清洗成空格，码值与含义之间用逗号分隔。
+        values = _parse_enum_values(
+            "00，  表示有记录 01，  此人无贷款信息 02，  其他"
+        )
+        self.assertEqual(
+            values,
+            [
+                {"code": "00", "meaning": "有记录"},
+                {"code": "01", "meaning": "此人无贷款信息"},
+                {"code": "02", "meaning": "其他"},
+            ],
+        )
+
+    def test_chinese_field_names_get_distinct_dimensions_from_document_name(self) -> None:
+        fields = [
+            {
+                "name": "错误码",
+                "documentName": "SXYXX",
+                "description": "错误码",
+                "type": {"documentType": "Char(2)", "targetType": "STRING"},
+                "required": False,
+                "note": "00，  表示有记录 01，  此人无贷款信息 02，  其他",
+            },
+            {
+                "name": "贷款状态",
+                "documentName": "BZ13",
+                "description": "贷款状态",
+                "type": {"documentType": "Char(1)", "targetType": "STRING"},
+                "required": False,
+                "note": "0-正常；1-结清；2-欠还；9-无效",
+            },
+        ]
+        table = {
+            "transactionCode": "query",
+            "requestFields": [],
+            "responseFields": fields,
+        }
+
+        code_tables = _structured_enum_code_tables(
+            [table], evidence_with_rows([])
+        )
+
+        self.assertEqual(
+            ["QUERY_SXYXX", "QUERY_BZ13"],
+            [item["dimensionName"] for item in code_tables],
+        )
+        self.assertEqual("QUERY_SXYXX", fields[0]["codeDimension"])
+        self.assertEqual("QUERY_BZ13", fields[1]["codeDimension"])
+        self.assertEqual(
+            ["00", "01", "02"], [value["code"] for value in code_tables[0]["values"]]
+        )
+
     def test_meaning_slug_maps_common_return_codes(self) -> None:
         self.assertEqual(meaning_slug("调用成功"), "SUCCESS")
         self.assertEqual(meaning_slug("查询失败"), "FAILED")
