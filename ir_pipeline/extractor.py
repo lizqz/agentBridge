@@ -37,6 +37,7 @@ from ir_pipeline.document import (
     document_http_tokens,
     load_document_evidence,
 )
+from ir_pipeline.http_paths import semantic_endpoint_path
 from ir_pipeline.table_headers import build_table_header_mapper
 from ir_pipeline.validation import (
     detect_natural_language_conflicts,
@@ -327,6 +328,21 @@ class PendingConfirmation:
 class ExtractionContext:
     traces: list[TaskTrace] = field(default_factory=list)
     pending: list[PendingConfirmation] = field(default_factory=list)
+
+
+def _append_pending_reason(
+    pending: list[PendingConfirmation],
+    path: str,
+    task_id: str,
+    reason: str,
+) -> None:
+    """Append a pending item, merging into an existing one for the same path."""
+    for item in pending:
+        if item.path == path and item.task_id == task_id:
+            if reason not in item.reason:
+                item.reason = f"{item.reason}；{reason}"
+            return
+    pending.append(PendingConfirmation(path, task_id, reason, 1))
 
 
 def _has_interface_evidence(evidence: DocumentEvidence) -> bool:
@@ -826,7 +842,11 @@ def _transaction_name(evidence: DocumentEvidence, transaction_code: str) -> str:
     for table in evidence.field_tables:
         if str(table.get("transactionCode") or "") != transaction_code:
             continue
-        if str(table.get("identifierSource") or "") not in {"HTTP_ROUTE", "SECTION"}:
+        if str(table.get("identifierSource") or "") not in {
+            "HTTP_ROUTE",
+            "SECTION",
+            "SECTION_HEADING",
+        }:
             continue
         title = str(table.get("title", "")).strip()
         name = _strip_headline_prefix(title)
@@ -961,7 +981,7 @@ def _identifier_source(evidence: DocumentEvidence, code: str) -> str:
         if source:
             return source
     if code.startswith("SECTION_"):
-        return "SECTION"
+        return "SECTION_HEADING"
     if any(
         token.casefold() == code.casefold()
         for token in document_http_tokens(evidence.paragraphs)
@@ -1020,7 +1040,7 @@ def _section_transaction_candidates(
         candidate: dict[str, Any] = {
             "transactionCode": code,
             "transactionName": name or code,
-            "identifierSource": "SECTION",
+            "identifierSource": "SECTION_HEADING",
         }
         if entry_type:
             candidate["entryType"] = entry_type
@@ -3854,17 +3874,19 @@ def _match_document_endpoint(paths: list[str], transaction_code: str) -> str:
 
 
 def _backfill_http_endpoints(
-    communications: list[dict[str, Any]], evidence: DocumentEvidence
+    communications: list[dict[str, Any]],
+    evidence: DocumentEvidence,
+    derived: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fill missing ``http.endpointPath`` from document URL lines.
+    """Fill missing ``http.endpointPath`` from document URLs or interface semantics.
 
     The confirmation form used to fall back to ``/{transactionCode}`` even
     when the document declared ``http://ip:port/cbirc/...``; backfilling here
-    keeps the document path in the IR before anyone edits the form.
+    keeps the document path in the IR before anyone edits the form. 文档没有
+    给出任何接口地址时，按交易名称翻译成有语义的英文路径并把来源记为
+    ``DERIVED_SEMANTIC``，避免端点缺失把整组通讯证据判成不完整。
     """
     paths = _document_http_endpoints(evidence)
-    if not paths:
-        return communications
     for item in communications:
         if not isinstance(item, dict):
             continue
@@ -3881,10 +3903,20 @@ def _backfill_http_endpoints(
             for endpoint in (_match_document_endpoint(paths, code) for code in codes)
             if endpoint
         ]
-        if len(codes) != 1 or len(matches) != 1:
-            continue
         updated = dict(http)
-        updated["endpointPath"] = matches[0]
+        if len(codes) == 1 and len(matches) == 1:
+            updated["endpointPath"] = matches[0]
+        elif len(codes) == 1 and not paths:
+            code = codes[0]
+            endpoint = semantic_endpoint_path(_transaction_name(evidence, code), code)
+            updated["endpointPath"] = endpoint
+            if derived is not None:
+                derived.append({"transactionCode": code, "endpointPath": endpoint})
+            LOGGER.info(
+                "端点路径按接口语义推导（DERIVED_SEMANTIC）：%s → %s", code, endpoint
+            )
+        else:
+            continue
         updated.setdefault("method", "POST")
         item["http"] = updated
     return communications
@@ -4487,7 +4519,7 @@ def extract_document_to_ir(
     inferred_transaction_codes: set[str] = {
         item["transactionCode"]
         for item in structured_transactions
-        if item.get("identifierSource") in {"HTTP_ROUTE", "SECTION"}
+        if item.get("identifierSource") in {"HTTP_ROUTE", "SECTION", "SECTION_HEADING"}
     }
     if not structured_transactions and evidence.field_tables:
         structured_transactions = _section_transaction_candidates(evidence)
@@ -4854,6 +4886,7 @@ def extract_document_to_ir(
     field_tables = _mark_encrypted_payloads(field_tables, cryptography)
 
     communications = seed.get("communications")
+    derived_endpoints: list[dict[str, str]] = []
     if reusable(
         "communications", "communications", communications, _ground_communications
     ):
@@ -4861,7 +4894,7 @@ def extract_document_to_ir(
     elif structured_mode["communications"]:
         errors = []
         communications = _backfill_http_endpoints(
-            structured_communications, evidence
+            structured_communications, evidence, derived_endpoints
         )
         errors = record_structured(
             "communications", "communications", communications
@@ -4891,7 +4924,21 @@ def extract_document_to_ir(
             PendingConfirmation("$.communications", "communications", "; ".join(errors), max_attempts)
         )
     else:
-        communications = _backfill_http_endpoints(communications, evidence)
+        communications = _backfill_http_endpoints(
+            communications, evidence, derived_endpoints
+        )
+    if derived_endpoints:
+        note = "；".join(
+            f"{item['transactionCode']} → {item['endpointPath']}"
+            for item in derived_endpoints
+        )
+        _append_pending_reason(
+            pending,
+            "$.communications",
+            "communications",
+            "文档未给出接口地址，已按接口语义生成端点路径（DERIVED_SEMANTIC）："
+            f"{note}；请确认或替换为银行真实地址",
+        )
 
     partial_ir = {
         "irVersion": "1.0.0",

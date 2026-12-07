@@ -361,7 +361,7 @@ const ENUM_OPTIONS: Record<string, string[]> = {
   purpose: ['PEER_PUBLIC_KEY', 'SELF_PRIVATE_KEY', 'STATIC_SYMMETRIC_KEY'],
   messageFormat: ['JSON', 'XML'], characterEncoding: ['UTF-8', 'GBK'],
   routingStrategy: ['METHOD_LEVEL', 'TRANSACTION_CODE', 'DIRECT_MANAGER'],
-  identifierSource: ['TRANSACTION_CODE', 'HTTP_ROUTE', 'SECTION'],
+  identifierSource: ['TRANSACTION_CODE', 'HTTP_ROUTE', 'SECTION', 'SECTION_HEADING'],
   method: ['POST'], contentType: ['application/json', 'application/xml', 'text/xml', 'text/plain'],
   framing: ['LENGTH_PREFIXED', 'DELIMITER_TERMINATED', 'FIXED_LENGTH'],
 }

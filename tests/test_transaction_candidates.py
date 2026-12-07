@@ -95,7 +95,7 @@ class SectionTransactionCodeTests(unittest.TestCase):
                 {
                     "transactionCode": "SECTION_4_1",
                     "transactionName": "查询提取人商业贷款信息",
-                    "identifierSource": "SECTION",
+                    "identifierSource": "SECTION_HEADING",
                     "entryType": "HTTP",
                 }
             ],
@@ -136,7 +136,9 @@ class SectionTransactionCodeTests(unittest.TestCase):
         self.assertEqual(
             {"SECTION_4_1"}, {row["transactionCode"] for row in evidence_rows}
         )
-        self.assertEqual({"SECTION"}, {row["identifierSource"] for row in evidence_rows})
+        self.assertEqual(
+            {"SECTION_HEADING"}, {row["identifierSource"] for row in evidence_rows}
+        )
 
     def test_structured_transactions_carry_identifier_source(self):
         evidence = _evidence(
@@ -149,7 +151,7 @@ class SectionTransactionCodeTests(unittest.TestCase):
                 },
                 {
                     "transactionCode": "SECTION_4_4",
-                    "identifierSource": "SECTION",
+                    "identifierSource": "SECTION_HEADING",
                     "title": "4.4. 单笔按时间段获取还贷数据 请求内容",
                     "direction": "request",
                 },
@@ -160,7 +162,7 @@ class SectionTransactionCodeTests(unittest.TestCase):
         transactions = _structured_transactions(evidence)
 
         self.assertEqual(
-            {"QUERY": "HTTP_ROUTE", "SECTION_4_4": "SECTION"},
+            {"QUERY": "HTTP_ROUTE", "SECTION_4_4": "SECTION_HEADING"},
             {
                 item["transactionCode"]: item["identifierSource"]
                 for item in transactions

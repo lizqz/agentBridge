@@ -135,7 +135,7 @@
           "description": "v2.1 来源标注，可选。"
         },
         "identifierSource": {
-          "enum": ["TRANSACTION_CODE", "HTTP_ROUTE", "SECTION"],
+          "enum": ["TRANSACTION_CODE", "HTTP_ROUTE", "SECTION", "SECTION_HEADING"],
           "description": "接口标识来源；HTTP 接口可由 URL 路径生成，不要求业务交易码。"
         }
       }

@@ -17,6 +17,7 @@ from core.docparse import (
     GENERIC_DEFINITION_MARKERS,
     ParsedTable,
     parse_docx,
+    section_heading_interface_code,
 )
 from ir_pipeline.document_format import (
     DocumentFormatError,
@@ -875,7 +876,7 @@ def _section_id(title: str) -> str | None:
 
 
 def _section_transaction_code(title: str) -> str | None:
-    """Derive a section-scoped code only for request/response sections.
+    """Derive a section-scoped code from a request/response or interface heading.
 
     Sections such as "消息头格式" or "消息类型" describe the frame, not a
     transaction; promoting them to SECTION_* codes would create phantom trades.
@@ -885,7 +886,9 @@ def _section_transaction_code(title: str) -> str | None:
     if any(marker in title for marker in GENERIC_DEFINITION_MARKERS):
         return None
     if not any(term in title for term in ("请求", "应答", "响应")):
-        return None
+        # 文档没有交易码和接口地址时，接口小节标题（如“4.1. 查询…”）就是
+        # 唯一可追溯的标识来源，与 docparse 的派生规则保持一致。
+        return section_heading_interface_code(title)
     section = _section_id(title)
     return f"SECTION_{section.replace('.', '_')}" if section else None
 
@@ -935,7 +938,9 @@ def _field_table_evidence(
     section_id = _section_id(table.title)
     section_code = table.interface_code
     identifier_source: str | None = (
-        "TRANSACTION_CODE" if section_code else None
+        "SECTION_HEADING"
+        if str(section_code or "").startswith("SECTION_")
+        else ("TRANSACTION_CODE" if section_code else None)
     )
     if not section_code and table.section != "HEAD":
         token = (section_http_tokens or {}).get(section_id or "")
@@ -945,7 +950,7 @@ def _field_table_evidence(
         else:
             section_code = _section_transaction_code(table.title)
             if section_code:
-                identifier_source = "SECTION"
+                identifier_source = "SECTION_HEADING"
     directions = table.row_directions
     if len(directions) != len(records):
         directions = [table.direction for _record in records]
@@ -961,7 +966,14 @@ def _field_table_evidence(
         title = table.title
         if len(grouped) > 1 and direction:
             label = "请求内容" if direction == "request" else "应答内容"
-            title = f"{table.interface_code or table.title} {label}".strip()
+            # 章节号派生的标识不是人能读的名称，标题仍用接口小节标题，
+            # 否则交易名会退化成 SECTION_4_1。
+            anchor = (
+                table.title
+                if str(table.interface_code or "").startswith("SECTION_")
+                else (table.interface_code or table.title)
+            )
+            title = f"{anchor} {label}".strip()
         result.append(
             {
                 "tableIndex": table.index,

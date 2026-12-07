@@ -802,6 +802,78 @@ def _endpoint_code_from_text(text: str) -> Optional[str]:
     return candidate
 
 
+#: 章节标题里出现这些词，说明该小节描述的是接口而不是章节说明或流程要求。
+_INTERFACE_HEADING_TERMS = (
+    "查询",
+    "申请",
+    "登记",
+    "上传",
+    "下载",
+    "通知",
+    "交易",
+    "接口",
+    "服务",
+    "获取",
+    "变更",
+    "撤销",
+    "注销",
+    "对账",
+    "同步",
+    "推送",
+    "签约",
+    "解约",
+)
+_SECTION_HEADING_CODE_RE = re.compile(r"^\s*(\d+)\.(\d+)\s*[.、．]?\s*(\S.*)$")
+
+
+def section_heading_interface_code(text: str) -> Optional[str]:
+    """Derive ``SECTION_x_y`` from an interface heading.
+
+    接口标识的优先级是 显式交易码 > URL 路径 > 章节标题。只有真正的接口小节
+    标题（如“4.1. 查询提取人商业贷款信息”）才派生标识，避免把“消息头格式”
+    这类章节误当成交易。
+    """
+    if any(marker in text for marker in GENERIC_DEFINITION_MARKERS):
+        return None
+    match = _SECTION_HEADING_CODE_RE.match(text)
+    if not match:
+        return None
+    title = match.group(3)
+    if not any(term in title for term in _INTERFACE_HEADING_TERMS):
+        return None
+    return f"SECTION_{match.group(1)}_{match.group(2)}"
+
+
+_INTERFACE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _document_texts(document: DocumentType) -> List[str]:
+    texts = [_clean_text(paragraph.text) for paragraph in document.paragraphs]
+    for table in document.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                texts.extend(
+                    _clean_text(paragraph.text) for paragraph in cell.paragraphs
+                )
+    return texts
+
+
+def _document_has_interface_urls(document: DocumentType) -> bool:
+    """Report whether the document declares an HTTP endpoint with a path token.
+
+    “接口http://IP:PORT/xxx/query” 这种写法没有“地址：”标签，但路径末段
+    仍然是可用的交易标识；只要有这类地址，章节标题就不再派生标识。
+    """
+    for text in _document_texts(document):
+        if not text:
+            continue
+        if _ENDPOINT_URL_RE.search(text):
+            return True
+        if _INTERFACE_URL_RE.search(text) and _URL_PATH_TOKEN_RE.search(text):
+            return True
+    return False
+
+
 def _document_has_explicit_codes(document: DocumentType) -> bool:
     """Report whether any paragraph declares a transaction code of its own."""
     for paragraph in document.paragraphs:
@@ -1426,6 +1498,8 @@ def parse_docx(
     sample_lines: Optional[List[str]] = None
     fallback_service_code = _fallback_service_code(document)
     has_explicit_codes = _document_has_explicit_codes(document)
+    # URL 路径优先于章节标题：文档只要给过接口地址，就沿用地址派生的标识。
+    has_endpoint_codes = _document_has_interface_urls(document)
     code_snippets: List[CodeSnippet] = []
     code_buffer: Optional[List[str]] = None
     code_start_index: Optional[int] = None
@@ -1507,6 +1581,15 @@ def parse_docx(
             transaction_code = _transaction_code_from_text(block, text, is_heading)
             if not transaction_code and not has_explicit_codes:
                 transaction_code = _endpoint_code_from_text(text)
+            if (
+                not transaction_code
+                and not has_explicit_codes
+                and not has_endpoint_codes
+                and is_heading
+            ):
+                # 文档没有交易码也没有接口地址时，用接口小节标题派生标识，
+                # 保证字段表与报文样例仍能绑定到同一笔交易。
+                transaction_code = section_heading_interface_code(text)
             if transaction_code and transaction_code != current_interface:
                 current_interface = transaction_code
                 current_direction = None
@@ -1707,7 +1790,11 @@ def parse_docx(
                 "request": "请求内容",
                 "response": "应答内容",
             }.get(resolved_direction, "")
-            if kind == FIELD_TABLE and current_interface:
+            if (
+                kind == FIELD_TABLE
+                and current_interface
+                and not current_interface.startswith("SECTION_")
+            ):
                 title = f"{current_interface} {direction_label}".strip()
             else:
                 title = current_section or f"表格 {table_index}"
