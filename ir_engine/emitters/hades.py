@@ -189,7 +189,8 @@ class HadesProfile(SpringBootProfile):
                 "            <scope>test</scope>\n"
                 "        </dependency>"
             )
-            if _has_xml(ir):
+            # XmlUtil（Jackson 版）在 SOCKET/XML 入口均会生成，impl 需保证 jackson 依赖可用。
+            if skeleton.has_xml_entry(ir or {}):
                 dependencies += (
                     "\n        <dependency>\n"
                     "            <groupId>com.fasterxml.jackson.dataformat</groupId>\n"

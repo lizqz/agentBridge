@@ -672,7 +672,7 @@ def _dependency_jars(profile_name: str, *, crypto: bool = False) -> list[Path]:
     if not repository.is_dir():
         return []
     patterns: tuple[str, ...] = ()
-    if profile_name == "spring-boot":
+    if profile_name in {"spring-boot", "hades"}:
         patterns += (
             "com/fasterxml/jackson/core/jackson-annotations/*/*.jar",
             "com/fasterxml/jackson/core/jackson-core/*/*.jar",

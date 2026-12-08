@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ir_engine import skeleton
 from ir_engine.emitters.base import EmitterProfile, EntryAnnotationHooks
 from ir_engine.rendering import (
     enum_pattern,
@@ -406,12 +407,8 @@ class SpringBootProfile(EmitterProfile):
                     "            <artifactId>bcprov-jdk15to18</artifactId>\n"
                     "        </dependency>"
                 )
-            formats = {
-                str(item.get("messageFormat") or "JSON").upper()
-                for item in (ir or {}).get("communications") or []
-                if isinstance(item, dict)
-            }
-            if "XML" in formats:
+            # XmlUtil（Jackson 版）在 SOCKET/XML 入口均会生成，impl 需保证 jackson 依赖可用。
+            if skeleton.has_xml_entry(ir or {}):
                 dependencies += (
                     "\n        <dependency>\n"
                     "            <groupId>com.fasterxml.jackson.dataformat</groupId>\n"
