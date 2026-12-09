@@ -865,7 +865,8 @@ comm filler 6
             if item["taskId"] == "codeTables"
         ]
         self.assertEqual(1, len(traces))
-        self.assertTrue(traces[0]["passed"])
+        self.assertFalse(traces[0]["passed"])
+        self.assertTrue(traces[0]["skipped"])
         pending = [
             item
             for item in artifact["pendingConfirmations"]

@@ -14,6 +14,12 @@ from docx.document import Document as DocumentType
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
+from .reading_flow import (
+    ReadingFlow,
+    build_reading_flow,
+    iter_document_elements,
+)
+
 DocxInput = Union[str, Path, bytes]
 HeaderMapper = Callable[
     [Sequence[str], Sequence[Sequence[str]], Optional[Dict[str, str]]],
@@ -848,13 +854,17 @@ _INTERFACE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
 def _document_texts(document: DocumentType) -> List[str]:
-    texts = [_clean_text(paragraph.text) for paragraph in document.paragraphs]
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                texts.extend(
-                    _clean_text(paragraph.text) for paragraph in cell.paragraphs
-                )
+    texts: List[str] = []
+    for element in iter_document_elements(document):
+        if isinstance(element, Paragraph):
+            texts.append(_clean_text(element.text))
+        elif isinstance(element, Table):
+            for row in element.rows:
+                for cell in row.cells:
+                    texts.extend(
+                        _clean_text(paragraph.text)
+                        for paragraph in cell.paragraphs
+                    )
     return texts
 
 
@@ -876,10 +886,12 @@ def _document_has_interface_urls(document: DocumentType) -> bool:
 
 def _document_has_explicit_codes(document: DocumentType) -> bool:
     """Report whether any paragraph declares a transaction code of its own."""
-    for paragraph in document.paragraphs:
-        text = _clean_text(paragraph.text)
+    for element in iter_document_elements(document):
+        if not isinstance(element, Paragraph):
+            continue
+        text = _clean_text(element.text)
         if text and _transaction_code_from_text(
-            paragraph, text, _is_section_heading(paragraph, text)
+            element, text, _is_section_heading(element, text)
         ):
             return True
     return False
@@ -889,12 +901,14 @@ def _fallback_service_code(document: DocumentType) -> Optional[str]:
     service_values: List[str] = []
     path_tokens: set[str] = set()
     has_interface_heading = False
-    for paragraph in document.paragraphs:
-        text = _clean_text(paragraph.text)
+    for element in iter_document_elements(document):
+        if not isinstance(element, Paragraph):
+            continue
+        text = _clean_text(element.text)
         if not text:
             continue
-        is_heading = _is_section_heading(paragraph, text)
-        if _transaction_code_from_text(paragraph, text, is_heading):
+        is_heading = _is_section_heading(element, text)
+        if _transaction_code_from_text(element, text, is_heading):
             return None
         if is_heading and "接口" in text:
             has_interface_heading = True
@@ -1014,6 +1028,23 @@ _TYPE_VALUE_WORDS = frozenset(
         "array",
         "list",
         "map",
+        # 中文类型词：文档常直接写“日期/金额/枚举”而不是英文类型名。
+        "日期",
+        "时间",
+        "日期时间",
+        "金额",
+        "数值",
+        "数字",
+        "整数",
+        "小数",
+        "字符串",
+        "文本",
+        "字符",
+        "布尔",
+        "枚举",
+        "长整型",
+        "浮点数",
+        "金额类型",
     }
 )
 _TYPE_VALUE_RE = re.compile(r"([a-z]+)(\(\d+(?:,\d+)?\))?")
@@ -1021,6 +1052,8 @@ _TYPE_VALUE_RE = re.compile(r"([a-z]+)(\(\d+(?:,\d+)?\))?")
 
 def _looks_like_type_value(value: str) -> bool:
     compact = re.sub(r"\s+", "", value).casefold()
+    if compact in _TYPE_VALUE_WORDS:
+        return True
     match = _TYPE_VALUE_RE.fullmatch(compact)
     return bool(match) and match.group(1) in _TYPE_VALUE_WORDS
 
@@ -1115,12 +1148,20 @@ def _content_field_roles(
             continue
         average_length = sum(len(value) for value in values) / len(values)
         if _looks_like_description_values(values) or average_length >= max(
-            20, name_average * 2
+            8, name_average * 1.8
         ):
             roles[index] = "note"
-    if not ({"type", "required"} & set(roles)):
+    if "name" not in roles:
         return None
-    return roles
+    has_type = "type" in roles
+    has_description = "note" in roles
+    # 表头字面匹配不可依赖，但只有名称列 + 说明列时容易把两列码值表误判为
+    # 字段表；没有类型列时要求至少三列，说明书式的“项目/数据内容/说明”仍可识别。
+    if has_type:
+        return roles
+    if has_description and len(headers) >= 3:
+        return roles
+    return None
 
 
 def _content_normalized_headers(
@@ -1141,29 +1182,33 @@ def _content_normalized_headers(
     return normalized
 
 
-def _table_values(
-    table: Table,
+def parse_table_matrix(
+    values: Sequence[Sequence[str]],
     header_mapper: Optional[HeaderMapper] = None,
     context: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[str], List[List[str]]]:
-    if not table.rows:
+    """Classify and canonicalize a raw cell matrix.
+
+    Both concrete DOCX tables and text-channel rows (tabs/pipes re-aligned from
+    paragraphs) go through this single entry point so header selection and
+    semantic inference cannot drift apart.
+    """
+    if not values:
         return [], []
-    values = [
-        [_clean_text(cell.text) for cell in row.cells] for row in table.rows
-    ]
-    candidates = [(values[0], 1)]
-    if len(values) > 1:
+    matrix = [list(row) for row in values]
+    candidates = [(matrix[0], 1)]
+    if len(matrix) > 1:
         candidates.extend(
             [
-                (values[1], 2),
-                (_merged_headers(values[0], values[1]), 2),
+                (matrix[1], 2),
+                (_merged_headers(matrix[0], matrix[1]), 2),
             ]
         )
     headers, data_start = max(
         candidates,
         key=lambda candidate: _classification_with_score(candidate[0])[1],
     )
-    rows = [row for row in values[data_start:] if any(row)]
+    rows = [row for row in matrix[data_start:] if any(row)]
     if _classification_with_score(headers)[0] == IRRELEVANT_TABLE:
         normalized = _content_normalized_headers(headers, rows)
         if normalized is not None:
@@ -1178,6 +1223,19 @@ def _table_values(
     elif kind == CODE_TABLE:
         headers = _canonical_code_headers(headers)
     return headers, rows
+
+
+def _table_values(
+    table: Table,
+    header_mapper: Optional[HeaderMapper] = None,
+    context: Optional[Dict[str, str]] = None,
+) -> Tuple[List[str], List[List[str]]]:
+    if not table.rows:
+        return [], []
+    values = [
+        [_clean_text(cell.text) for cell in row.cells] for row in table.rows
+    ]
+    return parse_table_matrix(values, header_mapper, context)
 
 
 _DEFINITION_LABELS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -1480,10 +1538,22 @@ def _is_code_paragraph(
 
 
 def parse_docx(
-    value: DocxInput, *, header_mapper: Optional[HeaderMapper] = None
+    value: DocxInput,
+    *,
+    header_mapper: Optional[HeaderMapper] = None,
+    document: Optional[DocumentType] = None,
+    reading_flow: Optional["ReadingFlow"] = None,
 ) -> DocumentParseResult:
     """Read a DOCX and retain only recognized field and code-value tables."""
-    document, source_name = _read_document(value)
+    if document is None:
+        document, source_name = _read_document(value)
+    else:
+        source_name = (
+            "uploaded.docx"
+            if isinstance(value, bytes)
+            else Path(value).name
+        )
+    flow = reading_flow if reading_flow is not None else build_reading_flow(document)
     recognized: List[ParsedTable] = []
     unrecognized: List[ParsedTable] = []
     samples: List[JsonSample] = []
@@ -1510,6 +1580,7 @@ def parse_docx(
     xml_samples: List[XmlSample] = []
     xml_lines: Optional[List[str]] = None
     sample_label_direction: Optional[str] = None
+    reading_table_count = 0
 
     def flush_xml_lines() -> None:
         nonlocal xml_lines
@@ -1545,7 +1616,10 @@ def parse_docx(
         code_start_index = None
         code_end_index = None
 
-    for block in document.iter_inner_content():
+    for reading_block in flow.blocks:
+        block = reading_block.element
+        if block is None:
+            continue
         if isinstance(block, Paragraph):
             text = _clean_text(block.text)
             if not text:
@@ -1671,6 +1745,7 @@ def parse_docx(
             continue
 
         if isinstance(block, Table):
+            reading_table_count += 1
             flush_code_buffer()
             raw_values = _raw_table_values(block)
             xml_sample_text = _table_xml_sample_text(raw_values)
@@ -1847,7 +1922,7 @@ def parse_docx(
 
     return DocumentParseResult(
         source_name=source_name,
-        table_count=len(document.tables),
+        table_count=reading_table_count,
         tables=tables,
         samples=samples,
         skipped_table_indices=skipped,

@@ -8,17 +8,18 @@ from pathlib import Path
 from typing import Any
 
 from docx import Document
-from docx.table import Table
-from docx.text.paragraph import Paragraph
 
 from core.docparse import (
     CODE_TABLE,
     FIELD_TABLE,
     GENERIC_DEFINITION_MARKERS,
     ParsedTable,
+    classify_table,
     parse_docx,
+    parse_table_matrix,
     section_heading_interface_code,
 )
+from core.reading_flow import ReadingFlow, build_reading_flow
 from ir_pipeline.document_format import (
     DocumentFormatError,
     describe_document_format,
@@ -133,11 +134,20 @@ _TEXT_FIELD_HEADER_NAMES = {
     "参数名称",
     "节点属性",
     "节点",
+    "数据内容",
+    "数据项",
+    "要素名称",
+    "属性名",
+    "元素名",
+    "元素名称",
 }
 _TEXT_FIELD_TYPE_NAMES = {
     "数据类型",
     "字段类型",
     "参数类型",
+    "取值类型",
+    "数据格式",
+    "格式声明",
     "类型",
     "输入长度",
     "长度",
@@ -147,6 +157,7 @@ _TEXT_FIELD_REQUIRED_NAMES = {
     "是否必须",
     "是否必填",
     "是否必要",
+    "必选标志",
     "必须",
     "必填",
     "必输",
@@ -156,6 +167,10 @@ _TEXT_FIELD_DESCRIPTION_NAMES = {
     "中文名称",
     "字段描述",
     "参数描述",
+    "参数含义",
+    "备注说明",
+    "补充说明",
+    "含义",
     "说明",
 }
 _TEXT_FIELD_IGNORE = {
@@ -228,6 +243,12 @@ class DocumentEvidence:
     transaction_definitions: list[dict[str, Any]] = field(default_factory=list)
     #: XML 报文示例的根元素与子元素拼写，用于对齐注解大小写。
     xml_samples: list[dict[str, Any]] = field(default_factory=list)
+    #: DOCX 归一化后的阅读流 Markdown（表格为块占位符）。
+    markdown: str = ""
+    #: 表格块 sidecar：二维矩阵、行列表头数、rowspan/colspan 与来源锚点。
+    table_sidecar: list[dict[str, Any]] = field(default_factory=list)
+    #: 有序块序列（heading/paragraph/table/figure/pagebreak）的轻量描述。
+    reading_blocks: list[dict[str, Any]] = field(default_factory=list)
 
     def general_payload(self) -> dict[str, Any]:
         """Return bounded transaction-list evidence for the legacy caller."""
@@ -662,6 +683,10 @@ def _text_field_tables(paragraphs: list[str]) -> list[dict[str, Any]]:
     index = 0
     while index < len(paragraphs):
         text = paragraphs[index].strip()
+        if _split_delimited_row(text) is not None:
+            # 制表符/管道分隔的行交给列结构还原通道，避免被当成单元格流。
+            index += 1
+            continue
         discovered = _text_transaction_code(text)
         if discovered and (
             "接口" in text
@@ -691,7 +716,11 @@ def _text_field_tables(paragraphs: list[str]) -> list[dict[str, Any]]:
         has_description = any(
             item in _TEXT_FIELD_DESCRIPTION_NAMES for item in window
         )
-        if not (has_type and has_required and has_description and current_code):
+        if not (
+            has_type
+            and (has_required or has_description)
+            and current_code
+        ):
             index += 1
             continue
 
@@ -817,38 +846,374 @@ def _text_field_tables(paragraphs: list[str]) -> list[dict[str, Any]]:
                 }
             )
         index = max(cursor, index + 1)
+    return result + _delimited_field_tables(paragraphs)
+
+
+def _split_delimited_row(text: str) -> list[str] | None:
+    """Return cells when a paragraph line carries tab/pipe separated columns."""
+    if "\t" in text:
+        parts = text.split("\t")
+    elif text.count("|") >= 2:
+        parts = text.strip().strip("|").split("|")
+    else:
+        return None
+    cells = [_clean(part) for part in parts]
+    if sum(1 for cell in cells if cell) < 2:
+        return None
+    return cells
+
+
+def _rows_to_records(
+    headers: list[str], rows: list[list[str]]
+) -> list[dict[str, str]]:
+    records: list[dict[str, str]] = []
+    for row in rows:
+        record: dict[str, str] = {}
+        for index, header in enumerate(headers):
+            value = row[index] if index < len(row) else ""
+            if header in record and not value:
+                continue
+            key = header
+            suffix = 2
+            while key in record:
+                key = f"{header}#{suffix}"
+                suffix += 1
+            record[key] = value
+        if any(record.values()):
+            records.append(record)
+    return records
+
+
+def _record_direction(record: dict[str, str], titles: list[str]) -> str | None:
+    for row in (record, {str(index): value for index, value in enumerate(titles)}):
+        for value in row.values():
+            lowered = str(value).casefold()
+            if any(term in lowered for term in ("请求", "输入", "request")):
+                return "request"
+            if any(term in lowered for term in ("响应", "应答", "输出", "response")):
+                return "response"
+    return None
+
+
+def _delimited_field_tables(paragraphs: list[str]) -> list[dict[str, Any]]:
+    """Re-align paragraphs that kept their tab/pipe columns into field tables."""
+    result: list[dict[str, Any]] = []
+    run: list[list[str]] = []
+    run_start: int | None = None
+    run_code: str | None = None
+    run_direction: str | None = None
+    current_code: str | None = None
+    current_direction: str | None = None
+
+    def flush() -> None:
+        nonlocal run, run_start, run_code, run_direction
+        if len(run) < 2 or run_start is None:
+            run, run_start, run_code, run_direction = [], None, None, None
+            return
+        matrix = [
+            row for row in run if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in row)
+        ]
+        start = run_start
+        run, run_start = [], None
+        if len(matrix) < 2:
+            run_code = run_direction = None
+            return
+        headers, rows = parse_table_matrix(matrix)
+        code = run_code
+        direction = run_direction
+        if classify_table(headers) != FIELD_TABLE:
+            run_code = run_direction = None
+            return
+        records = _rows_to_records(headers, rows)
+        if not records:
+            run_code = run_direction = None
+            return
+        if code is None:
+            for row in matrix:
+                for cell in row:
+                    code = _text_transaction_code(cell)
+                    if code:
+                        break
+                if code:
+                    break
+        if code is None:
+            # 没有交易锚点的普通管道文本不作为字段证据。
+            run_code = run_direction = None
+            return
+        if direction is None:
+            direction = _record_direction(records[0], headers)
+        title = f"{code or '文本表格'} {direction or ''}".strip()
+        result.append(
+            {
+                "tableIndex": f"text-matrix-{start}",
+                "title": title,
+                "transactionCode": code,
+                "direction": direction,
+                "headers": headers,
+                "rows": records,
+                "channel": "text",
+                "confidence": 0.6,
+            }
+        )
+        run_code = run_direction = None
+
+    for index, paragraph in enumerate(paragraphs):
+        text = paragraph.strip()
+        discovered = _text_transaction_code(text)
+        if discovered and (
+            "接口" in text
+            or "交易" in text
+            or "服务" in text
+            or "service" in text.casefold()
+        ):
+            current_code = discovered
+        else:
+            section_code = section_heading_interface_code(text)
+            if section_code:
+                current_code = section_code
+        lowered = text.casefold()
+        if any(term in lowered for term in ("请求", "输入", "request")):
+            current_direction = "request"
+        elif any(term in lowered for term in ("响应", "应答", "输出", "response")):
+            current_direction = "response"
+        cells = _split_delimited_row(text)
+        if cells is None:
+            flush()
+            continue
+        row_direction = _record_direction(
+            {str(position): cell for position, cell in enumerate(cells)}, []
+        )
+        if run:
+            width = len(run[0])
+            if len(cells) < width:
+                cells = cells + [""] * (width - len(cells))
+            elif len(cells) > width:
+                cells = [*cells[: width - 1], "\t".join(cells[width - 1 :])]
+            if row_direction and run_direction and row_direction != run_direction:
+                header = run[0]
+                flush()
+                # 同一张物理表里“输入/输出”两段共用表头，重排后拆成两张逻辑表。
+                run = [header]
+                run_start = index
+                run_code = current_code
+                run_direction = row_direction
+        if not run:
+            run_start = index
+            run_code = current_code
+            run_direction = current_direction or row_direction
+        run.append(cells)
+        if row_direction:
+            run_direction = row_direction
+    flush()
     return result
 
 
-def _raw_docx_tables(path: Path) -> list[dict[str, Any]]:
-    document = Document(path)
-    blocks = list(document.iter_inner_content())
+_DIRECTION_LABEL_MAX = 24
+
+
+def _visual_direction(text: str) -> str | None:
+    """Only short labels such as 请求内容/应答内容 flip the direction."""
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > _DIRECTION_LABEL_MAX:
+        return None
+    lowered = stripped.casefold()
+    if any(term in lowered for term in ("请求", "输入", "request")):
+        return "request"
+    if any(term in lowered for term in ("响应", "应答", "输出", "response")):
+        return "response"
+    return None
+
+
+def _figure_visual_items(blocks: list[Any]) -> list[dict[str, Any]]:
+    """Attach the surrounding section/direction context to each figure OCR."""
+    items: list[dict[str, Any]] = []
+    transaction_code: str | None = None
+    heading = ""
+    section_heading = ""
+    direction: str | None = None
+    for block in blocks:
+        if block.kind in {"heading", "paragraph"} and block.text:
+            text = block.text.strip()
+            discovered = _text_transaction_code(text)
+            section_code = None
+            if discovered and any(term in text for term in ("接口", "交易", "服务")):
+                transaction_code = discovered
+            else:
+                section_code = section_heading_interface_code(text)
+                if section_code:
+                    transaction_code = section_code
+            detected = _visual_direction(text)
+            if detected:
+                direction = detected
+            if block.kind == "heading":
+                heading = text
+                if discovered or section_code or _section_id(text):
+                    # Direction labels such as 请求内容 must not overwrite the
+                    # numbered interface heading that owns the table.
+                    section_heading = text
+            continue
+        if block.kind != "figure" or block.figure is None:
+            continue
+        figure = block.figure
+        rows = figure.get("ocrRows") or []
+        text = block.text or figure.get("ocrText") or ""
+        if not rows and not text:
+            continue
+        try:
+            confidence = float(figure.get("ocrConfidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        items.append(
+            {
+                "blockOrdinal": block.ordinal,
+                "anchor": block.anchor,
+                "transactionCode": transaction_code,
+                "contextHeading": section_heading or heading,
+                "direction": direction,
+                "confidence": confidence,
+                "rows": rows,
+                "text": text,
+                "engine": figure.get("ocrEngine") or "",
+                "error": figure.get("ocrError") or "",
+            }
+        )
+    return items
+
+
+def _visual_field_tables(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Visual channel: rebuild field tables from OCR-reconstructed matrices.
+
+    Each item carries the nearest section heading and request/response label so
+    an image-only table keeps the same transaction attribution as a native one.
+    """
+    if not items:
+        return []
+    result: list[dict[str, Any]] = []
+    for position, item in enumerate(items):
+        rows = item.get("rows") or []
+        text = str(item.get("text") or "")
+        if not rows and not text:
+            continue
+        lines: list[str] = []
+        heading = str(item.get("contextHeading") or "")
+        if heading:
+            lines.append(heading)
+        code = str(item.get("transactionCode") or "")
+        if code:
+            lines.append(f"接口代码：{code}")
+        direction = item.get("direction")
+        if direction:
+            lines.append("请求内容" if direction == "request" else "应答内容")
+        if rows:
+            lines.extend("\t".join(str(cell) for cell in row) for row in rows)
+        else:
+            lines.extend(line for line in text.splitlines() if line.strip())
+        for table in _delimited_field_tables(lines):
+            table["channel"] = "visual"
+            try:
+                table["confidence"] = float(item.get("confidence") or 0.5)
+            except (TypeError, ValueError):
+                table["confidence"] = 0.5
+            table["tableIndex"] = (
+                f"visual-{item.get('blockOrdinal', position)}-"
+                f"{table.get('tableIndex')}"
+            )
+            if not table.get("transactionCode") and code:
+                table["transactionCode"] = code
+            if not table.get("direction") and direction:
+                table["direction"] = direction
+            resolved_code = str(table.get("transactionCode") or "")
+            table.setdefault(
+                "identifierSource",
+                "SECTION_HEADING"
+                if resolved_code.startswith("SECTION_")
+                else ("TRANSACTION_CODE" if resolved_code else None),
+            )
+            table["contextHeading"] = heading
+            table["messageSection"] = None
+            table["frameSection"] = None
+            label = "请求内容" if table.get("direction") == "request" else (
+                "应答内容" if table.get("direction") == "response" else ""
+            )
+            table["title"] = f"{heading or resolved_code} {label}".strip()
+            result.append(table)
+    return result
+
+
+def _field_name_from_row(row: dict[str, Any]) -> str:
+    for key in ("字段名称", "字段名称#2", "参数名", "数据内容", "数据项"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return re.sub(r"\s+", "", value).casefold()
+    return ""
+
+
+def _fuse_field_tables(
+    *channels: tuple[float, str, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Merge evidence channels by confidence instead of choosing one channel.
+
+    The first (highest-confidence) channel keeps its table boundaries because
+    continuation tables depend on them. Lower-confidence channels only fill
+    missing transactions/directions or add field rows not seen before.
+    """
+    result: list[dict[str, Any]] = []
+    primary: dict[tuple[str, str], dict[str, Any]] = {}
+    for channel_index, (confidence, channel, tables) in enumerate(channels):
+        for table in tables:
+            item = dict(table)
+            item.setdefault("channel", channel)
+            item.setdefault("confidence", confidence)
+            key = (
+                str(item.get("transactionCode") or ""),
+                str(item.get("direction") or ""),
+            )
+            if channel_index == 0:
+                result.append(item)
+                primary.setdefault(key, item)
+                continue
+            anchor = primary.get(key)
+            if anchor is None:
+                result.append(item)
+                primary[key] = item
+                continue
+            known = {
+                _field_name_from_row(row) for row in anchor.get("rows", [])
+            }
+            extra = [
+                row
+                for row in item.get("rows", [])
+                if _field_name_from_row(row) and _field_name_from_row(row) not in known
+            ]
+            if extra:
+                anchor.setdefault("rows", []).extend(extra)
+                anchor.setdefault("mergedChannels", []).append(channel)
+    return result
+
+
+def _raw_docx_tables(flow: ReadingFlow) -> list[dict[str, Any]]:
+    blocks = flow.blocks
     result: list[dict[str, Any]] = []
     table_index = 0
-    for block_index, block in enumerate(blocks, start=1):
-        if not isinstance(block, Table):
+    for position, block in enumerate(blocks):
+        if block.kind != "table" or block.table is None:
             continue
         before = [
-            text
-            for candidate in blocks[max(0, block_index - 7) : block_index - 1]
-            if isinstance(candidate, Paragraph)
-            for text in [_clean(candidate.text)]
-            if text
+            item.text
+            for item in blocks[max(0, position - 7) : position]
+            if item.kind in {"heading", "paragraph", "figure"} and item.text
         ][-4:]
         after = [
-            text
-            for candidate in blocks[block_index : block_index + 4]
-            if isinstance(candidate, Paragraph)
-            for text in [_clean(candidate.text)]
-            if text
+            item.text
+            for item in blocks[position + 1 : position + 5]
+            if item.kind in {"heading", "paragraph", "figure"} and item.text
         ][:2]
-        rows = [[_clean(cell.text) for cell in row.cells] for row in block.rows]
         result.append(
             {
                 "index": table_index,
-                "blockOrdinal": block_index,
+                "blockOrdinal": block.ordinal,
                 "sourceLocation": f"DOCX 表格 {table_index + 1}",
-                "rows": rows,
+                "rows": [list(row) for row in block.table.rows],
                 "contextBefore": before,
                 "contextAfter": after,
             }
@@ -992,40 +1357,67 @@ def _field_table_evidence(
 
 
 def load_document_evidence(
-    path: Path, *, header_mapper: Any | None = None
+    path: Path,
+    *,
+    header_mapper: Any | None = None,
+    ocr_callable: Any | None = None,
 ) -> DocumentEvidence:
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"接口文档不存在: {resolved}")
+
+    markdown = ""
+    table_sidecar: list[dict[str, Any]] = []
+    reading_blocks: list[dict[str, Any]] = []
 
     if resolved.suffix.lower() == ".docx":
         kind = sniff_document_format(resolved)
         if kind != "docx":
             raise DocumentFormatError(describe_document_format(kind))
         document = Document(resolved)
-        paragraph_items: list[tuple[int, int, str]] = []
+        flow = build_reading_flow(document, ocr_callable=ocr_callable)
+        paragraph_items: list[tuple[int, int, str, str]] = []
         paragraph_ordinal = 0
-        for block_ordinal, block in enumerate(document.iter_inner_content(), start=1):
-            if not isinstance(block, Paragraph):
+        for block in flow.blocks:
+            if block.kind not in {"heading", "paragraph", "figure"}:
+                continue
+            if not block.text:
                 continue
             paragraph_ordinal += 1
-            text = _clean(block.text)
-            if text:
-                paragraph_items.append((paragraph_ordinal, block_ordinal, text))
-        paragraphs = [text for _, _, text in paragraph_items]
+            paragraph_items.append(
+                (
+                    paragraph_ordinal,
+                    block.ordinal,
+                    block.text,
+                    "figure" if block.kind == "figure" else "paragraph",
+                )
+            )
+        paragraphs = [text for _, _, text, _kind in paragraph_items]
+        text_paragraphs = [
+            text for _, _, text, kind in paragraph_items if kind != "figure"
+        ]
+        visual_items = _figure_visual_items(flow.blocks)
         fragments = [
             {
                 "fragmentId": f"P{index:04d}",
-                "kind": "paragraph",
+                "kind": fragment_kind,
                 "ordinal": index,
                 "blockOrdinal": block_ordinal,
                 "sourceLocation": f"DOCX 段落 {index}",
                 "text": text,
             }
-            for index, block_ordinal, text in paragraph_items
+            for index, block_ordinal, text, fragment_kind in paragraph_items
         ]
-        raw_tables = _raw_docx_tables(resolved)
-        parsed = parse_docx(resolved, header_mapper=header_mapper)
+        raw_tables = _raw_docx_tables(flow)
+        markdown = flow.markdown
+        table_sidecar = list(flow.sidecar)
+        reading_blocks = [block.as_dict() for block in flow.blocks]
+        parsed = parse_docx(
+            resolved,
+            header_mapper=header_mapper,
+            document=document,
+            reading_flow=flow,
+        )
         section_http_tokens = _section_http_tokens(paragraphs)
         transaction_definitions = [
             {
@@ -1061,14 +1453,19 @@ def load_document_evidence(
                 )
                 if token:
                     sample["interfaceCode"] = token.upper()
-        field_tables = [
+        structure_field_tables = [
             item
             for table in parsed.tables
             if table.kind == FIELD_TABLE
             for item in _field_table_evidence(table, section_http_tokens)
         ]
-        if not field_tables:
-            field_tables = _text_field_tables(paragraphs)
+        text_field_tables = _text_field_tables(text_paragraphs)
+        visual_field_tables = _visual_field_tables(visual_items)
+        field_tables = _fuse_field_tables(
+            (0.9, "structure", structure_field_tables),
+            (0.6, "text", text_field_tables),
+            (0.5, "visual", visual_field_tables),
+        )
         code_tables = [
             {
                 "tableIndex": table.index,
@@ -1161,4 +1558,7 @@ def load_document_evidence(
         redaction_count=redaction_count,
         transaction_definitions=redact_value(transaction_definitions),
         xml_samples=redact_value(xml_samples),
+        markdown=redact_value(markdown),
+        table_sidecar=redact_value(table_sidecar),
+        reading_blocks=redact_value(reading_blocks),
     )

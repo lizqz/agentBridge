@@ -295,6 +295,7 @@ class TaskTrace:
     errors: list[str]
     response_sha256: str | None = None
     reused: bool = False
+    skipped: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -304,6 +305,7 @@ class TaskTrace:
             "errors": self.errors,
             "responseSha256": self.response_sha256,
             "reused": self.reused,
+            "skipped": self.skipped,
         }
 
 
@@ -4036,6 +4038,359 @@ def _ground_nested_fields(
     return errors
 
 
+_COVERAGE_NAME_KEYS = (
+    "字段名称",
+    "字段名称#2",
+    "参数名",
+    "数据内容",
+    "数据项",
+    "节点属性",
+)
+_COVERAGE_SKIP_NAMES = {
+    "字段名称",
+    "参数名",
+    "节点",
+    "数据内容",
+    "项目",
+    "方向",
+    "备注",
+    "说明",
+}
+_COVERAGE_GROUP_HINTS = ("多条记录", "以下记录", "以下数据项")
+_COVERAGE_DATA_TYPE_RE = re.compile(
+    r"^(?:char|varchar|string|text|number|numeric|decimal|int|integer|long|"
+    r"bool|boolean|date|datetime|timestamp|object|array|list|binary|bytes)"
+    r"\s*(?:\([^)]*\))?$",
+    re.IGNORECASE,
+)
+
+
+def _coverage_row_name(row: Any) -> tuple[str, str] | None:
+    """Return ``(normalized, display)`` for one evidence row, skipping wrappers."""
+    if not isinstance(row, dict):
+        return None
+    for key in _COVERAGE_NAME_KEYS:
+        raw = str(row.get(key) or "").strip()
+        if not raw:
+            continue
+        if raw in _COVERAGE_SKIP_NAMES or raw.casefold() in _COVERAGE_SKIP_NAMES:
+            return None
+        if any(hint in raw for hint in _COVERAGE_GROUP_HINTS):
+            return None
+        if _COVERAGE_DATA_TYPE_RE.match(raw):
+            return None
+        normalized = normalize_for_evidence(raw)
+        if normalized:
+            return normalized, raw
+        return None
+    return None
+
+
+def _coverage_section_label(table: dict[str, Any]) -> str:
+    for key in ("contextHeading", "title"):
+        value = str(table.get(key) or "").strip()
+        if value:
+            return value
+    return str(
+        table.get("messageSection") or table.get("frameSection") or ""
+    ).strip()
+
+
+def _coverage_row_direction(rows: list[Any]) -> str | None:
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        value = " ".join(
+            str(row.get(key) or "") for key in ("项目", "方向", "报文方向")
+        ).casefold()
+        if any(term in value for term in ("输入", "请求", "request")):
+            return "request"
+        if any(term in value for term in ("输出", "响应", "应答", "response")):
+            return "response"
+    return None
+
+
+def _coverage_name_map(rows: list[Any]) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for row in rows:
+        name = _coverage_row_name(row)
+        if name is None:
+            continue
+        normalized, display = name
+        result.setdefault(normalized, {"name": display, "description": ""})
+    return result
+
+
+def _payload_field_map(fields: Any) -> dict[str, dict[str, Any]]:
+    """Collect recursive field attributes keyed by normalized name."""
+    result: dict[str, dict[str, Any]] = {}
+    for field in fields or []:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("name") or "").strip()
+        normalized = normalize_for_evidence(name)
+        if normalized:
+            result.setdefault(
+                normalized,
+                {
+                    "name": name,
+                    "description": str(field.get("description") or ""),
+                    "group": bool(field.get("subFields") or field.get("children")),
+                },
+            )
+        for child_key in ("subFields", "children"):
+            for key, info in _payload_field_map(field.get(child_key)).items():
+                result.setdefault(key, info)
+    return result
+
+
+def _coverage_matches(mapping: dict[str, Any], target: str) -> bool:
+    """Exact, containment or description match against a normalized name."""
+    if not target:
+        return False
+    if target in mapping:
+        return True
+    for normalized, info in mapping.items():
+        if not normalized or not isinstance(info, dict):
+            continue
+        if _coverage_alias(normalized, target):
+            return True
+        description = normalize_for_evidence(info.get("description"))
+        if description and _coverage_alias(description, target):
+            return True
+    return False
+
+
+def _coverage_subsequence(short: str, long: str) -> bool:
+    iterator = iter(long)
+    return all(character in iterator for character in short)
+
+
+def _coverage_alias(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    if len(left) < 2 or len(right) < 2:
+        return False
+    if left in right or right in left:
+        return True
+    if len(left) >= 3 and len(right) >= 3:
+        # 错误码 / 错误代码, 错误描述 / 错误代码描述 keep the same characters
+        # in order even though the table and XML sample spell them differently.
+        return _coverage_subsequence(left, right) or _coverage_subsequence(
+            right, left
+        )
+    return False
+
+
+_XML_ELEMENT_RE = re.compile(
+    r"<([A-Za-z_][\w.\-]*)[^>]*>([^<>]*)</\1>"
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _xml_element_texts(raw: str) -> list[tuple[str, str]]:
+    """Return ``(tag, text)`` for leaf elements that carry Chinese labels."""
+    result: list[tuple[str, str]] = []
+    for match in _XML_ELEMENT_RE.finditer(str(raw or "")):
+        tag = match.group(1)
+        text = re.sub(r"\s+", " ", match.group(2)).strip()
+        if not text or "<" in text or ">" in text:
+            continue
+        if not _CJK_RE.search(text):
+            continue
+        text = re.sub(r"^[^：:]{1,12}[：:]\s*", "", text)
+        if not _CJK_RE.search(text):
+            continue
+        result.append((tag, text))
+    return result
+
+
+def _xml_coverage_errors(
+    xml_samples: list[dict[str, Any]],
+    code: str,
+    expected: dict[str, dict[str, str]],
+    actual: dict[str, dict[str, Any]],
+) -> list[str]:
+    errors: list[str] = []
+    for sample in xml_samples:
+        label = str(sample.get("contextHeading") or code)
+        limit = 0
+        for tag, text in _xml_element_texts(sample.get("rawText") or ""):
+            normalized = normalize_for_evidence(text)
+            if not normalized:
+                continue
+            if _coverage_matches(expected, normalized) or _coverage_matches(
+                actual, normalized
+            ):
+                continue
+            errors.append(
+                f"章节 {label} 的 XML 示例元素 <{tag}> 文本 {text!r} 未出现在字段表中"
+            )
+            limit += 1
+            if limit >= 5:
+                break
+    return errors
+
+
+def _field_table_coverage_errors(
+    value: dict[str, Any], evidence: DocumentEvidence
+) -> list[str]:
+    """Compare extracted fields with the document's per-section field sets.
+
+    Counting the lower bound cannot catch a table that carries the right number
+    of fields from the wrong section. This gate groups evidence by
+    ``(transactionCode, direction, section heading)`` and checks the field sets
+    themselves, so missing fields, section mix-ups and cross-transaction
+    swallowing are reported with the section and field names.
+    """
+    if not isinstance(value, dict):
+        return []
+    code = str(value.get("transactionCode") or "")
+    if not code:
+        return []
+    errors: list[str] = []
+
+    section_sets: dict[tuple[str, str, str], dict[str, dict[str, str]]] = {}
+    for table in evidence.field_tables:
+        table_code = str(table.get("transactionCode") or "")
+        if not table_code:
+            continue
+        direction = str(table.get("direction") or "")
+        rows = table.get("rows") or []
+        if direction not in {"request", "response"}:
+            direction = _coverage_row_direction(rows) or ""
+        if not direction:
+            continue
+        names = _coverage_name_map(rows)
+        if not names:
+            continue
+        label = _coverage_section_label(table) or table_code
+        section_sets.setdefault((table_code, direction, label), {}).update(names)
+
+    code_sections = {
+        key: names for key, names in section_sets.items() if key[0] == code
+    }
+    expected_by_direction: dict[str, dict[str, dict[str, str]]] = {
+        "request": {},
+        "response": {},
+    }
+    labels_by_direction: dict[str, list[str]] = {"request": [], "response": []}
+    for (_table_code, direction, label), names in code_sections.items():
+        expected_by_direction[direction].update(names)
+        if label not in labels_by_direction[direction]:
+            labels_by_direction[direction].append(label)
+
+    actual_by_direction = {
+        "request": _payload_field_map(value.get("requestFields")),
+        "response": _payload_field_map(value.get("responseFields")),
+    }
+    has_evidence = {key[1] for key in code_sections}
+    for direction in ("request", "response"):
+        if direction not in has_evidence:
+            continue
+        expected = expected_by_direction[direction]
+        actual = actual_by_direction[direction]
+        labels = labels_by_direction[direction]
+        section_label = "；".join(labels) if labels else code
+        direction_label = "请求" if direction == "request" else "应答"
+        if not value.get(f"{direction}Fields"):
+            errors.append(
+                f"章节 {section_label} 存在{direction_label}字段表，"
+                f"但 {direction}Fields 为空"
+            )
+            continue
+        missing = [
+            info["name"]
+            for normalized, info in expected.items()
+            if not _coverage_matches(actual, normalized)
+        ]
+        extra = [
+            info
+            for normalized, info in actual.items()
+            if not info.get("group") and not _coverage_matches(expected, normalized)
+        ]
+        if missing:
+            errors.append(
+                f"章节 {section_label} 的{direction_label}字段缺失："
+                f"{'、'.join(missing)}"
+            )
+        if not extra:
+            continue
+        foreign: list[str] = []
+        for info in extra:
+            normalized = normalize_for_evidence(info["name"])
+            owner = next(
+                (
+                    (other_code, label)
+                    for (other_code, other_direction, label), names in section_sets.items()
+                    if not (other_code == code and label in labels)
+                    and other_direction == direction
+                    and _coverage_matches(names, normalized)
+                ),
+                None,
+            )
+            if owner:
+                foreign.append(
+                    f"{info['name']}（章节 {owner[1]}，交易码 {owner[0]}）"
+                )
+            else:
+                foreign.append(str(info["name"]))
+        errors.append(
+            f"章节 {section_label} 的{direction_label}字段不属于该章节："
+            f"{'；'.join(foreign)}"
+        )
+        actual_names = {
+            normalized
+            for normalized, info in actual.items()
+            if not info.get("group")
+        }
+        wrong_section = next(
+            (
+                (other_code, label)
+                for (other_code, other_direction, label), names in section_sets.items()
+                if not (other_code == code and label in labels)
+                and other_direction == direction
+                and other_code != code
+                and len(names) == len(actual_names)
+                and all(
+                    _coverage_matches(names, name) for name in actual_names
+                )
+            ),
+            None,
+        )
+        if wrong_section is not None:
+            errors.append(
+                f"章节 {section_label} 的{direction_label}字段数量一致但字段集合不匹配，"
+                f"疑似章节归属错误：当前字段实际属于章节 {wrong_section[1]}"
+                f"（交易码 {wrong_section[0]}）"
+            )
+
+    xml_samples = [
+        sample
+        for sample in evidence.xml_samples
+        if str(sample.get("interfaceCode") or "") == code
+    ]
+    if xml_samples:
+        expected_all: dict[str, dict[str, str]] = {}
+        for names in code_sections.values():
+            expected_all.update(names)
+        actual_all: dict[str, dict[str, Any]] = {}
+        for direction in ("request", "response"):
+            actual_all.update(actual_by_direction[direction])
+        if not actual_all and not expected_all:
+            errors.append("文档存在 XML 报文示例，但字段表为空")
+        else:
+            errors.extend(
+                _xml_coverage_errors(
+                    xml_samples,
+                    code,
+                    expected_all,
+                    actual_all,
+                )
+            )
+    return errors
+
+
 def _ground_field_table(value: dict[str, Any], evidence: DocumentEvidence) -> list[str]:
     errors: list[str] = []
     if not _evidence_contains(evidence, value["transactionCode"]):
@@ -4325,6 +4680,7 @@ class NarrowTaskRunner:
         schema_group: str,
         ground: Callable[[Any, DocumentEvidence], list[str]],
         ground_evidence: DocumentEvidence | None = None,
+        coverage: Callable[[Any], list[str]] | None = None,
     ) -> tuple[Any | None, list[str]]:
         previous_errors: list[str] = []
         attempts_used = 0
@@ -4364,9 +4720,10 @@ class NarrowTaskRunner:
                         TaskTrace(
                             task_id=task_id,
                             attempt=attempt,
-                            passed=True,
+                            passed=False,
                             errors=[skip_message],
                             response_sha256=response_sha256,
+                            skipped=True,
                         )
                     )
                     LOGGER.info(
@@ -4396,6 +4753,8 @@ class NarrowTaskRunner:
                         validate_group(schema_group, schema_value, self.schema_path)
                     )
                     errors.extend(ground(transformed, ground_evidence or self.evidence))
+                    if coverage is not None:
+                        errors.extend(coverage(transformed))
             except LLMRequestError as error:
                 # 网关/超时类失败不重试：SDK 内部重试已关闭，再用多轮 attempt 放大
                 # 只会把一次 120s 的超时拖成几分钟的"无响应"
@@ -4788,6 +5147,7 @@ def extract_document_to_ir(
                 field_table,
                 wrap_field_table=True,
             )
+            errors.extend(_field_table_coverage_errors(field_table, evidence))
         else:
             scoped_evidence = evidence.transaction_evidence(
                 transaction_code, transaction_codes
@@ -4812,6 +5172,7 @@ def extract_document_to_ir(
                 "fieldTables",
                 _ground_field_table,
                 scoped_evidence,
+                coverage=lambda table: _field_table_coverage_errors(table, evidence),
             )
         if field_table is None:
             pending.append(

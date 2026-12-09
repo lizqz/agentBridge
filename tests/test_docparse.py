@@ -346,6 +346,35 @@ class ContentHeaderInferenceTests(unittest.TestCase):
         self.assertEqual(0, len(parsed.field_tables))
         self.assertEqual([0], parsed.skipped_table_indices)
 
+    def test_semantic_columns_do_not_need_header_names_or_required_column(self):
+        document = Document()
+        document.add_heading("语义字段接口（SEM001）", level=2)
+        document.add_heading("请求参数", level=3)
+        table = document.add_table(rows=3, cols=4)
+        for cell, value in zip(
+            table.rows[0].cells, ("列一", "列二", "列三", "列四")
+        ):
+            cell.text = value
+        for row, values in zip(
+            table.rows[1:],
+            (
+                ("输入", "身份证号", "String(18)", "证件号码"),
+                ("输入", "姓名", "日期", "借款人姓名"),
+            ),
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        buffer = BytesIO()
+        document.save(buffer)
+
+        parsed = parse_docx(buffer.getvalue())
+
+        self.assertEqual(1, len(parsed.field_tables))
+        table_result = parsed.field_tables[0]
+        self.assertEqual("字段名称", table_result.headers[1])
+        self.assertEqual("数据类型", table_result.headers[2])
+        self.assertEqual("身份证号", table_result.rows[0][1])
+
     def test_content_inference_does_not_misclassify_code_table(self):
         document = Document()
         document.add_heading("数据字典", level=1)
