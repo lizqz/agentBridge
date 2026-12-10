@@ -3285,6 +3285,11 @@ _HEX_CIPHERTEXT_RE = re.compile(
     r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"
 )
 
+_SESSION_KEY_LENGTH_RE = re.compile(
+    r"(?:lengthBytes|会话密钥(?:长度|字节数)?)\s*(?:[=:：]|为)?\s*(\d{1,2})(?!\d)",
+    re.IGNORECASE,
+)
+
 _ENVELOPE_ID = "COMMON_MESSAGE_ENVELOPE"
 _DEFAULT_ENVELOPE_WRAPPER = {
     "rootElement": "message",
@@ -3408,11 +3413,56 @@ def _document_ciphertext_encoding(evidence: DocumentEvidence) -> str | None:
     return None
 
 
+def _document_session_key_length(
+    evidence: DocumentEvidence, token: str
+) -> int | dict[str, str]:
+    """会话密钥长度：文档写明就用真实值，否则留部署占位符。
+
+    schema 的 ``SessionKeyPolicy`` 要求 ``perMessage`` 与 ``lengthBytes`` 同时存在，
+    缺失会让结构化策略校验失败并产生无谓 pending。
+    """
+    match = _SESSION_KEY_LENGTH_RE.search(evidence.text)
+    if match:
+        length = int(match.group(1))
+        if 16 <= length <= 64:
+            return length
+    return _deployment_placeholder(f"TBD_{token}_SESSION_KEY_LENGTH")
+
+
 def _deployment_placeholder(reference_name: str) -> dict[str, str]:
     return {
         "referenceType": "DEPLOYMENT_PLACEHOLDER",
         "referenceName": reference_name,
     }
+
+
+#: schema 要求 ``^TBD_[A-Z0-9][A-Z0-9_]{2,123}$``，token 上限留出后缀空间。
+_PLACEHOLDER_TOKEN_MAX = 96
+
+
+def _placeholder_tokens(transaction_codes: list[str]) -> list[str]:
+    """把交易码映射为合法的占位符 token，并保证同一批次内不撞名。
+
+    交易码可能含 ``.``、``-`` 等非 ``[A-Z0-9_]`` 字符（如 ``4.1``），必须折叠为
+    下划线，否则 ``TBD_4.1_CRYPTO_ENABLED`` 不满足 schema。折叠会带来新的撞名
+    （``4.1`` 与 ``4-1`` 都变成 ``4_1``），因此重复项追加数字后缀。
+    """
+    tokens: list[str] = []
+    used: set[str] = set()
+    for code in transaction_codes:
+        base = re.sub(r"[^A-Z0-9_]", "_", str(code).upper())
+        base = re.sub(r"_+", "_", base).strip("_")
+        base = base[:_PLACEHOLDER_TOKEN_MAX].strip("_")
+        if not base:
+            base = "TRANSACTION"
+        token = base
+        suffix = 2
+        while token in used:
+            token = f"{base}_{suffix}"
+            suffix += 1
+        used.add(token)
+        tokens.append(token)
+    return tokens
 
 
 def _none_cryptography(transaction_codes: list[str]) -> dict[str, Any]:
@@ -3423,7 +3473,7 @@ def _none_cryptography(transaction_codes: list[str]) -> dict[str, Any]:
             "transactionCode": code,
             "schemeId": "NONE",
             "enabledReference": _deployment_placeholder(
-                f"TBD_{str(code).upper()}_CRYPTO_ENABLED"
+                f"TBD_{token}_CRYPTO_ENABLED"
             ),
             "algorithms": {
                 "keyTransport": "NONE",
@@ -3434,7 +3484,9 @@ def _none_cryptography(transaction_codes: list[str]) -> dict[str, Any]:
             "ciphertextEncoding": "NONE",
             "keyReferences": [],
         }
-        for code in transaction_codes
+        for code, token in zip(
+            transaction_codes, _placeholder_tokens(transaction_codes)
+        )
     ]
     return {
         "globalSwitchReference": _deployment_placeholder(
@@ -3474,10 +3526,10 @@ def _structured_cryptography(
     if not envelope and mode != "ECB":
         return _none_cryptography(transaction_codes)
     encoding = _document_ciphertext_encoding(evidence)
-    per_message = bool(re.search(r"每次请求生成|每报文|permessage", text))
     policies: list[dict[str, Any]] = []
-    for transaction_code in transaction_codes:
-        upper_code = str(transaction_code).upper()
+    for transaction_code, token in zip(
+        transaction_codes, _placeholder_tokens(transaction_codes)
+    ):
         if envelope:
             policy: dict[str, Any] = {
                 "transactionCode": transaction_code,
@@ -3492,19 +3544,22 @@ def _structured_cryptography(
                     {
                         "purpose": "PEER_PUBLIC_KEY",
                         "reference": _deployment_placeholder(
-                            f"TBD_{upper_code}_PEER_PUBLIC_KEY"
+                            f"TBD_{token}_PEER_PUBLIC_KEY"
                         ),
                     },
                     {
                         "purpose": "SELF_PRIVATE_KEY",
                         "reference": _deployment_placeholder(
-                            f"TBD_{upper_code}_SELF_PRIVATE_KEY"
+                            f"TBD_{token}_SELF_PRIVATE_KEY"
                         ),
                     },
                 ],
             }
-            if per_message:
-                policy["sessionKey"] = {"perMessage": True}
+            # ENVELOPE_SM2_SM4 语义上就是每报文临时会话密钥，schema 也强制要求该字段。
+            policy["sessionKey"] = {
+                "perMessage": True,
+                "lengthBytes": _document_session_key_length(evidence, token),
+            }
         else:
             policy = {
                 "transactionCode": transaction_code,
@@ -3519,7 +3574,7 @@ def _structured_cryptography(
                     {
                         "purpose": "STATIC_SYMMETRIC_KEY",
                         "reference": _deployment_placeholder(
-                            f"TBD_{upper_code}_STATIC_SM4_KEY"
+                            f"TBD_{token}_STATIC_SM4_KEY"
                         ),
                     }
                 ],
@@ -3528,11 +3583,11 @@ def _structured_cryptography(
             encoding
             if encoding
             else _deployment_placeholder(
-                f"TBD_{upper_code}_CIPHERTEXT_ENCODING"
+                f"TBD_{token}_CIPHERTEXT_ENCODING"
             )
         )
         policy["enabledReference"] = _deployment_placeholder(
-            f"TBD_{upper_code}_CRYPTO_ENABLED"
+            f"TBD_{token}_CRYPTO_ENABLED"
         )
         policies.append(policy)
     return {
@@ -3863,6 +3918,12 @@ _CRYPTO_EXPLANATION_NAME_MARKERS = (
     "密钥协商",
 )
 _URL_IN_PARAGRAPH_RE = re.compile(r"https?://[^\s，。；;、<>\"']+")
+#: 文档常用“endpointPath：/api/xx”这类裸路径声明端点，不含协议头。
+_ENDPOINT_DECLARATION_RE = re.compile(
+    r"(?:endpointPath|接口地址|请求地址|服务地址|端点地址|endpoint|url)"
+    r"\s*[:：=]\s*[`\"'“”]?([^\s`\"'“”，。；;、<>]+)",
+    re.IGNORECASE,
+)
 
 
 def _drop_crypto_explanation_transactions(
@@ -3910,14 +3971,22 @@ def _drop_crypto_explanation_transactions(
 def _document_http_endpoints(evidence: DocumentEvidence) -> list[str]:
     endpoints: list[str] = []
     seen: set[str] = set()
+
+    def remember(path: str) -> None:
+        if not path or path == "/" or path in seen:
+            return
+        seen.add(path)
+        endpoints.append(path)
+
     for paragraph in evidence.paragraphs:
         for match in _URL_IN_PARAGRAPH_RE.finditer(str(paragraph)):
             url = match.group(0).rstrip("）)]}，。；;、")
-            path = urlparse(url).path
-            if not path or path == "/" or path in seen:
-                continue
-            seen.add(path)
-            endpoints.append(path)
+            remember(urlparse(url).path)
+        for match in _ENDPOINT_DECLARATION_RE.finditer(str(paragraph)):
+            value = match.group(1).rstrip("）)]}，。；;、")
+            remember(
+                urlparse(value).path if "://" in value else value
+            )
     return endpoints
 
 
@@ -3965,6 +4034,9 @@ def _backfill_http_endpoints(
         updated = dict(http)
         if len(codes) == 1 and len(matches) == 1:
             updated["endpointPath"] = matches[0]
+        elif len(codes) == 1 and len(paths) == 1:
+            # 文档只声明了一个端点时，唯一交易直接采用它，避免退化成猜测路径。
+            updated["endpointPath"] = paths[0]
         elif len(codes) == 1 and not paths:
             code = codes[0]
             endpoint = semantic_endpoint_path(_transaction_name(evidence, code), code)
@@ -5111,10 +5183,10 @@ def extract_document_to_ir(
     structured_communications = _structured_communications(
         evidence, transaction_codes
     )
-    structured_mode["cryptography"] = bool(evidence.field_tables) and bool(
-        structured_cryptography.get("policies")
-    )
-    structured_mode["communications"] = bool(evidence.field_tables) and any(
+    # crypto/comms 的结构化证据不依赖字段表：只要证据本身成立就走结构化，
+    # 避免字段表为空时白跑两次 LLM（内网文档常见字段表不可解析）。
+    structured_mode["cryptography"] = bool(structured_cryptography.get("policies"))
+    structured_mode["communications"] = any(
         any(
             key in communication
             for key in ("entryType", "messageFormat", "characterEncoding")
