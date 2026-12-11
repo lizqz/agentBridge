@@ -110,6 +110,11 @@ from webapp.integration_mode import (
     confirm_integration_placements,
     register_cached_integration_archive,
 )
+from webapp.pdf_entry import (
+    PdfEntryRejected,
+    pdf_entry_enabled,
+    prepare_pdf_document,
+)
 from webapp.request_logging import install_request_logging
 
 from webapp.task_store import GenerationTaskStore, TaskArtifact
@@ -135,8 +140,9 @@ TASK_DATABASE = PROJECT_ROOT / "generated" / "agentbridge.sqlite3"
 MAX_SOURCE_PREVIEW_BYTES = 1_000_000
 DEFAULT_DEMO_REPLAY_SECONDS = 60.0
 
-ALLOWED_DOCUMENT_SUFFIXES = {".docx", ".doc", ".md", ".markdown", ".txt"}
+ALLOWED_DOCUMENT_SUFFIXES = {".docx", ".doc", ".md", ".markdown", ".txt", ".pdf"}
 ALLOWED_ARCHIVE_SUFFIXES = {".zip"}
+MAX_PDF_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
 @dataclass
@@ -333,6 +339,9 @@ def _purge_expired_sessions(ttl_seconds: float | None = None) -> list[str]:
 
 def _http_error(error: Exception, *, status_code: int = 400) -> HTTPException:
     detail: dict[str, Any] = {"message": str(error)}
+    error_code = getattr(error, "code", None)
+    if isinstance(error_code, str) and error_code:
+        detail["errorCode"] = error_code
     if isinstance(error, PlacementValidationError):
         detail["issues"] = list(error.issues)
     LOGGER.warning(
@@ -353,12 +362,46 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
             status_code=415,
             detail={"message": f"不支持的文件格式，请上传 {expected} 文件。"},
         )
+    if suffix == ".pdf" and not pdf_entry_enabled():
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "message": "PDF 入口当前未启用，请上传 .docx 文件。",
+                "errorCode": "PDF_ENTRY_DISABLED",
+            },
+        )
     target_dir = UPLOAD_ROOT / uuid4().hex
     target_dir.mkdir(parents=True, exist_ok=False)
     target = target_dir / original_name
     with target.open("wb") as output:
         shutil.copyfileobj(upload.file, output)
     resolved = target.resolve()
+    if suffix == ".pdf":
+        if resolved.stat().st_size > MAX_PDF_UPLOAD_BYTES:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": (
+                        f"PDF 体积超过 {MAX_PDF_UPLOAD_BYTES // (1024 * 1024)}MB，"
+                        "请拆分后重试。"
+                    ),
+                    "errorCode": "PDF_TOO_LARGE",
+                },
+            )
+        kind = sniff_document_format(resolved)
+        if kind != "pdf":
+            shutil.rmtree(target_dir, ignore_errors=True)
+            LOGGER.warning(
+                "上传文件格式与后缀不符 filename=%s suffix=%s actualKind=%s",
+                original_name,
+                suffix,
+                kind,
+            )
+            raise HTTPException(
+                status_code=415,
+                detail={"message": describe_document_format(kind)},
+            )
     if suffix in {".doc", ".docx"}:
         kind = sniff_document_format(resolved)
         invalid = (suffix == ".docx" and kind != "docx") or (
@@ -384,6 +427,17 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
         resolved,
     )
     return resolved
+
+
+def _cleanup_upload_dir(path: Path) -> None:
+    """Remove the per-upload directory created by ``_save_upload`` on rejection."""
+    try:
+        parent = path.resolve().parent
+    except OSError:
+        return
+    if parent.parent != UPLOAD_ROOT.resolve():
+        return
+    shutil.rmtree(parent, ignore_errors=True)
 
 
 def _register_download(path_value: str | Path | None, filename: str | None = None) -> str | None:
@@ -2836,16 +2890,22 @@ def create_app(
         task_mode: str = Form(DEFAULT_TASK_MODE),
         integration_context_id: str = Form(""),
     ) -> dict[str, Any]:
-        document_path = _save_upload(document, ALLOWED_DOCUMENT_SUFFIXES)
+        upload_path = _save_upload(document, ALLOWED_DOCUMENT_SUFFIXES)
+        document_path = upload_path
         LOGGER.info(
             "Agent 会话创建开始 taskMode=%s document=%s integrationContextId=%s",
             task_mode,
-            document_path.name,
+            upload_path.name,
             integration_context_id or "-",
         )
         try:
-            document_path = convert_doc_to_docx(document_path)
-            document_sha256 = _sha256_file(document_path)
+            source_sha256 = _sha256_file(upload_path)
+            if upload_path.suffix.lower() == ".pdf":
+                prepared = prepare_pdf_document(upload_path)
+                document_path = prepared.document_path
+            else:
+                document_path = convert_doc_to_docx(upload_path)
+            document_sha256 = source_sha256
             load_project_env()
             services = WorkflowServices()
             if task_mode == EXTEND_TASK_MODE:
@@ -2874,6 +2934,18 @@ def create_app(
             released_sessions = _release_sessions_for_document(
                 document_sha256, task_mode
             )
+        except PdfEntryRejected as error:
+            _cleanup_upload_dir(upload_path)
+            LOGGER.warning(
+                "PDF 入口校验未通过 document=%s errorCode=%s error=%s",
+                upload_path.name,
+                error.code,
+                error,
+            )
+            raise HTTPException(
+                status_code=error.status_code,
+                detail={"message": error.message, "errorCode": error.code},
+            ) from error
         except Exception as error:  # noqa: BLE001
             LOGGER.exception(
                 "Agent 会话创建失败 taskMode=%s document=%s errorType=%s",

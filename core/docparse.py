@@ -239,6 +239,10 @@ class ParsedTable:
     row_directions: List[Optional[str]]
     section: Optional[str] = None
     heading: str = ""
+    #: 所属接口的章节标题（如“推送核查申请”），用于交易命名。
+    interface_name: str = ""
+    #: 接口标识来源（HTTP_ROUTE/SECTION_HEADING/TRANSACTION_CODE）。
+    identifier_source: Optional[str] = None
     #: 定长帧结构表的位置（HEAD/BODY/TAIL/TYPE）；普通字段表为 None。
     frame_section: Optional[str] = None
     #: 交易定义表解析出的命令字与请求/应答数据包名；其余表为 None。
@@ -565,11 +569,20 @@ def _direction_from_text(text: str) -> Optional[str]:
     return "request" if request else "response"
 
 
+_SAMPLE_FORMAT_TERMS = ("报文格式", "数据格式", "消息格式", "报文示例", "数据示例")
+
+
 def _sample_direction_from_text(text: str) -> Optional[str]:
     if any(term in text for term in _REQUEST_SAMPLE_TERMS):
         return "request"
     if any(term in text for term in _RESPONSE_SAMPLE_TERMS):
         return "response"
+    # “请求报文格式”“响应报文格式”这类标题也直接定义示例方向。
+    if any(term in text for term in _SAMPLE_FORMAT_TERMS):
+        request = "请求" in text or "输入" in text
+        response = "响应" in text or "应答" in text or "返回" in text
+        if request != response:
+            return "request" if request else "response"
     return None
 
 
@@ -806,6 +819,63 @@ def _endpoint_code_from_text(text: str) -> Optional[str]:
     if candidate.casefold() in _NON_CODE_PATH_TOKENS:
         return None
     return candidate
+
+
+def _url_route_code(text: str) -> Optional[str]:
+    """Derive a code from a bare endpoint URL (``http://.../bankApi/getToken``).
+
+    Some documents put the URL on its own line under an "接口地址" heading,
+    so the label-based ``_endpoint_code_from_text`` never fires.
+    """
+    for url in _INTERFACE_URL_RE.findall(text):
+        tokens = _URL_PATH_TOKEN_RE.findall(url)
+        candidate = next(
+            (
+                token
+                for token in reversed(tokens)
+                if token.casefold() not in _NON_CODE_PATH_TOKENS
+            ),
+            None,
+        )
+        if candidate:
+            return candidate
+    return None
+
+
+_HEADING_LEVEL_RE = re.compile(r"(?:heading|标题)\s*(\d+)", re.IGNORECASE)
+
+
+def _heading_level(paragraph: Paragraph) -> int:
+    """Return the outline level of a heading paragraph (0 when unknown)."""
+    style_name = _clean_text(getattr(paragraph.style, "name", ""))
+    match = _HEADING_LEVEL_RE.search(style_name)
+    if match:
+        return int(match.group(1))
+    return 0
+
+
+#: 章节标题里出现这些词时说明它描述的是报文/规范/流程，而不是具体接口。
+_GENERIC_SECTION_NAME_MARKERS = (
+    "报文",
+    "规范",
+    "流程",
+    "清单",
+    "说明",
+    "概述",
+    "字典",
+    "约束",
+    "要求",
+)
+
+
+def _interface_name_from_heading(heading: str) -> str:
+    """Keep a chapter title when it names a concrete interface section."""
+    name = _clean_text(heading).strip(":： ")
+    if not name or len(name) > 40:
+        return ""
+    if any(marker in name for marker in _GENERIC_SECTION_NAME_MARKERS):
+        return ""
+    return name
 
 
 #: 章节标题里出现这些词，说明该小节描述的是接口而不是章节说明或流程要求。
@@ -1220,9 +1290,39 @@ def parse_table_matrix(
     kind = classify_table(headers)
     if kind == FIELD_TABLE:
         headers = _canonical_field_headers(headers)
+        rows = _drop_note_rows(headers, rows)
     elif kind == CODE_TABLE:
         headers = _canonical_code_headers(headers)
     return headers, rows
+
+
+def _drop_note_rows(
+    headers: Sequence[str], rows: Sequence[Sequence[str]]
+) -> List[List[str]]:
+    """Drop prose note rows that continue a merged cell below a field table.
+
+    e.g. the request-head table ends with a row whose name cell holds
+    "Token：是用户登录成功后返回的令牌……" while every other cell is empty.
+    Such a row is an annotation, not a field.
+    """
+    try:
+        name_index = headers.index("字段名称")
+    except ValueError:
+        return [list(row) for row in rows]
+    kept: List[List[str]] = []
+    for row in rows:
+        cells = list(row)
+        name = _clean_text(cells[name_index]) if name_index < len(cells) else ""
+        others = [
+            _clean_text(cell)
+            for index, cell in enumerate(cells)
+            if index != name_index
+        ]
+        # Word 会把这个跨列说明行的同一段文字复制到每个单元格。
+        if len(name) > 24 and all(cell in {"", name} for cell in others):
+            continue
+        kept.append(cells)
+    return kept
 
 
 def _table_values(
@@ -1560,12 +1660,16 @@ def parse_docx(
     skipped: List[int] = []
     table_index = 0
     current_interface: Optional[str] = None
+    current_interface_name = ""
+    current_interface_source: Optional[str] = None
+    current_h1_heading = ""
     current_direction: Optional[str] = None
     current_section = ""
     current_message_section: Optional[str] = None
     exchange_state: Dict[str, Tuple[Tuple[str, str], str]] = {}
     sample_direction: Optional[str] = None
     sample_lines: Optional[List[str]] = None
+    sample_depth = 0
     fallback_service_code = _fallback_service_code(document)
     has_explicit_codes = _document_has_explicit_codes(document)
     # URL 路径优先于章节标题：文档只要给过接口地址，就沿用地址派生的标识。
@@ -1639,7 +1743,9 @@ def parse_docx(
             if sample_lines is not None:
                 flush_code_buffer()
                 sample_lines.append(text)
-                if text == "}":
+                # 报文示例是嵌套 JSON，不能遇到第一个 '}' 就结束。
+                sample_depth += text.count("{") - text.count("}")
+                if sample_depth <= 0:
                     parsed = _parse_sample(
                         current_interface,
                         sample_direction,
@@ -1655,6 +1761,14 @@ def parse_docx(
             transaction_code = _transaction_code_from_text(block, text, is_heading)
             if not transaction_code and not has_explicit_codes:
                 transaction_code = _endpoint_code_from_text(text)
+            # 裸 URL 行（“http://IP:PORT/.../getToken”）同样能把本章节绑定到
+            # 一个接口；代码取最后一段路径并统一大写，与交易码保持同形。
+            route_code = "" if has_explicit_codes else (_url_route_code(text) or "")
+            route_interface_name = (
+                _interface_name_from_heading(current_h1_heading) if route_code else ""
+            )
+            if route_code and route_interface_name:
+                transaction_code = route_code.upper()
             if (
                 not transaction_code
                 and not has_explicit_codes
@@ -1666,6 +1780,12 @@ def parse_docx(
                 transaction_code = section_heading_interface_code(text)
             if transaction_code and transaction_code != current_interface:
                 current_interface = transaction_code
+                if route_code and transaction_code == route_code.upper():
+                    current_interface_name = route_interface_name
+                    current_interface_source = "HTTP_ROUTE"
+                else:
+                    current_interface_name = ""
+                    current_interface_source = "TRANSACTION_CODE"
                 current_direction = None
                 sample_direction = None
                 sample_label_direction = None
@@ -1679,6 +1799,16 @@ def parse_docx(
                 current_interface = fallback_service_code
 
             if is_heading:
+                heading_level = _heading_level(block)
+                if heading_level == 1:
+                    current_h1_heading = text
+                    if not transaction_code:
+                        # 新的一级章节没有显式接口标识时，不能沿用上一章的 URL 路由。
+                        current_interface = None
+                        current_interface_name = ""
+                        current_interface_source = None
+                        current_direction = None
+                        sample_direction = None
                 current_section = text
                 sample_label_direction = None
                 code_heading_active = any(
@@ -1712,6 +1842,13 @@ def parse_docx(
                     sample_direction = None
 
             detected_sample_direction = _sample_direction_from_text(text)
+            if (
+                detected_sample_direction is None
+                and current_direction
+                and any(term in text for term in ("加密示例", "解密示例"))
+            ):
+                # “加密/解密示例报文”沿用所在章节的请求/应答方向。
+                detected_sample_direction = current_direction
             if detected_sample_direction:
                 flush_code_buffer()
                 sample_direction = detected_sample_direction
@@ -1721,6 +1858,7 @@ def parse_docx(
             if text == "{" and sample_direction:
                 flush_code_buffer()
                 sample_lines = [text]
+                sample_depth = 1
                 continue
 
             if "未加密前内容" in text and sample_direction:
@@ -1870,7 +2008,9 @@ def parse_docx(
                 and current_interface
                 and not current_interface.startswith("SECTION_")
             ):
-                title = f"{current_interface} {direction_label}".strip()
+                # 交易名优先取接口章节标题（“推送核查申请”），路由码只作标识。
+                anchor = current_interface_name or current_interface
+                title = f"{anchor} {direction_label}".strip()
             else:
                 title = current_section or f"表格 {table_index}"
             table_section: Optional[str] = None
@@ -1896,6 +2036,10 @@ def parse_docx(
                 row_directions=row_directions,
                 section=table_section,
                 heading=current_section,
+                interface_name=current_interface_name if kind == FIELD_TABLE else "",
+                identifier_source=(
+                    current_interface_source if kind == FIELD_TABLE else None
+                ),
                 frame_section=frame_section,
             )
             recognized.append(parsed_table)

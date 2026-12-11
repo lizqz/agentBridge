@@ -948,6 +948,12 @@ def _discovered_transaction_codes(evidence: DocumentEvidence) -> list[str]:
                 continue
             if not any(keyword in name for keyword in _TRANSACTION_HEADING_KEYWORDS):
                 continue
+            # 括号里只有自然语言单词（如“令牌（Token）”）时不是交易码。
+            if not (
+                any(character.isdigit() for character in candidate)
+                or candidate.isupper()
+            ):
+                continue
             if any(
                 marker in paragraph
                 for marker in ("删除", "修改", "新增", "调整", "版本变更")
@@ -1068,31 +1074,47 @@ def _structured_code_tables(
         section = _table_section(title, table.get("tableIndex", len(code_tables)))
         dimension_name = f"DIMENSION_{section}"
         dimensions_by_section[section.replace("_", ".")] = dimension_name
-        headers = [str(item).strip() for item in table.get("headers", [])]
-        code_header = next(
-            (
-                header
-                for header in headers
-                if header != "序号"
-                and (
-                    header == "码"
-                    or any(marker in header for marker in ("代码", "编码", "编号", "码值"))
-                )
-            ),
-            None,
-        )
-        meaning_header = next(
-            (header for header in headers if "名称" in header or "描述" in header),
-            None,
-        )
-        if not code_header or not meaning_header:
+        # 文档章节号常由 Word 自动编号提供，纯文本里只剩下“业务类型”这样的标题，
+        # 因此同时用维度名称建立索引，供“详见 6.2 业务类型”这类备注命中。
+        for name in {
+            title,
+            re.sub(r"^\d+(?:\.\d+)*\s*", "", title).strip(),
+        }:
+            if name:
+                dimensions_by_section.setdefault(name, dimension_name)
+        rows = table.get("rows", [])
+        # 记录键可能带 "#2" 去重后缀（“代码/名称/代码/名称”双栏排版），
+        # 所以按首行键的相邻位置配对，而不是只取第一个“代码”列。
+        record_keys = list(rows[0].keys()) if rows else [
+            str(item).strip() for item in table.get("headers", [])
+        ]
+
+        def is_code_header(key: str) -> bool:
+            base = key.split("#")[0].strip()
+            return base != "序号" and (
+                base == "码"
+                or any(marker in base for marker in ("代码", "编码", "编号", "码值"))
+            )
+
+        def is_name_header(key: str) -> bool:
+            base = key.split("#")[0].strip()
+            return any(marker in base for marker in ("名称", "描述", "含义"))
+
+        pairs = [
+            (record_keys[index], record_keys[index + 1])
+            for index in range(len(record_keys) - 1)
+            if is_code_header(record_keys[index])
+            and is_name_header(record_keys[index + 1])
+        ]
+        if not pairs:
             continue
         values = []
-        for row in table.get("rows", []):
-            code = str(row.get(code_header, "")).strip()
-            meaning = str(row.get(meaning_header, "")).strip()
-            if code and meaning:
-                values.append({"code": code, "meaning": meaning})
+        for row in rows:
+            for code_key, meaning_key in pairs:
+                code = str(row.get(code_key, "")).strip()
+                meaning = str(row.get(meaning_key, "")).strip()
+                if code and meaning:
+                    values.append({"code": code, "meaning": meaning})
         if not values:
             continue
         base_id = f"SOURCE_{section}"
@@ -1255,7 +1277,12 @@ def _structured_field(
         document_type = _sample_document_type(
             evidence, transaction_code, direction, name
         ) or "文档未明确"
-    description = str(row.get("中文描述", "")).strip() or note or name
+    description = (
+        str(row.get("中文描述", "")).strip()
+        or str(row.get("中文名", "")).strip()
+        or note
+        or name
+    )
     required_text = str(row.get("是否必须", "")).strip().casefold()
     try:
         normalized_type = _document_type(document_type)
@@ -1288,9 +1315,18 @@ def _structured_field(
         format_match = re.search(r"格式\s*[:：]\s*([A-Za-z0-9_.-]+)", note)
         if format_match:
             field["formatHint"] = format_match.group(1)
-        reference_match = re.search(r"参(?:照|见)表\s*(\d+\.\d+)", note)
+        reference_match = re.search(
+            r"(?:详见|参见|参照|见)\s*(?:表\s*)?(\d+\.\d+)\s*([\u4e00-\u9fffA-Za-z]{2,20})?",
+            note,
+        ) or re.match(
+            r"^\s*(\d+\.\d+)\s*([\u4e00-\u9fffA-Za-z]{2,20})", note
+        )
         if reference_match:
             dimension = dimensions_by_section.get(reference_match.group(1))
+            if not dimension and reference_match.group(2):
+                dimension = dimensions_by_section.get(
+                    reference_match.group(2).strip()
+                )
             if dimension:
                 field["codeDimension"] = dimension
     if normalized_type.get("targetType") not in {"OBJECT", "ARRAY"}:
@@ -1872,6 +1908,14 @@ def _reconcile_field_tables(
             observed_names = (
                 list(sample) if sample else sampled_names.get((code, direction), [])
             )
+            if direction == "response":
+                # 4.1 公共响应包装（code/message/timestamp/result）归 messageEnvelopes，
+                # 不作为单笔交易的字段缺失。
+                observed_names = [
+                    name
+                    for name in observed_names
+                    if str(name).casefold() not in _JSON_RESPONSE_ENVELOPE_KEYS
+                ]
             if observed_names:
                 for name in observed_names:
                     normalized = _normalize_field_name(str(name))
@@ -2882,11 +2926,245 @@ def _structured_field_tables(
                 )
             )
         ]
+        _merge_json_samples(evidence, transaction_code, field_table)
         if field_table["requestFields"] or field_table["responseFields"]:
             _apply_sample_casing(evidence, field_table)
             _apply_sample_layout(evidence, field_table, llm_callable)
             result.append(field_table)
     return result
+
+
+#: 4.1 公共报文体：响应样例根节点是公共包装，不属于单笔交易字段。
+_JSON_RESPONSE_ENVELOPE_KEYS = frozenset({"code", "message", "timestamp", "result"})
+_SAMPLE_ONLY_DESCRIPTION = "文档未明确"
+
+
+def _merge_json_values(left: Any, right: Any) -> Any:
+    """Union two parsed JSON samples, preserving the first sample's ordering."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        merged = dict(left)
+        for key, value in right.items():
+            merged[key] = (
+                _merge_json_values(merged[key], value) if key in merged else value
+            )
+        return merged
+    if isinstance(left, list) and isinstance(right, list):
+        if not left:
+            return right
+        if not right:
+            return left
+        if isinstance(left[0], dict) and isinstance(right[0], dict):
+            merged = list(left)
+            for index, item in enumerate(right):
+                if index < len(merged):
+                    merged[index] = _merge_json_values(merged[index], item)
+                else:
+                    merged.append(item)
+            return merged
+        return left
+    if left is None:
+        return right
+    return left
+
+
+def _json_sample_type(value: Any) -> dict[str, str]:
+    if isinstance(value, dict):
+        return {"documentType": _SAMPLE_ONLY_DESCRIPTION, "targetType": "OBJECT"}
+    if isinstance(value, list):
+        return {"documentType": "List", "targetType": "ARRAY"}
+    if isinstance(value, bool):
+        return {"documentType": _SAMPLE_ONLY_DESCRIPTION, "targetType": "BOOLEAN"}
+    if isinstance(value, int):
+        return {"documentType": _SAMPLE_ONLY_DESCRIPTION, "targetType": "INTEGER"}
+    if isinstance(value, float):
+        return {"documentType": _SAMPLE_ONLY_DESCRIPTION, "targetType": "DECIMAL"}
+    return {"documentType": "String", "targetType": "STRING"}
+
+
+def _json_sample_field(name: str, value: Any) -> dict[str, Any]:
+    field: dict[str, Any] = {
+        "name": name,
+        "description": _SAMPLE_ONLY_DESCRIPTION,
+        "type": _json_sample_type(value),
+        "required": False,
+        "source": "SAMPLE_MESSAGE",
+    }
+    if isinstance(value, dict):
+        children = _json_sample_fields(value)
+        if children:
+            field["subFields"] = children
+    elif isinstance(value, list) and value and isinstance(value[0], dict):
+        merged_item: dict[str, Any] = {}
+        for item in value:
+            if isinstance(item, dict):
+                merged_item = _merge_json_values(merged_item, item)
+        children = _json_sample_fields(merged_item)
+        if children:
+            field["subFields"] = children
+    return field
+
+
+def _json_sample_fields(value: dict[str, Any]) -> list[dict[str, Any]]:
+    return [_json_sample_field(str(name), item) for name, item in value.items()]
+
+
+def _unwrap_response_sample(data: dict[str, Any]) -> dict[str, Any]:
+    """Keep the per-interface ``result`` body and drop the common response wrapper."""
+    keys = {str(key).casefold() for key in data}
+    if "result" not in keys or "code" not in keys:
+        return data
+    result = next(
+        (value for key, value in data.items() if str(key).casefold() == "result"),
+        None,
+    )
+    if result is None:
+        return {}
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, list):
+        merged_item: dict[str, Any] = {}
+        for item in result:
+            if isinstance(item, dict):
+                merged_item = _merge_json_values(merged_item, item)
+        return merged_item
+    return {"result": result}
+
+
+_JSON_ATTRIBUTE_KEYS = (
+    "description",
+    "type",
+    "required",
+    "note",
+    "requiredWhen",
+    "encryptedPayload",
+    "codeDimension",
+    "formatHint",
+    "enumValues",
+    "confidence",
+)
+
+
+def _collect_table_fields(
+    fields: list[dict[str, Any]], into: dict[str, dict[str, Any]]
+) -> None:
+    for entry in fields:
+        if not isinstance(entry, dict):
+            continue
+        normalized = _normalize_field_name(str(entry.get("name") or ""))
+        if normalized:
+            existing = into.get(normalized)
+            if existing is None:
+                into[normalized] = entry
+            elif entry.get("required") and not existing.get("required"):
+                # 同一字段出现在多张变体表（如存款/理财）时，任一处必填即必填。
+                existing["required"] = True
+        _collect_table_fields(entry.get("subFields") or [], into)
+
+
+def _apply_table_attributes(
+    sample_field: dict[str, Any], table_field: dict[str, Any]
+) -> None:
+    """Copy table attributes onto a sample node; sample keeps structure and casing."""
+    sample_type = sample_field.get("type") or {}
+    sample_target = str(sample_type.get("targetType") or "").upper()
+    for key in _JSON_ATTRIBUTE_KEYS:
+        if key not in table_field:
+            continue
+        if key == "type":
+            table_type = table_field.get("type") or {}
+            table_target = str(table_type.get("targetType") or "").upper()
+            if sample_target in {"OBJECT", "ARRAY"} and table_target not in {
+                "OBJECT",
+                "ARRAY",
+            }:
+                continue
+            sample_field["type"] = table_type
+            continue
+        sample_field[key] = table_field[key]
+
+
+def _deepest_array_container(
+    fields: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    found: dict[str, Any] | None = None
+    for entry in fields:
+        children = entry.get("subFields") or []
+        if children:
+            nested = _deepest_array_container(children)
+            if nested is not None:
+                found = nested
+        target = str((entry.get("type") or {}).get("targetType") or "").upper()
+        if target == "ARRAY" and children:
+            found = entry
+    return found
+
+
+def _merge_json_samples(
+    evidence: DocumentEvidence,
+    transaction_code: str,
+    field_table: dict[str, Any],
+) -> None:
+    """Rebuild request/response structure from JSON samples, then add table attributes.
+
+    The sample decides root/nesting/array shape and field order; the field table
+    only fills type/required/length/enum by normalized name. Fields present on
+    only one side are kept and marked with their provenance.
+    """
+    payloads: dict[str, list[dict[str, Any]]] = {"request": [], "response": []}
+    for sample in evidence.samples:
+        if str(sample.get("interfaceCode") or "") != transaction_code:
+            continue
+        direction = str(sample.get("direction") or "")
+        data = sample.get("data")
+        if direction not in payloads or not isinstance(data, dict):
+            continue
+        payloads[direction].append(
+            _unwrap_response_sample(data) if direction == "response" else data
+        )
+    for direction, items in payloads.items():
+        if not items:
+            continue
+        merged: dict[str, Any] = {}
+        for item in items:
+            merged = _merge_json_values(merged, item)
+        sample_fields = _json_sample_fields(merged)
+        if not sample_fields:
+            continue
+        key = f"{direction}Fields"
+        table_map: dict[str, dict[str, Any]] = {}
+        _collect_table_fields(field_table.get(key) or [], table_map)
+        matched: set[str] = set()
+
+        def apply(fields: list[dict[str, Any]]) -> None:
+            for entry in fields:
+                normalized = _normalize_field_name(str(entry.get("name") or ""))
+                table_field = table_map.get(normalized)
+                if table_field is not None:
+                    _apply_table_attributes(entry, table_field)
+                    matched.add(normalized)
+                apply(entry.get("subFields") or [])
+
+        apply(sample_fields)
+        extras = [
+            field
+            for normalized, field in table_map.items()
+            if normalized not in matched
+        ]
+        if extras:
+            container = _deepest_array_container(sample_fields)
+            target = container.get("subFields") if container else sample_fields
+            target = target if target is not None else sample_fields
+            existing = {
+                _normalize_field_name(str(field.get("name") or ""))
+                for field in target
+            }
+            target.extend(
+                field
+                for field in extras
+                if _normalize_field_name(str(field.get("name") or ""))
+                not in existing
+            )
+        field_table[key] = sample_fields
 
 
 def _sample_spellings(
@@ -4885,6 +5163,27 @@ class NarrowTaskRunner:
         return None, previous_errors
 
 
+def _document_source_sha256(document_path: Path) -> str:
+    """Return the sha256 of the original upload, not of a derived docx.
+
+    PDF uploads are converted to docx in a cache directory that carries a
+    ``manifest.json`` recording the source PDF hash; prefer it so IR metadata
+    still points at what the user uploaded.
+    """
+    resolved = Path(document_path).resolve()
+    manifest_path = resolved.parent / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict):
+            source_sha256 = str(manifest.get("sourceSha256") or "").strip()
+            if source_sha256:
+                return source_sha256
+    return hashlib.sha256(resolved.read_bytes()).hexdigest()
+
+
 def extract_document_to_ir(
     document_path: Path,
     *,
@@ -4899,7 +5198,7 @@ def extract_document_to_ir(
         document_path,
         header_mapper=build_table_header_mapper(llm_callable),
     )
-    source_sha256 = hashlib.sha256(Path(document_path).resolve().read_bytes()).hexdigest()
+    source_sha256 = _document_source_sha256(document_path)
     document_file = Path(document_path).resolve()
     LOGGER.info(
         "节点①提取开始 document=%s sizeBytes=%s maxAttempts=%d scanSemanticConsistency=%s resume=%s",

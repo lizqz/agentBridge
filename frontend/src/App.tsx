@@ -1092,15 +1092,15 @@ export function AgentWorkspace({
 
         {activeStep === 3 ? (
           <section className="step-panel" aria-labelledby="document-title">
-            <StepPanelHeading number="03" title="上传接口文档" description="支持 DOCX、DOC、Markdown 与纯文本规范。" onBack={() => openSetupStep(mode === 'extend' ? 'integration' : 'task')} />
+            <StepPanelHeading number="03" title="上传接口文档" description="支持 DOCX、DOC、PDF、Markdown 与纯文本规范。" onBack={() => openSetupStep(mode === 'extend' ? 'integration' : 'task')} />
             <div className="step-panel-body">
               <Dropzone
-                accept=".docx,.doc,.md,.markdown,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/markdown,text/plain"
+                accept=".docx,.doc,.pdf,.md,.markdown,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/pdf,text/markdown,text/plain"
                 file={document}
                 onFile={changeDocument}
                 disabled={phase === 'extracting' || phase === 'running'}
                 label="接口规范"
-                hint="DOCX / DOC / MD / TXT"
+                hint="DOCX / DOC / PDF / MD / TXT"
               />
               {error ? <ErrorBanner message={error} onClose={() => setError('')} /> : null}
               {phase === 'extracting' ? <ProcessWaterfall events={documentTrace} status="running" /> : null}

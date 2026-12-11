@@ -1302,7 +1302,7 @@ def _field_table_evidence(
     records = table.records()
     section_id = _section_id(table.title)
     section_code = table.interface_code
-    identifier_source: str | None = (
+    identifier_source: str | None = table.identifier_source or (
         "SECTION_HEADING"
         if str(section_code or "").startswith("SECTION_")
         else ("TRANSACTION_CODE" if section_code else None)
@@ -1334,9 +1334,12 @@ def _field_table_evidence(
             # 章节号派生的标识不是人能读的名称，标题仍用接口小节标题，
             # 否则交易名会退化成 SECTION_4_1。
             anchor = (
-                table.title
-                if str(table.interface_code or "").startswith("SECTION_")
-                else (table.interface_code or table.title)
+                table.interface_name
+                or (
+                    table.title
+                    if str(table.interface_code or "").startswith("SECTION_")
+                    else (table.interface_code or table.title)
+                )
             )
             title = f"{anchor} {label}".strip()
         result.append(
