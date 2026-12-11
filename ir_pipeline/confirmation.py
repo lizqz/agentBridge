@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ir_engine.common import write_text
+from ir_pipeline.http_paths import semantic_endpoint_path
 from ir_pipeline.validation import validate_group, validate_predecision_ir
+
+LOGGER = logging.getLogger(__name__)
 
 PREDECISION_GROUPS = (
     "transactions",
@@ -19,6 +23,9 @@ PREDECISION_GROUPS = (
     "cryptography",
     "communications",
 )
+
+#: 可选分组：仅在文档声明了公共报文头时出现，确认页原样保留。
+OPTIONAL_PREDECISION_GROUPS = ("messageEnvelopes",)
 
 _TARGET_TYPES = {
     "STRING",
@@ -85,7 +92,10 @@ def load_confirmation_artifact(
     missing = [name for name in PREDECISION_GROUPS if name not in partial_ir]
     if missing:
         raise ConfirmationError("前五组 IR 缺少: " + ", ".join(missing))
-    unknown = sorted(set(partial_ir) - {"irVersion", *PREDECISION_GROUPS})
+    unknown = sorted(
+        set(partial_ir)
+        - {"irVersion", *PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS}
+    )
     if unknown:
         raise ConfirmationError("前置 IR 包含未约定分组: " + ", ".join(unknown))
     return copy.deepcopy(partial_ir), copy.deepcopy(pending)
@@ -159,11 +169,52 @@ def _group_from_cross_error(error: str) -> str:
     return "communications"
 
 
+def prune_stale_pending(
+    partial_ir: dict[str, Any], pending: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop ``group:transactionCode`` items whose transaction code is gone.
+
+    Renaming or deleting a transaction rewrites the IR but cannot rewrite task
+    ids captured during extraction. Keeping them would make ``canContinue``
+    false forever because the frontend can no longer locate a matching
+    transaction.
+    """
+    transactions = partial_ir.get("transactions")
+    if not isinstance(transactions, list):
+        return copy.deepcopy(pending)
+    known = {
+        str(item.get("transactionCode") or "")
+        for item in transactions
+        if isinstance(item, dict) and item.get("transactionCode")
+    }
+    retained: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for item in pending:
+        task_id = str(item.get("taskId", ""))
+        group, separator, code = task_id.partition(":")
+        if (
+            separator
+            and code
+            and group in PREDECISION_GROUPS
+            and code not in known
+        ):
+            dropped.append(task_id)
+            continue
+        retained.append(copy.deepcopy(item))
+    if dropped:
+        LOGGER.info(
+            "已清理失效待确认项 count=%d taskIds=%s",
+            len(dropped),
+            dropped,
+        )
+    return retained
+
+
 def reconcile_pending_confirmations(
     partial_ir: dict[str, Any], pending: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Refresh the automatic cross-group item without asking for a JSON patch."""
-    actionable = actionable_pending(pending)
+    actionable = actionable_pending(prune_stale_pending(partial_ir, pending))
     cross_errors = validate_predecision_ir(partial_ir)
     if not cross_errors:
         return actionable
@@ -251,6 +302,16 @@ def parse_group_texts(group_texts: Mapping[str, str]) -> dict[str, Any]:
             raise ConfirmationError(
                 f"{group_name} 不是合法 JSON: 第 {error.lineno} 行第 {error.colno} 列"
             ) from error
+    for group_name in OPTIONAL_PREDECISION_GROUPS:
+        text = group_texts.get(group_name, "")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            partial_ir[group_name] = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ConfirmationError(
+                f"{group_name} 不是合法 JSON: 第 {error.lineno} 行第 {error.colno} 列"
+            ) from error
     return partial_ir
 
 
@@ -290,14 +351,16 @@ def apply_pending_correction(
     if path == "$":
         if not isinstance(correction, dict):
             raise ConfirmationError("跨分组修正必须是包含 IR 分组的 JSON 对象")
-        allowed = set(PREDECISION_GROUPS)
+        allowed = {*PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS}
         unknown = sorted(set(correction) - allowed)
         if unknown:
             raise ConfirmationError("跨分组修正包含未知键: " + ", ".join(unknown))
         if not correction:
             raise ConfirmationError("跨分组修正至少要包含一个 IR 分组")
         updated.update(correction)
-    elif path in {f"$.{name}" for name in PREDECISION_GROUPS}:
+    elif path in {
+        f"$.{name}" for name in (*PREDECISION_GROUPS, *OPTIONAL_PREDECISION_GROUPS)
+    }:
         updated[path[2:]] = correction
     else:
         field_match = re.fullmatch(r"\$\.fieldTables\[([^\]]+)](?:\..+)?", path)
@@ -316,6 +379,9 @@ def validate_confirmed_ir(partial_ir: dict[str, Any]) -> dict[str, Any]:
         "irVersion": candidate["irVersion"],
         **{name: candidate.get(name) for name in PREDECISION_GROUPS},
     }
+    for name in OPTIONAL_PREDECISION_GROUPS:
+        if name in partial_ir:
+            candidate[name] = partial_ir[name]
     failures = validate_predecision_ir(candidate)
     if failures:
         raise ConfirmationValidationError(failures)
@@ -405,6 +471,29 @@ def _automatic_field(
     for key in ("note", "formatHint"):
         if isinstance(value.get(key), str):
             field[key] = value[key]
+    required_when = value.get("requiredWhen")
+    if isinstance(required_when, str) and required_when.strip():
+        field["requiredWhen"] = required_when.strip()[:256]
+    # 内联枚举是文档原文的结构化结果，丢掉会让生成物缺 @Pattern 和可选值注释。
+    enum_values: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    raw_enum_values = value.get("enumValues")
+    if isinstance(raw_enum_values, list):
+        for item in raw_enum_values:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            if not code or not meaning or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            enum_values.append({"code": code[:128], "meaning": meaning[:512]})
+    if len(enum_values) >= 2:
+        field["enumValues"] = enum_values[:200]
+    # 报文示例决定的 XML 元素名必须保留，否则生成物会退回 Java 字段名或中文名。
+    document_name = value.get("documentName")
+    if isinstance(document_name, str) and document_name.strip():
+        field["documentName"] = document_name.strip()
     dimension = value.get("codeDimension")
     if isinstance(dimension, str) and dimension in dimensions:
         field["codeDimension"] = dimension
@@ -533,6 +622,11 @@ def prepare_ir_for_automatic_confirmation(
         if not raw_table:
             actions.append(f"交易 {code} 缺少字段表，采用空请求与空应答结构")
         table: dict[str, Any] = {"transactionCode": code}
+        if isinstance(raw_table, dict):
+            for key in ("requestPayloadName", "responsePayloadName"):
+                payload_name = raw_table.get(key)
+                if isinstance(payload_name, str) and payload_name.strip():
+                    table[key] = payload_name.strip()
         for source_key in ("requestFields", "responseFields"):
             raw_fields = raw_table.get(source_key, []) if isinstance(raw_table, dict) else []
             if not isinstance(raw_fields, list):
@@ -638,8 +732,13 @@ def prepare_ir_for_automatic_confirmation(
         if entry_type == "HTTP":
             raw_http = raw.get("http") if isinstance(raw.get("http"), dict) else {}
             endpoint = str(raw_http.get("endpointPath", "")).strip()
+            if endpoint == f"/api/{code.lower()}":
+                # 旧版本生成的占位路径，改为按接口功能翻译的语义路径。
+                endpoint = ""
             if not re.fullmatch(r"/[A-Za-z0-9_./{}-]*", endpoint):
-                endpoint = f"/api/{code.lower()}"
+                endpoint = semantic_endpoint_path(
+                    str(transaction.get("transactionName", "")), code
+                )
                 actions.append(f"交易 {code} 的 HTTP 路径采用 {endpoint}")
             content_type = str(raw_http.get("contentType", ""))
             allowed_content_types = {
@@ -655,7 +754,12 @@ def prepare_ir_for_automatic_confirmation(
         else:
             raw_socket = raw.get("socket") if isinstance(raw.get("socket"), dict) else {}
             framing = str(raw_socket.get("framing", ""))
-            if framing not in {"LENGTH_PREFIXED", "DELIMITER_TERMINATED", "FIXED_LENGTH"}:
+            if framing not in {
+                "LENGTH_PREFIXED",
+                "DELIMITER_TERMINATED",
+                "FIXED_LENGTH",
+                "BINARY_FRAME",
+            }:
                 framing = "LENGTH_PREFIXED"
                 actions.append(f"交易 {code} 的 Socket 分帧采用 LENGTH_PREFIXED")
             socket: dict[str, Any] = {
@@ -667,6 +771,22 @@ def prepare_ir_for_automatic_confirmation(
                 socket["lengthHeaderBytes"] = length if isinstance(length, int) and 1 <= length <= 8 else 4
             elif framing == "DELIMITER_TERMINATED":
                 socket["delimiter"] = str(raw_socket.get("delimiter", "")) or "\\n"
+            elif framing == "BINARY_FRAME":
+                for key in (
+                    "frameFields",
+                    "payloadLengthField",
+                    "messageLengthField",
+                    "payloadLengthIncludesTrailer",
+                    "headerBytes",
+                    "trailerBytes",
+                    "connectionMode",
+                    "timeoutSeconds",
+                    "maxFrameBytes",
+                    "byteOrder",
+                    "lengthIncludesHeader",
+                ):
+                    if key in raw_socket:
+                        socket[key] = copy.deepcopy(raw_socket[key])
             else:
                 length = raw_socket.get("fixedLengthBytes")
                 socket["fixedLengthBytes"] = length if isinstance(length, int) and length >= 1 else 1

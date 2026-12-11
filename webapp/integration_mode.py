@@ -265,8 +265,9 @@ def build_extension_workflow_services(
         schema_path: Path,
         *,
         clean: bool = False,
+        run_tests: bool = False,
     ) -> dict[str, Any]:
-        del schema_path, clean
+        del schema_path, clean, run_tests
         if (
             not context.archive_path.is_file()
             or sha256_file(context.archive_path) != context.archive_sha256

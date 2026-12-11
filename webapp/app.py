@@ -106,6 +106,7 @@ from webapp.integration_mode import (
     build_extension_workflow_services,
     confirm_integration_placements,
 )
+from webapp.pdf_entry import pdf_entry_enabled
 from webapp.project_distiller_tab import build_project_distiller_tab
 
 ALIGNMENT_HEADERS = ["源码", "源名称", "目标码", "置信度", "AI 判断理由"]
@@ -935,7 +936,7 @@ def _parse_docx_upload(document_file: str | None) -> tuple[list, dict, str]:
     try:
         if not document_file:
             raise gr.Error("请先上传 DOCX 接口文档")
-        parsed = parse_docx(document_file)
+        parsed = parse_docx(str(convert_doc_to_docx(Path(document_file))))
         rows = [
             [
                 table.index,
@@ -977,7 +978,7 @@ def _generate_java_dto(
         if table_index in (None, ""):
             raise gr.Error("请先解析文档并选择一张字段定义表")
         result = generate_dto_from_document(
-            document_file,
+            str(convert_doc_to_docx(Path(document_file))),
             table_index=int(table_index),
             class_name=class_name,
         )
@@ -3570,7 +3571,7 @@ def _run_unified_extraction(
         choices = pending_choices(pending)
         selected = choices[0][1] if choices else None
         confirmation_evidence = build_confirmation_evidence(
-            Path(document_file), partial_ir=partial_ir, pending=pending
+            document_path, partial_ir=partial_ir, pending=pending
         )
         rendered_evidence = tuple(
             render_confirmation_evidence_group(group, confirmation_evidence)
@@ -4353,7 +4354,8 @@ def build_app() -> gr.Blocks:
             )
             unified_document = gr.File(
                 label="上传接口文档",
-                file_types=[".docx", ".doc", ".md", ".markdown", ".txt"],
+                file_types=[".docx", ".doc", ".md", ".markdown", ".txt"]
+                + ([".pdf"] if pdf_entry_enabled() else []),
                 type="filepath",
                 elem_id="unified-document-upload",
                 elem_classes=["workflow-scroll-target", "compact-upload"],
@@ -5085,7 +5087,7 @@ def build_app() -> gr.Blocks:
                             with gr.Row():
                                 communication_endpoint = gr.Textbox(
                                     label="端点路径模板",
-                                    placeholder="/gjj/{transactionCode}",
+                                    placeholder="/{transactionCode}",
                                     info="{transactionCode} 会在生成时替换为具体交易码，用于避免多笔交易的接口地址冲突。",
                                     interactive=True,
                                 )
@@ -6341,7 +6343,7 @@ def build_app() -> gr.Blocks:
         def _build_legacy_dto_ui() -> None:
             document_file = gr.File(
                 label="上传 DOCX 接口文档",
-                file_types=[".docx"],
+                file_types=[".docx"] + ([".pdf"] if pdf_entry_enabled() else []),
                 type="filepath",
             )
             parse_document_button = gr.Button("识别文档表格", variant="secondary")

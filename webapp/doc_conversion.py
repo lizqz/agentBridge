@@ -100,6 +100,19 @@ def convert_doc_to_docx(doc_path: Path) -> Path:
     ``RuntimeError`` with an actionable message.
     """
     resolved = Path(doc_path).resolve()
+    if resolved.suffix.lower() == ".pdf":
+        from webapp.pdf_entry import PdfEntryRejected, prepare_pdf_document
+
+        try:
+            return prepare_pdf_document(resolved).document_path
+        except PdfEntryRejected as error:
+            LOGGER.warning(
+                "PDF 入口校验未通过 file=%s errorCode=%s error=%s",
+                resolved,
+                error.code,
+                error,
+            )
+            raise RuntimeError(f"[{error.code}] {error.message}") from error
     if resolved.suffix.lower() not in {".doc", ".docx"}:
         return resolved
     kind = sniff_document_format(resolved)

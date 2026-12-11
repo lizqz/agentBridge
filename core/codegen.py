@@ -1,4 +1,9 @@
-"""Code-generation workflows and deterministic Java templates."""
+"""Code-generation workflows and deterministic Java templates.
+
+``extract_dto_fields`` 与 ``generate_dto_from_document`` 是早期“单表生成 DTO”
+链路（legacy），只服务于旧版单表页面与回归测试，已不在 IR 流水线主链路上；
+主链路的字段抽取与类型归一化由 ``ir_pipeline`` 完成。
+"""
 
 from __future__ import annotations
 
@@ -401,7 +406,12 @@ def extract_dto_fields(
     *,
     llm_callable: Callable[..., Any] = call_chat_completion,
 ) -> FieldExtractionResult:
-    """Use the configured LLM to extract one recognized field-definition table."""
+    """Use the configured LLM to extract one recognized field-definition table.
+
+    Legacy: kept for the old single-table DTO page and its tests; the IR
+    pipeline (``ir_pipeline.extractor``) owns field extraction on the main
+    path.
+    """
     if table.kind != FIELD_TABLE:
         raise ValueError("只能从字段定义表抽取 DTO 字段")
     response = _as_llm_response(llm_callable(_field_extraction_messages(table)))
@@ -636,7 +646,11 @@ def generate_dto_from_document(
     class_name: str,
     llm_callable: Callable[..., Any] = call_chat_completion,
 ) -> DtoDocumentGeneration:
-    """Run document parsing, one-table extraction, DTO rendering, and validation."""
+    """Run document parsing, one-table extraction, DTO rendering, and validation.
+
+    Legacy single-table entry point (see module docstring); the IR pipeline is
+    the main path for protocol documents.
+    """
     resolved_class_name = _validate_java_identifier(class_name, "DTO 类名")
     parsed = parse_docx(document)
     table = parsed.table_by_index(int(table_index))

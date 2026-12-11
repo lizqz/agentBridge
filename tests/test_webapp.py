@@ -1418,7 +1418,7 @@ class WebAppTests(unittest.TestCase):
 
         self.assertEqual(before, (partial_ir, pending))
         self.assertEqual(
-            "/gjj/{transactionCode}", preview[0]["values"]["endpointTemplate"]
+            "/{transactionCode}", preview[0]["values"]["endpointTemplate"]
         )
         self.assertIn("#### 实际写入后的通讯结果", preview[1])
         for endpoint_path in expected_paths:

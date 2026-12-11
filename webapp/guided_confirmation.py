@@ -609,7 +609,12 @@ GUIDED_FIELD_SPECS: dict[str, dict[str, GuidedFieldSpec]] = {
             "错误的分帧规则会造成粘包、拆包错误、一直等待或把两条交易拼在一起。",
             "communications[*].socket.framing",
             "enum",
-            allowed_values=("LENGTH_PREFIXED", "DELIMITER_TERMINATED", "FIXED_LENGTH"),
+            allowed_values=(
+                "LENGTH_PREFIXED",
+                "DELIMITER_TERMINATED",
+                "FIXED_LENGTH",
+                "BINARY_FRAME",
+            ),
         ),
         _field(
             "communications",

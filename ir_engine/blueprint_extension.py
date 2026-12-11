@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -18,8 +19,10 @@ from ir_engine.artifact_contract import (
     ARTIFACT_ROLE_LAYERS,
     LAYER_CHECK_ROLES,
 )
+from ir_engine.code_enum import render_code_enum_source
 from ir_engine.common import (
     canonical_json,
+    code_tables_for_generation,
     java_comment,
     require_java_field_names,
     sha256_file,
@@ -29,6 +32,7 @@ from ir_engine.common import (
 from ir_engine.managed import end_marker, start_marker
 from ir_engine.rendering import (
     accessor_lines,
+    field_default_literal,
     field_java_type,
     field_javadoc,
     nested_field_definitions,
@@ -42,6 +46,7 @@ from project_distiller.contract_io import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LOGGER = logging.getLogger(__name__)
 CHANGE_MANIFEST = "change-manifest.json"
 REQUIRED_ROLES = (
     "API_CONTRACT",
@@ -131,6 +136,41 @@ def extend_project_copy(
             artifact_targets.add(target)
         additions.update(nested_additions)
 
+    code_enum_relative = _code_enum_relative(plan)
+    base_package = str((plan.template.get("basePackage") or {}).get("value") or "")
+    skipped_artifacts: list[dict[str, Any]] = []
+    code_tables = sorted(
+        code_tables_for_generation(plan.ir), key=lambda item: item["codeSetId"]
+    )
+    if code_enum_relative and code_tables and base_package:
+        code_enum_target = plan.project_dir / code_enum_relative
+        if code_enum_target.exists():
+            skipped_artifacts.append(
+                {
+                    "path": code_enum_relative,
+                    "reason": "目标码表枚举已存在，按扩展约束不修改；新增码表需人工合并。",
+                    "codeSetIds": [table["codeSetId"] for table in code_tables],
+                }
+            )
+            LOGGER.warning(
+                "扩展模式跳过已有码表枚举 %s；新增码表 %s 需人工合并",
+                code_enum_relative,
+                ",".join(str(table["codeSetId"]) for table in code_tables),
+            )
+        else:
+            additions[code_enum_target] = (
+                render_code_enum_source(
+                    code_tables,
+                    package=f"{base_package}.constant",
+                ),
+                [],
+            )
+            LOGGER.info(
+                "扩展模式新增码表枚举 %s，共 %d 个码表",
+                code_enum_relative,
+                len(code_tables),
+            )
+
     conflicts: list[str] = []
     for path in additions:
         if path.exists():
@@ -179,6 +219,7 @@ def extend_project_copy(
         "baselineFiles": baseline,
         "resultFiles": result_files,
         "changes": changes,
+        "skippedArtifacts": skipped_artifacts,
         "protectedPaths": [
             {
                 "pathPattern": item["pathPattern"],
@@ -241,6 +282,24 @@ def validate_blueprint_extension(
             {"changeCount": len(manifest.get("changes", [])) if manifest else 0},
         )
     )
+    skipped_artifacts = [
+        item
+        for item in (manifest.get("skippedArtifacts") or [])
+        if isinstance(item, dict)
+    ]
+    if skipped_artifacts:
+        checks.append(
+            _check(
+                "existing_code_enum_untouched",
+                True,
+                [
+                    f"{item.get('path')}: {item.get('reason')}"
+                    for item in skipped_artifacts
+                ],
+                {"skippedArtifacts": skipped_artifacts},
+                status="warning",
+            )
+        )
 
     artifact_issues = _verify_artifacts(plan)
     checks.append(
@@ -685,8 +744,10 @@ def _render_dto(
         )
         imports.update(type_imports)
         name = field["name"]
+        default_literal = field_default_literal(field)
+        initializer = f" = {default_literal}" if default_literal else ""
         declarations.extend(
-            [field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name}{initializer};", ""]
         )
         methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}
@@ -801,8 +862,10 @@ def _render_inner_dto(
         )
         imports.update(type_imports)
         name = field["name"]
+        default_literal = field_default_literal(field)
+        initializer = f" = {default_literal}" if default_literal else ""
         declarations.extend(
-            [field_javadoc(field), f"    private {java_type} {name};", ""]
+            [field_javadoc(field), f"    private {java_type} {name}{initializer};", ""]
         )
         methods.extend(accessor_lines(java_type, name))
     nested_sources: dict[str, str] = {}
@@ -1037,6 +1100,13 @@ def _verify_change_integrity(
     changed_path_set = set(changed_paths)
     expected_added = {item["outputPath"] for item in plan.blueprint["artifacts"]}
     expected_added |= _nested_blueprint_paths(plan)
+    code_enum_relative = _code_enum_relative(plan)
+    if (
+        code_enum_relative
+        and code_enum_relative in result
+        and code_enum_relative not in baseline
+    ):
+        expected_added.add(code_enum_relative)
     if changed_path_set != expected_added or len(changed_paths) != len(expected_added):
         missing = sorted(expected_added - changed_path_set)
         extra = sorted(changed_path_set - expected_added, key=str)
@@ -1300,6 +1370,27 @@ def _resolve_reference(
             f"蓝图引用文件与本次输入内容不一致: {raw}"
         )
     raise BlueprintExtensionError(f"蓝图引用文件不存在或与本次输入不一致: {raw}")
+
+
+def _code_enum_relative(plan: ExtensionPlan) -> str | None:
+    base_package = (plan.template.get("basePackage") or {}).get("value")
+    impl_module = next(
+        (
+            item.get("module")
+            for item in plan.blueprint.get("placementSelections") or []
+            if item.get("artifactRole") == "ENTRY_CONTROLLER"
+        ),
+        None,
+    )
+    if not base_package or not impl_module:
+        return None
+    return (
+        Path(str(impl_module))
+        / "src/main/java"
+        / Path(*str(base_package).split("."))
+        / "constant"
+        / "GeneratedCodeEnum.java"
+    ).as_posix()
 
 
 def _artifact_path(plan: ExtensionPlan, artifact: dict[str, Any]) -> Path:

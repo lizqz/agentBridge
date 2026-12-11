@@ -3358,6 +3358,26 @@ a.secondary-button:active {
   background: var(--surface);
 }
 
+/* 子字段整行单列平铺：容器始终占满可用宽度，仅按嵌套深度小幅缩进 */
+.field-record .form-field.nested[data-field-key="subFields"] .record-list.compact-record-list {
+  gap: 6px;
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] .record-list.compact-record-list > .array-item > .field-record {
+  padding: 6px 8px;
+}
+
+.field-record .form-field.nested[data-field-key="subFields"] .form-field.nested[data-field-key="subFields"] {
+  width: calc(100% - 10px);
+  flex: 1 1 calc(100% - 10px);
+  margin-left: 10px;
+}
+
+.field-record > .form-field.nested {
+  width: 100%;
+  flex: 1 1 100%;
+}
+
 .field-record .object-editor {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
 }
@@ -3372,6 +3392,25 @@ a.secondary-button:active {
 
 .field-record .field-label-row {
   min-height: 14px;
+}
+
+.field-generation-hints {
+  width: 100%;
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.field-generation-hints > span {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 18px;
 }
 
 .field-record .remove-field {

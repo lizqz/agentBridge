@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from core.llm import call_chat_completion
-from ir_engine.common import DEFAULT_SCHEMA, load_json, write_text
+from ir_engine.common import DEFAULT_SCHEMA, is_java_identifier, load_json, write_text
 from ir_pipeline import __version__
 from ir_pipeline.document import contains_secret_literal, redact_secret_literals
 from ir_pipeline.extractor import LLMCallable, _as_llm_response
@@ -133,8 +133,76 @@ def _java_name(value: str) -> str:
     return result
 
 
+_JAVA_METHOD_KEYWORDS = frozenset(
+    {
+        "abstract",
+        "assert",
+        "boolean",
+        "break",
+        "byte",
+        "case",
+        "catch",
+        "char",
+        "class",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extends",
+        "final",
+        "finally",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "implements",
+        "import",
+        "instanceof",
+        "int",
+        "interface",
+        "long",
+        "native",
+        "new",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "short",
+        "static",
+        "strictfp",
+        "super",
+        "switch",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "transient",
+        "try",
+        "void",
+        "volatile",
+        "while",
+        "true",
+        "false",
+        "null",
+        "var",
+        "record",
+        "sealed",
+        "permits",
+        "yield",
+        "_",
+    }
+)
+
+
 def _method_name(class_name: str) -> str:
-    return class_name[:1].lower() + class_name[1:]
+    result = class_name[:1].lower() + class_name[1:]
+    if result in _JAVA_METHOD_KEYWORDS:
+        return "do" + class_name[:1].upper() + class_name[1:]
+    return result
 
 
 def _identifier(value: str) -> str:
@@ -155,24 +223,295 @@ def _api_contract(transaction: dict[str, Any], field_table: dict[str, Any]) -> s
     return "INTERACT"
 
 
-def _artifact_names(partial_ir: dict[str, Any]) -> list[dict[str, Any]]:
+_HTTP_ROUTE_GENERIC_SEGMENTS = frozenset(
+    {"api", "apis", "rest", "http", "https", "xxx", "service", "services", "gateway"}
+)
+
+
+def _endpoint_by_code(partial_ir: dict[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for communication in partial_ir.get("communications") or []:
+        if not isinstance(communication, dict):
+            continue
+        http = communication.get("http")
+        if not isinstance(http, dict):
+            continue
+        endpoint = str(http.get("endpointPath") or "").strip()
+        if not endpoint:
+            continue
+        for code in communication.get("transactionCodes") or []:
+            if code:
+                result[str(code)] = endpoint
+    return result
+
+
+def _route_class_candidates(endpoint: str, transaction_code: str) -> list[str]:
+    path = str(endpoint or "").split("?")[0].split("#")[0]
+    if "://" in path:
+        remainder = path.split("://", 1)[1]
+        path = "/" + remainder.split("/", 1)[1] if "/" in remainder else ""
+    segments = [
+        segment
+        for segment in re.split(r"/+", path)
+        if segment
+        and not re.fullmatch(r"v\d+", segment, re.IGNORECASE)
+        and segment.casefold() not in _HTTP_ROUTE_GENERIC_SEGMENTS
+        and re.fullmatch(r"[A-Za-z0-9_-]+", segment)
+    ]
+    candidates: list[str] = []
+    if segments:
+        candidates.append(_java_name(segments[-1]))
+    if len(segments) >= 2:
+        candidates.append(_java_name("_".join(segments[-2:])))
+    if len(segments) >= 3:
+        candidates.append(_java_name("_".join(segments)))
+    candidates.append(_java_name(transaction_code))
+    unique: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in unique:
+            unique.append(candidate)
+    return unique
+
+
+def _pick_class_base(candidates: list[str], used: set[str]) -> str:
+    for candidate in candidates:
+        if candidate not in used:
+            return candidate
+    base = candidates[0] if candidates else "Tx"
+    suffix = 2
+    while f"{base}{suffix}" in used:
+        suffix += 1
+    return f"{base}{suffix}"
+
+
+#: 高频接口标题 -> 确定性英文类名基础名，命中后无需调用大模型。
+#: 章节号派生的交易（SECTION_x_y）本身没有业务含义，类名改由中文标题翻译得到；
+#: 无法确定性翻译时批量调用大模型，仍失败则回退到原交易码派生名（保持可用）。
+TRANSACTION_NAME_TRANSLATIONS: dict[str, str] = {}
+
+#: 进程级交易名翻译缓存：同一标题在多次生成间复用，保证命名稳定且减少模型调用。
+#: 仅在正式决策流程（decide_complete_ir）注入；直接调用 _artifact_names 时默认不缓存。
+PROCESS_SECTION_NAME_CACHE: dict[str, str] = {}
+
+
+def _resolve_static_section(title: str) -> tuple[str | None, str]:
+    """Return ``(class_base, source)`` for a deterministic section title."""
+    text = str(title or "").strip()
+    if not text:
+        return None, ""
+    if all(ord(char) < 128 for char in text):
+        # 纯英文/数字标题直接转 PascalCase，无需模型。
+        pascal = _java_name(text)
+        return (pascal, "english") if pascal else (None, "")
+    translated = TRANSACTION_NAME_TRANSLATIONS.get(text)
+    return (translated, "rule") if translated else (None, "")
+
+
+def _section_name_messages(
+    titles: list[str],
+    previous_errors: list[str],
+) -> list[dict[str, str]]:
+    payload = {
+        "names": titles,
+        "previousValidationErrors": previous_errors,
+    }
+    return [
+        {
+            "role": "system",
+            "content": (
+                "[IR_TRANSACTION_NAME_MAPPING]\n"
+                "将接口/交易的中文名称翻译为合法 Java 类名基础名（PascalCase，"
+                "不要带 Request/Response/Controller 等后缀）。只输出 JSON 对象，"
+                '结构为 {"mappings":[{"name":"原名称","javaName":"PascalCase"}]}，'
+                "不得输出解释或其他键。javaName 只能包含 ASCII 字母和数字，"
+                "首字母大写，不能是 Java 关键字；同一名称必须返回相同结果。"
+                "优先完整英文单词，语义无法确定时使用通用业务命名，不要使用拼音。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(payload, ensure_ascii=False),
+        },
+    ]
+
+
+def _translate_section_names(
+    titles: set[str],
+    llm_callable: LLMCallable | None,
+    max_attempts: int = 2,
+) -> dict[str, str]:
+    """Batch-translate Chinese section titles into PascalCase class bases."""
+    pending = {title for title in titles if title}
+    if not pending or llm_callable is None:
+        return {}
+    previous_errors: list[str] = []
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            response = _as_llm_response(
+                llm_callable(_section_name_messages(sorted(pending), previous_errors))
+            )
+            if response.parse_error:
+                raise ValueError(response.parse_error)
+            payload = response.data
+            if not isinstance(payload, dict):
+                raise TypeError("输出必须是 JSON 对象")
+            items = payload.get("mappings")
+            if not isinstance(items, list):
+                raise TypeError("输出缺少 mappings 数组")
+            accepted: dict[str, str] = {}
+            errors: list[str] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name", "")).strip()
+                java_name = str(item.get("javaName", "")).strip()
+                if name not in pending:
+                    continue
+                if java_name and not java_name[0].isupper():
+                    java_name = java_name[0].upper() + java_name[1:]
+                if not is_java_identifier(java_name):
+                    errors.append(f"{name}: {java_name} 不是合法 Java 类名")
+                    continue
+                accepted[name] = java_name
+            missing = sorted(pending - set(accepted))
+            if missing:
+                errors.append("缺少映射: " + "、".join(missing))
+            if errors:
+                previous_errors = errors
+                LOGGER.warning(
+                    "交易名 LLM 翻译校验失败 attempt=%d/%d errors=%s",
+                    attempt,
+                    max_attempts,
+                    errors,
+                )
+                continue
+            return accepted
+        except Exception as error:  # noqa: BLE001 - model failures fall back to code name
+            previous_errors = [str(error)]
+            LOGGER.warning(
+                "交易名 LLM 翻译失败 attempt=%d/%d error=%s",
+                attempt,
+                max_attempts,
+                error,
+            )
+    return {}
+
+
+def _artifact_names(
+    partial_ir: dict[str, Any],
+    *,
+    llm_callable: LLMCallable | None = None,
+    name_audit: list[dict[str, Any]] | None = None,
+    section_name_cache: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     field_by_tx = {
         item["transactionCode"]: item for item in partial_ir["fieldTables"]
     }
-    results: list[dict[str, Any]] = []
-    used_classes: set[str] = set()
+    endpoints_by_code = _endpoint_by_code(partial_ir)
+
+    # 第一阶段：为每笔交易计算“未去重”的类名候选项。
+    plans: list[dict[str, Any]] = []
     for transaction in partial_ir["transactions"]:
         transaction_code = transaction["transactionCode"]
-        class_base = _java_name(transaction_code)
-        if class_base in used_classes:
-            raise ValueError(f"交易码生成 Java 类名冲突: {class_base}")
+        identifier_source = str(transaction.get("identifierSource") or "").strip()
+        endpoint = endpoints_by_code.get(transaction_code, "")
+        if identifier_source == "HTTP_ROUTE" and endpoint:
+            plans.append(
+                {
+                    "transaction": transaction,
+                    "kind": "route",
+                    "candidates": _route_class_candidates(endpoint, transaction_code),
+                }
+            )
+            continue
+        is_section = identifier_source in {"SECTION", "SECTION_HEADING"} or str(
+            transaction_code
+        ).upper().startswith("SECTION_")
+        if is_section:
+            title = str(transaction.get("transactionName") or "").strip()
+            static, source = _resolve_static_section(title)
+            candidates = [static] if static else []
+            if not candidates and section_name_cache is not None and title in section_name_cache:
+                candidates = [section_name_cache[title]]
+                source = "llm"
+            plans.append(
+                {
+                    "transaction": transaction,
+                    "kind": "section",
+                    "title": title,
+                    "candidates": candidates,
+                    "source": source,
+                }
+            )
+            continue
+        plans.append(
+            {
+                "transaction": transaction,
+                "kind": "code",
+                "candidates": [_java_name(transaction_code)],
+            }
+        )
+
+    # 第二阶段：批量翻译仍无确定性结果的章节标题（一次模型调用），失败回退码名。
+    pending_titles = {
+        plan["title"]
+        for plan in plans
+        if plan["kind"] == "section" and not plan["candidates"] and plan["title"]
+    }
+    translated = (
+        _translate_section_names(pending_titles, llm_callable)
+        if pending_titles
+        else {}
+    )
+    for plan in plans:
+        if plan["kind"] == "section" and not plan["candidates"]:
+            resolved = translated.get(plan["title"])
+            if resolved and section_name_cache is not None:
+                section_name_cache[plan["title"]] = resolved
+            plan["candidates"] = (
+                [resolved]
+                if resolved
+                else [_java_name(plan["transaction"]["transactionCode"])]
+            )
+            plan["source"] = "llm" if resolved else "fallback"
+
+    # 第三阶段：按原始顺序去重并派生其余产物名。
+    results: list[dict[str, Any]] = []
+    used_classes: set[str] = set()
+    used_methods: set[str] = set()
+    for plan in plans:
+        transaction = plan["transaction"]
+        transaction_code = transaction["transactionCode"]
+        if plan["kind"] == "code":
+            class_base = plan["candidates"][0]
+            if class_base in used_classes:
+                raise ValueError(f"交易码生成 Java 类名冲突: {class_base}")
+        else:
+            class_base = _pick_class_base(plan["candidates"], used_classes)
         used_classes.add(class_base)
+        api_method = _method_name(class_base)
+        if api_method in used_methods:
+            suffix = 2
+            while f"{api_method}{suffix}" in used_methods:
+                suffix += 1
+            api_method = f"{api_method}{suffix}"
+        used_methods.add(api_method)
+        if name_audit is not None and plan["kind"] == "section":
+            name_audit.append(
+                {
+                    "transactionCode": transaction_code,
+                    "originalName": plan.get("title", ""),
+                    "classBaseName": class_base,
+                    "apiMethodName": api_method,
+                    "nameSource": plan.get("source") or "fallback",
+                }
+            )
         results.append(
             {
                 "transactionCode": transaction_code,
                 "apiContract": _api_contract(transaction, field_by_tx[transaction_code]),
                 "classBaseName": class_base,
-                "apiMethodName": _method_name(class_base),
+                "apiMethodName": api_method,
                 "requestClassName": class_base + "Request",
                 "responseClassName": class_base + "Response",
                 "interactClassName": class_base + "InteractImpl",
@@ -303,72 +642,81 @@ def _region_profile_items(
             "description": description,
         }
 
-    add(
-        "cryptoGlobalEnabled",
-        "BOOLEAN",
-        partial_ir["cryptography"]["globalSwitchReference"],
-        [],
-        "全局加解密开关引用",
+    policies = partial_ir["cryptography"]["policies"]
+    has_crypto = any(
+        str(policy.get("schemeId") or "").upper() not in ("", "NONE")
+        for policy in policies
     )
-    for policy in partial_ir["cryptography"]["policies"]:
-        transaction_code = policy["transactionCode"]
+    if has_crypto:
         add(
-            "cryptoEnabled",
+            "cryptoGlobalEnabled",
             "BOOLEAN",
-            policy["enabledReference"],
-            [transaction_code],
-            "地区交易加解密开关引用",
+            partial_ir["cryptography"]["globalSwitchReference"],
+            [],
+            "全局加解密开关引用",
         )
-        for key_reference in policy["keyReferences"]:
-            names = {
-                "PEER_PUBLIC_KEY": "peerPublicKeyRef",
-                "SELF_PRIVATE_KEY": "selfPrivateKeyRef",
-                "STATIC_SYMMETRIC_KEY": "staticSymmetricKeyRef",
-            }
+        for policy in policies:
+            transaction_code = policy["transactionCode"]
             add(
-                names[key_reference["purpose"]],
-                "STRING",
-                key_reference["reference"],
+                "cryptoEnabled",
+                "BOOLEAN",
+                policy["enabledReference"],
                 [transaction_code],
-                "密钥材料的外部引用；IR 和生成源码均不保存实际值",
-                sensitive=True,
+                "地区交易加解密开关引用",
             )
-        deferred_settings = (
-            (
-                "cryptoMode",
-                "ENUM",
-                policy["algorithms"]["mode"],
-                "分组模式待部署时按接口算法参数配置",
-            ),
-            (
-                "ciphertextEncoding",
-                "ENUM",
-                policy["ciphertextEncoding"],
-                "密文编码待部署时按上下游报文约定配置",
-            ),
-            (
-                "sessionKeyLengthBytes",
-                "INTEGER",
-                policy.get("sessionKey", {}).get("lengthBytes"),
-                "会话密钥字节数待部署时按平台密码策略配置",
-            ),
-        )
-        for item_name, value_type, reference, description in deferred_settings:
-            if isinstance(reference, dict):
+            for key_reference in policy["keyReferences"]:
+                names = {
+                    "PEER_PUBLIC_KEY": "peerPublicKeyRef",
+                    "SELF_PRIVATE_KEY": "selfPrivateKeyRef",
+                    "STATIC_SYMMETRIC_KEY": "staticSymmetricKeyRef",
+                }
                 add(
-                    item_name,
-                    value_type,
-                    reference,
+                    names[key_reference["purpose"]],
+                    "STRING",
+                    key_reference["reference"],
                     [transaction_code],
-                    description,
+                    "密钥材料的外部引用；IR 和生成源码均不保存实际值",
+                    sensitive=True,
                 )
-    add(
-        "cryptoScheme",
-        "ENUM",
-        {"referenceType": "CONFIG_ITEM", "referenceName": "adapter.region.crypto.scheme"},
-        transactions,
-        "地区交易加解密方案标识",
-    )
+            deferred_settings = (
+                (
+                    "cryptoMode",
+                    "ENUM",
+                    policy["algorithms"]["mode"],
+                    "分组模式待部署时按接口算法参数配置",
+                ),
+                (
+                    "ciphertextEncoding",
+                    "ENUM",
+                    policy["ciphertextEncoding"],
+                    "密文编码待部署时按上下游报文约定配置",
+                ),
+                (
+                    "sessionKeyLengthBytes",
+                    "INTEGER",
+                    policy.get("sessionKey", {}).get("lengthBytes"),
+                    "会话密钥字节数待部署时按平台密码策略配置",
+                ),
+            )
+            for item_name, value_type, reference, description in deferred_settings:
+                if isinstance(reference, dict):
+                    add(
+                        item_name,
+                        value_type,
+                        reference,
+                        [transaction_code],
+                        description,
+                    )
+        add(
+            "cryptoScheme",
+            "ENUM",
+            {
+                "referenceType": "CONFIG_ITEM",
+                "referenceName": "adapter.region.crypto.scheme",
+            },
+            transactions,
+            "地区交易加解密方案标识",
+        )
     add(
         "messageFormat",
         "ENUM",
@@ -413,6 +761,13 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
     communications = partial_ir.get("communications")
     if not isinstance(communications, list):
         return partial_ir
+    # 签到交易码只属于定义了该交易的文档，不能作为通用默认值写进别的协议。
+    transaction_codes = {
+        str(item.get("transactionCode"))
+        for item in partial_ir.get("transactions") or []
+        if isinstance(item, dict)
+    }
+    default_sign_on = [code for code in ("BDC001",) if code in transaction_codes]
     normalized: list[Any] = []
     for communication in communications:
         if not isinstance(communication, dict):
@@ -434,7 +789,7 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
             socket.setdefault("transactionTypeBytes", 1)
             socket.setdefault("transactionCodeBytes", 7)
             socket.setdefault("reservedBytes", 2)
-            socket.setdefault("signOnTransactionCodes", ["BDC001"])
+            socket.setdefault("signOnTransactionCodes", list(default_sign_on))
             socket.setdefault("maxFrameBytes", 16 * 1024 * 1024)
             socket.setdefault("transactionCodeField", "TxCode")
             if (
@@ -449,6 +804,22 @@ def _normalize_socket_bindings(partial_ir: dict[str, Any]) -> dict[str, Any]:
             item["socket"] = socket
         normalized.append(item)
     return {**partial_ir, "communications": normalized}
+
+
+def canonical_crypto_family(scheme_id: str) -> str:
+    """把历史 schemeId 归一化为方案族 NONE/SYMMETRIC/ENVELOPE。
+
+    只做只读映射，供生成实现（批 2-5）统一识别历史别名；当前不改写 IR，
+    以免在生成实现就绪前把旧值改写成下游尚不支持的方案族。
+    """
+    normalized = (scheme_id or "").upper()
+    if not normalized:
+        return "NONE"
+    if normalized == "ENVELOPE_SM2_SM4":
+        return "ENVELOPE"
+    if normalized == "STATIC_SM4_ECB":
+        return "SYMMETRIC"
+    return normalized
 
 
 def _crypto_none_policy(transaction_code: str) -> dict[str, Any]:
@@ -555,15 +926,23 @@ def build_generation_decisions(
     *,
     base_package: str = "com.example.gjjadapter",
     module_prefix: str = "gjjadapter",
+    llm_callable: LLMCallable | None = None,
+    name_audit: list[dict[str, Any]] | None = None,
+    section_name_cache: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     failures = validate_predecision_ir(partial_ir)
     if failures:
         raise ValueError("前五分组校验失败:\n- " + "\n- ".join(failures))
-    artifact_names = _artifact_names(partial_ir)
+    artifact_names = _artifact_names(
+        partial_ir,
+        llm_callable=llm_callable,
+        name_audit=name_audit,
+        section_name_cache=section_name_cache,
+    )
     seams = _code_mapping_seams(partial_ir)
-    # 默认使用 Spring Boot（JDK 8 + Spring Boot 2.7）工程形态；
-    # plain-java 作为显式可选项保留（纯 JDK 骨架，无 Spring 依赖）。
-    emitter_profile = "spring-boot"
+    # 默认使用 CZB hades 1.5.9 工程形态（父 POM + service-api/db/service-impl）；
+    # spring-boot / plain-java 作为显式可选项保留，便于回归与独立部署。
+    emitter_profile = "hades"
 
     return {
         "project": {
@@ -615,15 +994,23 @@ def decide_complete_ir(
         llm_callable=llm_callable,
         max_attempts=max_field_name_attempts,
     )
+    name_audit: list[dict[str, Any]] = []
     decisions = build_generation_decisions(
         partial_ir,
         base_package=base_package,
         module_prefix=module_prefix,
+        llm_callable=llm_callable,
+        name_audit=name_audit,
+        section_name_cache=PROCESS_SECTION_NAME_CACHE,
     )
     complete_ir = {**partial_ir, "generationDecisions": decisions}
     failures = validate_complete_ir(complete_ir, schema_path)
     if failures:
         raise ValueError("完整 IR 校验失败:\n- " + "\n- ".join(failures))
+    name_sources: dict[str, int] = {}
+    for item in name_audit:
+        key = str(item.get("nameSource") or "fallback")
+        name_sources[key] = name_sources.get(key, 0) + 1
     report = {
         "artifactVersion": __version__,
         "stage": "NODE_3_DECISION",
@@ -633,6 +1020,9 @@ def decide_complete_ir(
         "fieldNameMappingSources": field_name_report["bySource"],
         "fieldNameMappingUnresolved": field_name_report["unresolvedCount"],
         "fieldNameMappings": field_name_report["mappings"],
+        "transactionNameMappingCount": len(name_audit),
+        "transactionNameMappingSources": name_sources,
+        "transactionNameMappings": name_audit,
         "ruleDecisions": {
             "artifactCount": len(decisions["artifactNames"]),
             "adaptationSeamCount": len(decisions["adaptationSeams"]),
@@ -665,6 +1055,7 @@ def main() -> int:
             base_package=args.base_package,
             module_prefix=args.module_prefix,
             schema_path=args.schema,
+            llm_callable=call_chat_completion,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"节点③失败: {error}", file=sys.stderr)

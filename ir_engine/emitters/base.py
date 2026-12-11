@@ -19,8 +19,7 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     "context": "context.java.tpl",
     "manager": "manager.java.tpl",
     "interact": "interact.java.tpl",
-    "repository": "repository.java.tpl",
-    "repository-inmemory": "repository_inmemory.java.tpl",
+
     "exception-handler": "exception_handler.java.tpl",
     "token-service": "token_service.java.tpl",
     "token-store": "token_store.java.tpl",
@@ -53,8 +52,29 @@ class EmitterProfile:
     name: str = "plain-java"
     #: Sub-directory under ir_engine/templates/ checked before base templates.
     template_subdir: str | None = None
+    #: 父画像模板目录，仅当本画像缺少该模板时兜底使用。
+    template_fallback_subdirs: tuple[str, ...] = ()
     #: Per-kind overrides of template file names (resolved on search path).
     template_overrides: dict[str, str] = field(default_factory=dict)
+
+    #: Whether the profile emits the layered manager/impl/entry skeleton.
+    layered: bool = False
+    #: DTO base class names (also used as generated message-head class names).
+    request_base_class: str = "BaseRequest"
+    response_base_class: str = "BaseResponse"
+    #: Optional parent classes for the generated message-head base classes.
+    request_base_extends: str = ""
+    response_base_extends: str = ""
+    #: Emit per-entry controller tests.
+    generate_entry_tests: bool = False
+    #: Emit security/TokenService placeholders when a token field exists.
+    token_support: bool = False
+    #: Emit only the framework-specific skeleton (boot class + resources).
+    minimal_skeleton: bool = False
+    #: Suffix appended to the root artifact id (for example ``-app``).
+    root_artifact_suffix: str = ""
+    #: Root/module POM version.
+    project_version: str = "1.0.0-SNAPSHOT"
 
     # -- Maven -------------------------------------------------------------
 
@@ -91,14 +111,32 @@ class EmitterProfile:
         """Extra <build> block for a module pom (for example packaging plugins)."""
         return ""
 
+    def module_properties_xml(
+        self, module_key: str, project: dict[str, Any]
+    ) -> str:
+        """Extra <properties> block for a module pom."""
+        return ""
+
+    def extra_module_files(
+        self,
+        *,
+        module_key: str,
+        ir: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """Extra files keyed by path relative to the module root."""
+        return {}
+
     # -- Java annotations --------------------------------------------------
 
-    def dto_class_annotations(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    def dto_class_annotations(
+        self, message_format: str = "JSON", class_name: str = ""
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return (class-level annotations, required import statements)."""
         return (), ()
 
     def dto_field_annotations(
-        self, field_def: dict[str, Any]
+        self, field_def: dict[str, Any], message_format: str = "JSON"
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return (field-level annotations, required import statements)."""
         return (), ()
@@ -121,4 +159,6 @@ class EmitterProfile:
     # -- Template resolution ----------------------------------------------
 
     def template(self, kind: str) -> str:
-        return self.template_overrides.get(kind, DEFAULT_TEMPLATES[kind])
+        if kind in self.template_overrides:
+            return self.template_overrides[kind]
+        return DEFAULT_TEMPLATES[kind]

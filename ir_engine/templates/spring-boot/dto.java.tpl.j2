@@ -14,7 +14,7 @@ public class {{ class_name }} extends {{ base_class }} {
 {% for ann in row.annotations %}
     {{ ann }}
 {% endfor %}
-    private {{ row.type }} {{ row.name }};
+    private {{ row.type }} {{ row.name }}{{ row.initializer }};
 
 {% endfor %}
 {% for row in field_rows %}
@@ -23,8 +23,11 @@ public class {{ class_name }} extends {{ base_class }} {
     }
 
     public void set{{ row.accessor }}({{ row.type }} {{ row.name }}) {
-        this.{{ row.name }} = {{ row.name }};
+        {{ row.setter_body }}
     }
 {% endfor %}
+{% if validation_method %}
+{{ validation_method }}
+{% endif %}
 {{ inner_classes }}
 }

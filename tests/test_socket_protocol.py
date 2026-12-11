@@ -26,6 +26,16 @@ FRAME_VALUES = {
     "max_frame_bytes": "16777216",
     "sign_on_codes_java": 'java.util.Arrays.asList("BDC001")',
     "timeout_seconds": "30",
+    "frame_codec_class": "SocketFrameCodec",
+    "frame_trailer_bytes": "0",
+    "frame_segments_java": "",
+    "frame_layout_comment": "",
+    "default_charset": '"UTF-8"',
+    "payload_length_field": '""',
+    "payload_length_offset": "0",
+    "payload_length_bytes": "0",
+    "message_length_offset": "-1",
+    "message_length_bytes": "0",
 }
 
 
@@ -46,12 +56,22 @@ class SocketProtocolTemplateTests(unittest.TestCase):
     def test_xml_codec_uses_field_attribute_and_txcode(self) -> None:
         rendered = TemplateEngine().render(
             "skeleton/utils_XmlMessageCodec.java.tpl",
-            {"package": "com.example.gjjadapter.utils"},
+            {
+                "package": "com.example.gjjadapter.utils",
+                "envelope_root": "message",
+                "envelope_head": "head",
+                "envelope_body": "body",
+                "envelope_field": "field",
+                "envelope_list": "field-list",
+                "envelope_name_attribute": "name",
+                "envelope_transaction_code": "TxCode",
+            },
         )
 
-        self.assertIn('"TxCode"', rendered)
-        self.assertIn("NAME_ATTRIBUTE", rendered)
-        self.assertIn("<message><head>", rendered)
+        self.assertIn('TRANSACTION_CODE_FIELD = "TxCode"', rendered)
+        self.assertIn('NAME_ATTRIBUTE = "name"', rendered)
+        self.assertIn('ROOT_ELEMENT = "message"', rendered)
+        self.assertIn('HEAD_ELEMENT = "head"', rendered)
         self.assertIn("InputSource", rendered)
 
     def test_socket_server_is_short_connection_with_timeout(self) -> None:
@@ -123,6 +143,40 @@ class SocketProtocolTemplateTests(unittest.TestCase):
             )
             self.assertIn("setSoTimeout", server)
             self.assertNotIn("while (true)", server)
+
+
+    def test_binary_frame_codec_reads_payload_length_from_layout(self) -> None:
+        values = dict(FRAME_VALUES)
+        values.update(
+            {
+                "frame_codec_class": "BinaryFrameCodec",
+                "frame_prefix_bytes": "78",
+                "frame_trailer_bytes": "1",
+                "frame_segments_java": (
+                    '        new Segment("Message Type", 4, "MESSAGE_TYPE", "1001", "LEFT"),\n'
+                    '        new Segment("Cmd", 4, "TRANSACTION_CODE", null, "LEFT"),\n'
+                    '        new Segment("PacketSize", 8, "PAYLOAD_LENGTH", null, "LEFT"),\n'
+                    '        new Segment("Packet", 0, "PAYLOAD", null, "NONE"),\n'
+                    '        new Segment("EndSign", 1, "TRAILER", "0", "NONE")'
+                ),
+                "frame_layout_comment": "Message Type(4) + Cmd(4) + PacketSize(8) + Packet[变长] + EndSign(1)",
+                "payload_length_field": '"PacketSize"',
+                "payload_length_offset": "16",
+                "payload_length_bytes": "8",
+                "message_length_offset": "-1",
+                "message_length_bytes": "0",
+            }
+        )
+        rendered = TemplateEngine().render(
+            "skeleton/socket_BinaryFrameCodec.java.tpl", values
+        )
+
+        self.assertIn("FRAME_PREFIX_LENGTH = 78", rendered)
+        self.assertIn("FRAME_TRAILER_LENGTH = 1", rendered)
+        self.assertIn('new Segment("Cmd", 4, "TRANSACTION_CODE", null, "LEFT")', rendered)
+        self.assertIn("payloadLength", rendered)
+        self.assertIn("transactionCode", rendered)
+        self.assertIn("PAYLOAD_LENGTH_OFFSET", rendered)
 
 
 if __name__ == "__main__":

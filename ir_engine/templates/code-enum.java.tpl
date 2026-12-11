@@ -1,47 +1,10 @@
 package ${package};
 
-/** IR 码表统一枚举；所有码表共用本类，不再为每个码表单独生成常量或枚举。 */
-public enum ${class_name} {
-${entries}
+/**
+ * IR 码表统一容器；按属性分类，每个分类是一个嵌套枚举，码值仍集中在本类中。
+ */
+public final class ${class_name} {
 
-    private final String dimension;
-    private final String code;
-    private final String meaning;
-
-    ${class_name}(String dimension, String code, String meaning) {
-        this.dimension = dimension;
-        this.code = code;
-        this.meaning = meaning;
+    private ${class_name}() {
     }
-
-    public String getDimension() {
-        return dimension;
-    }
-
-    public String getCode() {
-        return code;
-    }
-
-    public String getMeaning() {
-        return meaning;
-    }
-
-    public static java.util.List<${class_name}> ofDimension(String dimension) {
-        java.util.List<${class_name}> result = new java.util.ArrayList<>();
-        for (${class_name} item : values()) {
-            if (item.dimension.equals(dimension)) {
-                result.add(item);
-            }
-        }
-        return result;
-    }
-
-    public static ${class_name} from(String dimension, String code) {
-        for (${class_name} item : values()) {
-            if (item.dimension.equals(dimension) && item.code.equals(code)) {
-                return item;
-            }
-        }
-        return null;
-    }
-}
+${blocks}}

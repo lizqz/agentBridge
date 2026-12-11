@@ -22,10 +22,9 @@ from ir_engine.common import (
     IRValidationError,
     canonical_ir_hash,
     canonical_json,
-
+    code_tables_for_generation,
     java_comment,
     package_path,
-    referenced_code_tables,
     sha256_file,
     transaction_contract_class,
     upper_first,
@@ -33,6 +32,7 @@ from ir_engine.common import (
     write_text,
 )
 from ir_engine.managed import IgnoreRules, strip_anchor_lines
+from ir_engine.selftest import SELF_TEST_CLASS, SELF_TEST_DIR, TEST_REPORT_NAME
 
 REPORT_VERSION = "1.0.0"
 MANIFEST_NAME = "generation-manifest.json"
@@ -69,7 +69,7 @@ TOKEN_RE = re.compile(
 HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
 BASE64_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 INTERACT_CLASS_RE = re.compile(
-    r"public\s+final\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+"
+    r"public\s+(?:final\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+"
     r"implements\s+([A-Za-z_$][A-Za-z0-9_$.]*)"
 )
 OVERRIDE_METHOD_RE = re.compile(
@@ -111,6 +111,12 @@ def _is_build_output(path: Path, project_dir: Path) -> bool:
     return any(part in BUILD_OUTPUT_DIRS for part in path.relative_to(project_dir).parts)
 
 
+def _is_self_test_asset(path: Path, project_dir: Path) -> bool:
+    """生成器随产物写出的自检类：不属于模板/IR 的期望文件集（模板自带测试仍需比对）。"""
+    relative = "/" + path.relative_to(project_dir).as_posix()
+    return relative.endswith(f"/{SELF_TEST_DIR}/{SELF_TEST_CLASS}.java")
+
+
 def _check_result(
     check_id: str,
     name: str,
@@ -148,18 +154,19 @@ _EXTERNAL_DEPENDENCY_MARKERS = (
     "com.fasterxml.jackson",
     "org.mybatis",
     "mysql",
+    "org.bouncycastle",
 )
 
 
 def _uses_external_dependencies(project_dir: Path) -> bool:
-    pom = project_dir / "pom.xml"
-    if not pom.is_file():
-        return False
-    try:
-        text = pom.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    return any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS)
+    for pom in project_dir.rglob("pom.xml"):
+        try:
+            text = pom.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(marker in text for marker in _EXTERNAL_DEPENDENCY_MARKERS):
+            return True
+    return False
 
 
 def _maven_dependency_failure(diagnostics: list[str]) -> bool:
@@ -243,11 +250,9 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
             )
         LOGGER.info("检测到外部依赖，使用 Maven 编译 project=%s", project_dir)
         mvn_command = [mvn, "-o", "-q", "-DskipTests", "compile"]
+        # 仅在显式指定时覆盖本地仓库；否则遵循 Maven settings.xml 的
+        # localRepository，避免硬编码 ~/.m2 覆盖用户配置导致离线解析失败。
         local_repo = os.environ.get("AGENTBRIDGE_MAVEN_REPO_LOCAL")
-        if not local_repo:
-            candidate_repo = Path.home() / ".m2" / "repository"
-            if candidate_repo.is_dir():
-                local_repo = str(candidate_repo)
         if local_repo:
             mvn_command.insert(1, f"-Dmaven.repo.local={local_repo}")
         try:
@@ -294,6 +299,13 @@ def check_compile(project_dir: Path) -> dict[str, Any]:
                 "Maven 离线依赖不可用，使用 javac 兜底 project=%s",
                 project_dir,
             )
+            if _scaffold_profile_name(project_dir) == "hades":
+                # hades 及 Spring/Apollo 依赖不在公共仓库，离线 javac 无
+                # classpath 必然失败；交由内网流水线执行真实编译。
+                details["skipped"] = "hades 依赖需内网仓库，跳过本地编译校验"
+                return _check_result(
+                    "compile", "Java 编译", [], details, skipped=True
+                )
         else:
             issues.append(
                 _issue(
@@ -455,15 +467,23 @@ def _method_bodies(source: str, method_name: str) -> list[str]:
     return bodies
 
 
+def _scaffold_profile_name(project_dir: Path) -> str:
+    manifest_path = project_dir / "scaffold-manifest.json"
+    if not manifest_path.is_file():
+        return ""
+    try:
+        scaffold = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(scaffold.get("emitterProfile") or "")
+
+
 def check_business_stubs(
     project_dir: Path, ir: dict[str, Any]
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     stubs = ir["generationDecisions"]["businessStubs"]
-    layered = (
-        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
-        == "spring-boot"
-    )
+    layered = _scaffold_profile_name(project_dir) in {"spring-boot", "hades"}
     base_package = ir["generationDecisions"]["project"]["basePackage"]
     module = ir["generationDecisions"]["project"]["modules"]["impl"]
     java_root = project_dir / module / "src/main/java" / package_path(base_package)
@@ -553,6 +573,9 @@ def check_key_literals(project_dir: Path) -> dict[str, Any]:
             continue
         if "/src/" not in path.as_posix():
             continue
+        # 生成器自带的自检类使用公开测试向量（SM4/AES 国标向量），不是业务密钥。
+        if _is_self_test_asset(path, project_dir):
+            continue
         scanned.append(path)
         source = path.read_text(encoding="utf-8", errors="replace")
         relative = str(path.relative_to(project_dir))
@@ -606,6 +629,46 @@ def check_key_literals(project_dir: Path) -> dict[str, Any]:
         issues,
         {"scannedFileCount": len(scanned)},
     )
+
+
+def check_template_placeholders(project_dir: Path) -> dict[str, Any]:
+    """扫描 Java 源码里未替换的模板占位符（字符串字面量内的 Spring 占位符除外）。"""
+    issues: list[dict[str, Any]] = []
+    scanned: list[Path] = []
+    for path in sorted(project_dir.rglob("*.java")):
+        if "target" in path.relative_to(project_dir).parts:
+            continue
+        scanned.append(path)
+        source = path.read_text(encoding="utf-8", errors="replace")
+        relative = str(path.relative_to(project_dir))
+        for line, token in skeleton.scan_template_placeholders(source):
+            issues.append(
+                _issue(
+                    "TEMPLATE_PLACEHOLDER",
+                    f"发现未替换的模板占位符 {token}",
+                    path=relative,
+                    line=line,
+                )
+            )
+    return _check_result(
+        "template_placeholders",
+        "模板占位符残留",
+        issues,
+        {"scannedFileCount": len(scanned)},
+    )
+
+
+def _envelope_head_field_names(ir: dict[str, Any], key: str) -> list[str]:
+    """公共报文头字段名，顺序与生成器写入基类时一致。"""
+    names: list[str] = []
+    for envelope in ir.get("messageEnvelopes") or []:
+        if not isinstance(envelope, dict):
+            continue
+        for field in envelope.get(key) or []:
+            name = str(field.get("name") or "")
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def _compare(
@@ -934,19 +997,58 @@ def _parse_unified_code_enum(
                 metadata = [item for item in loaded if isinstance(item, dict)]
         except json.JSONDecodeError:
             metadata = []
-    entry_re = re.compile(
-        rf"^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
-        rf"({JAVA_STRING_PATTERN})\s*,\s*({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
+    values: list[dict[str, str]] = []
+    enum_blocks = list(
+        re.finditer(
+            r"^ {4}public enum ([A-Za-z_$][A-Za-z0-9_$]*) \{",
+            source,
+            re.MULTILINE,
+        )
+    )
+    dimension_re = re.compile(
+        rf"public static final String DIMENSION\s*=\s*({JAVA_STRING_PATTERN})\s*;"
+    )
+    value_re = re.compile(
+        rf"^ {{8}}[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+        rf"({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
         re.MULTILINE,
     )
-    values = [
-        {
-            "dimension": _decode_java_string(match.group(1)),
-            "code": _decode_java_string(match.group(2)),
-            "meaning": _decode_java_string(match.group(3)),
-        }
-        for match in entry_re.finditer(source)
-    ]
+    for position, match in enumerate(enum_blocks):
+        start = match.end()
+        end = (
+            enum_blocks[position + 1].start()
+            if position + 1 < len(enum_blocks)
+            else len(source)
+        )
+        block = source[start:end]
+        dimension_match = dimension_re.search(block)
+        dimension = (
+            _decode_java_string(dimension_match.group(1))
+            if dimension_match
+            else match.group(1)
+        )
+        values.extend(
+            {
+                "dimension": dimension,
+                "code": _decode_java_string(value_match.group(1)),
+                "meaning": _decode_java_string(value_match.group(2)),
+            }
+            for value_match in value_re.finditer(block)
+        )
+    if not enum_blocks:
+        legacy_re = re.compile(
+            rf"^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*({JAVA_STRING_PATTERN})\s*,\s*"
+            rf"({JAVA_STRING_PATTERN})\s*,\s*({JAVA_STRING_PATTERN})\s*\)\s*[,;]",
+            re.MULTILINE,
+        )
+        values = [
+            {
+                "dimension": _decode_java_string(legacy_match.group(1)),
+                "code": _decode_java_string(legacy_match.group(2)),
+                "meaning": _decode_java_string(legacy_match.group(3)),
+            }
+            for legacy_match in legacy_re.finditer(source)
+        ]
     return metadata, values
 
 
@@ -1034,6 +1136,67 @@ def _expected_communication(ir: dict[str, Any], tx: str) -> dict[str, Any]:
     raise KeyError(tx)
 
 
+def _check_http_route_identifiers(
+    issues: list[dict[str, Any]], ir: dict[str, Any]
+) -> None:
+    communications_by_code: dict[str, dict[str, Any]] = {}
+    for communication in ir.get("communications") or []:
+        if not isinstance(communication, dict):
+            continue
+        for code in communication.get("transactionCodes") or []:
+            communications_by_code[str(code)] = communication
+    endpoint_owners: dict[tuple[str, str], list[str]] = {}
+    for transaction in ir.get("transactions") or []:
+        if not isinstance(transaction, dict):
+            continue
+        code = str(transaction.get("transactionCode") or "")
+        if str(transaction.get("identifierSource") or "") != "HTTP_ROUTE":
+            continue
+        communication = communications_by_code.get(code)
+        if communication is None:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_COMMUNICATION_MISSING",
+                    "HTTP 路径标识缺少通讯绑定",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+            continue
+        http = communication.get("http")
+        if not isinstance(http, dict):
+            http = {}
+        endpoint = str(http.get("endpointPath") or "").strip()
+        if not endpoint:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ENDPOINT_MISSING",
+                    "HTTP 路径标识缺少 endpointPath",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+        if str(communication.get("routingStrategy") or "") != "METHOD_LEVEL":
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ROUTING_INVALID",
+                    "HTTP 路径标识要求 METHOD_LEVEL 路由",
+                    path=f"$.transactions[{code}]",
+                )
+            )
+        if endpoint:
+            method = str(http.get("method") or "POST").upper()
+            endpoint_owners.setdefault((method, endpoint), []).append(code)
+    for (method, endpoint), codes in sorted(endpoint_owners.items()):
+        if len(codes) > 1:
+            issues.append(
+                _issue(
+                    "HTTP_ROUTE_ENDPOINT_CONFLICT",
+                    f"同一 HTTP 路径被多笔交易使用: {method} {endpoint}",
+                    path="$.communications",
+                    transactions=codes,
+                )
+            )
+
+
 def check_ir_landing(
     project_dir: Path, ir: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1049,6 +1212,7 @@ def check_ir_landing(
     db_root = project_dir / modules["db"] / "src/main/java" / package
     field_tables = {item["transactionCode"]: item for item in ir["fieldTables"]}
     transactions = {item["transactionCode"]: item for item in ir["transactions"]}
+    _check_http_route_identifiers(issues, ir)
 
     expected_dynamic = {
         "request": set(),
@@ -1074,10 +1238,7 @@ def check_ir_landing(
         path=MANIFEST_NAME,
     )
 
-    layered = (
-        str(ir.get("generationDecisions", {}).get("emitterProfile") or "")
-        == "spring-boot"
-    )
+    layered = _scaffold_profile_name(project_dir) in {"spring-boot", "hades"}
     for artifact in decisions["artifactNames"]:
         tx = artifact["transactionCode"]
         table = field_tables[tx]
@@ -1086,11 +1247,7 @@ def check_ir_landing(
         manager_path = impl_root / "manager" / f"{artifact['managerClassName']}.java"
         context_path = impl_root / "manager" / f"{artifact['contextClassName']}.java"
         interact_path = impl_root / "impl" / f"{artifact['interactClassName']}.java"
-        repository_class = artifact["classBaseName"] + "Repository"
-        repository_path = impl_root / "repository" / f"{repository_class}.java"
-        repository_impl_path = (
-            impl_root / "repository" / f"InMemory{repository_class}.java"
-        )
+
         entry_name = artifact["classBaseName"] + (
             "Controller" if transactions[tx]["entryType"] == "HTTP" else "SocketHandler"
         )
@@ -1103,14 +1260,7 @@ def check_ir_landing(
             ("interact", interact_path),
             ("entry", entry_path),
         ]
-        if layered:
-            checks.extend(
-                [
-                    ("repository", repository_path),
-                    ("repository implementation", repository_impl_path),
-                ]
-            )
-        else:
+        if not layered:
             checks.insert(3, ("context", context_path))
         for label, path in checks:
             if not path.is_file():
@@ -1313,6 +1463,7 @@ def check_ir_landing(
         impl_root / "controller" / "MethodLevelRouter.java",
         impl_root / "controller" / "TransportRequest.java",
         impl_root / "controller" / "TransportResponse.java",
+        impl_root / "socket" / "BinaryFrameCodec.java",
         impl_root / "socket" / "SocketClient.java",
         impl_root / "socket" / "SocketFrameCodec.java",
         impl_root / "socket" / "SocketGatewayServer.java",
@@ -1332,29 +1483,59 @@ def check_ir_landing(
             sorted(str(path.relative_to(project_dir)) for path in actual_dynamic[label]),
         )
 
-    for base_name in ("in/base/BaseRequest.java", "out/base/BaseResponse.java"):
+    scaffold_manifest = json.loads(
+        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
+    )
+    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
+    minimal_skeleton = (
+        profile_name == "hades" and not skeleton.requires_full_skeleton(ir)
+    )
+    # hades 画像无论骨架是否完整都使用 Comm* 作为公共基类；
+    # spring-boot / plain-java 画像使用 Base*。
+    hades_profile = profile_name == "hades"
+    request_base_name = "CommRequest" if hades_profile else "BaseRequest"
+    response_base_name = "CommResponse" if hades_profile else "BaseResponse"
+
+    envelope_head_names = {
+        f"in/base/{request_base_name}.java": _envelope_head_field_names(
+            ir, "requestHeadFields"
+        ),
+        f"out/base/{response_base_name}.java": _envelope_head_field_names(
+            ir, "responseHeadFields"
+        ),
+    }
+    for base_name in (
+        f"in/base/{request_base_name}.java",
+        f"out/base/{response_base_name}.java",
+    ):
         base_path = api_root / base_name
         _compare(
             issues,
             "BASE_CLASS_FIELDS",
-            "公共基类不得引入 IR 之外的报文字段",
-            [],
-            _parse_instance_fields(base_path),
+            "公共基类只能声明 IR 报文头字段",
+            envelope_head_names[base_name],
+            [field["name"] for field in _parse_instance_fields(base_path)],
             path=str(base_path.relative_to(project_dir)),
         )
 
     transaction_path = impl_root / "constant" / "TransactionCodes.java"
+    transaction_code_entries = sorted(
+        str(item["transactionCode"])
+        for item in transactions.values()
+        if str(item.get("identifierSource") or "TRANSACTION_CODE")
+        == "TRANSACTION_CODE"
+    )
     _compare(
         issues,
         "TRANSACTION_CODES_MISMATCH",
         "生成的交易码集合与 IR 不一致",
-        sorted(transactions),
+        transaction_code_entries,
         sorted(_parse_string_constants(transaction_path)),
         path=str(transaction_path.relative_to(project_dir)),
     )
 
     code_tables = sorted(
-        referenced_code_tables(ir), key=lambda item: item["codeSetId"]
+        code_tables_for_generation(ir), key=lambda item: item["codeSetId"]
     )
     enum_path = impl_root / "constant" / "GeneratedCodeEnum.java"
     expected_code_files: set[Path] = set()
@@ -1387,10 +1568,6 @@ def check_ir_landing(
         sorted(str(path.relative_to(project_dir)) for path in actual_code_files),
     )
 
-    scaffold_manifest = json.loads(
-        (project_dir / "scaffold-manifest.json").read_text(encoding="utf-8")
-    )
-    profile_name = str(scaffold_manifest.get("emitterProfile") or "plain-java")
     expected_files = {
         project_dir / "README.md",
         project_dir / "pom.xml",
@@ -1399,8 +1576,8 @@ def check_ir_landing(
         project_dir / modules["api"] / "pom.xml",
         project_dir / modules["db"] / "pom.xml",
         project_dir / modules["impl"] / "pom.xml",
-        api_root / "in/base/BaseRequest.java",
-        api_root / "out/base/BaseResponse.java",
+        api_root / f"in/base/{request_base_name}.java",
+        api_root / f"out/base/{response_base_name}.java",
         api_root / "api/InteractApi.java",
         api_root / "api/PushDataApi.java",
         api_root / "api/OperateApi.java",
@@ -1443,6 +1620,7 @@ def check_ir_landing(
         impl_root / "manager/LocalSerialNoGenerator.java",
         impl_root / "manager/RedisSerialNoGenerator.java",
         impl_root / "manager/SerialNoGenerator.java",
+        impl_root / "socket/BinaryFrameCodec.java",
         impl_root / "socket/SocketClient.java",
         impl_root / "socket/SocketFrameCodec.java",
         impl_root / "socket/SocketGatewayServer.java",
@@ -1460,16 +1638,22 @@ def check_ir_landing(
         impl_root / "utils/JsonMessageCodec.java",
         impl_root / "utils/MessageCodec.java",
         impl_root / "utils/MessageCodecRegistry.java",
+        impl_root / "utils/XmlDataPacketCodec.java",
         impl_root / "utils/XmlMessageCodec.java",
         impl_root / "utils/XmlUtil.java",
         impl_root / "utils/crypto/CipherResult.java",
+        impl_root / "utils/crypto/CipherSuite.java",
         impl_root / "utils/crypto/CryptoConfig.java",
         impl_root / "utils/crypto/CryptoPrimitives.java",
         impl_root / "utils/crypto/CryptoProvider.java",
+        impl_root / "utils/crypto/CryptoTransport.java",
         impl_root / "utils/crypto/EnvelopeCryptoProvider.java",
+        impl_root / "utils/crypto/GeneratedCryptoPrimitives.java",
+        impl_root / "utils/crypto/NoopCryptoProvider.java",
         impl_root / "utils/crypto/GeneratedCryptoBootstrap.java",
         impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
         impl_root / "utils/crypto/StaticSm4EcbCryptoProvider.java",
+        impl_root / "utils/crypto/SymmetricCryptoProvider.java",
         impl_root / "ws/cxf/interceptor/SoapClientInterceptor.java",
         impl_root / "ws/cxf/interceptor/SoapServerInterceptor.java",
         # Skeleton resource files (impl module); the application
@@ -1492,15 +1676,59 @@ def check_ir_landing(
         *expected_code_files,
 
     }
-    if layered:
+    if profile_name in {"spring-boot", "hades"}:
+        # adapter.* 配置集中入口只在 Spring 画像（含 Apollo 的 hades）生成。
+        expected_files.add(impl_root / Path(*skeleton.APOLLO_CONFIG_PATH.split("/")))
+    if minimal_skeleton:
+        # hades 骨架只保留框架启动类、交易元数据、资源与测试基类。
+        expected_files = {
+            project_dir / "README.md",
+            project_dir / "pom.xml",
+            project_dir / "scaffold-manifest.json",
+            project_dir / ".ir-engine-ignore",
+            project_dir / modules["api"] / "pom.xml",
+            project_dir / modules["db"] / "pom.xml",
+            project_dir / modules["impl"] / "pom.xml",
+            api_root / f"in/base/{request_base_name}.java",
+            api_root / f"out/base/{response_base_name}.java",
+            api_root / "api/InteractApi.java",
+            api_root / "api/PushDataApi.java",
+            api_root / "api/OperateApi.java",
+            impl_root / "boot/Application.java",
+            impl_root / Path(*skeleton.APOLLO_CONFIG_PATH.split("/")),
+            impl_root / "constant/TransactionCodes.java",
+            impl_root / "constant/GeneratedTransactions.java",
+            impl_root / "constant/ErrCodeEnum.java",
+            impl_root / "utils/GeneratedAdaptationSeams.java",
+            impl_root / "utils/crypto/GeneratedCryptoPolicies.java",
+            impl_root / "config/GeneratedRegionProfileItems.java",
+            project_dir / modules["impl"] / "src/main/resources/application.properties",
+            project_dir / modules["impl"] / "src/main/resources/log4j2.xml",
+            project_dir / modules["impl"] / "src/main/resources/mybatis-config.xml",
+            project_dir
+            / modules["impl"]
+            / "src/main/resources/appCtxProvider-dubbo.xml",
+            project_dir
+            / modules["impl"]
+            / "src/main/resources/META-INF/app.properties",
+            project_dir
+            / modules["impl"]
+            / "src/test/java"
+            / package
+            / "BaseTest.java",
+            project_dir
+            / modules["db"]
+/ "src/test/resources/generatorConfig.xml",
+            *expected_code_files,
+        }
+        if not skeleton.has_any_crypto(ir):
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java"
+            )
+    if layered and not minimal_skeleton:
         for artifact in decisions["artifactNames"]:
             base = artifact["classBaseName"]
-            expected_files.add(
-                impl_root / "repository" / f"{base}Repository.java"
-            )
-            expected_files.add(
-                impl_root / "repository" / f"InMemory{base}Repository.java"
-            )
+
             tx = artifact["transactionCode"]
             if transactions[tx]["entryType"] == "HTTP":
                 expected_files.add(
@@ -1512,6 +1740,10 @@ def check_ir_landing(
                     / f"{base}ControllerTest.java"
                 )
         expected_files.add(impl_root / "web" / "GlobalExceptionHandler.java")
+        expected_files.add(impl_root / "utils" / "SensitiveLog.java")
+        if profile_name == "spring-boot" and skeleton.has_any_crypto(ir):
+            # HTTP 加解密由传输层 Advice 承担，控制器只处理明文。
+            expected_files.add(impl_root / "web" / "CryptoMessageAdvice.java")
         if any(
             str(field.get("name") or "").casefold() == "token"
             for table in ir["fieldTables"]
@@ -1526,48 +1758,88 @@ def check_ir_landing(
         expected_files.add(resources_dir / "application.yml")
     else:
         expected_files.add(resources_dir / "application.properties")
-    if not skeleton.has_socket_entry(ir):
-        expected_files -= {
-            impl_root / Path(*relative.split("/"))
-            for relative in skeleton.TRANSPORT_IMPL_PATHS
-        }
-    if not skeleton.has_xml_entry(ir):
-        expected_files -= {
-            impl_root / Path(*relative.split("/"))
-            for relative in skeleton.XML_IMPL_PATHS
-        }
-    expected_files -= {
-        impl_root / Path(*relative.split("/"))
-        for relative in skeleton.LEGACY_SKELETON_PATHS
-    }
-    if not skeleton.has_envelope_crypto(ir):
-        expected_files -= {
-            impl_root / Path(*relative.split("/"))
-            for relative in skeleton.CRYPTO_PROVIDER_PATHS
-        }
-    if skeleton.has_static_sm4(ir):
-        expected_files.add(impl_root / Path(*skeleton.SM4_CODEC_PATH.split("/")))
-    if not skeleton.has_persistence(ir):
-        expected_files -= {
-            db_root / Path(*relative.split("/"))
-            for relative in skeleton.DB_INFERRED_PATHS
-        }
-        expected_files.discard(
-            project_dir
-            / modules["db"]
-            / "src/main/resources"
-            / package
-            / skeleton.DB_MAPPER_RESOURCE
+    if profile_name == "hades" and not minimal_skeleton:
+        expected_files.update(
+            {
+                project_dir
+                / modules["impl"]
+                / "src/main/resources/META-INF/app.properties",
+                project_dir
+                / modules["impl"]
+                / "src/test/java"
+                / package
+                / "BaseTest.java",
+                project_dir
+                / modules["db"]
+                / "src/test/resources/generatorConfig.xml",
+                impl_root / "constant/ErrCodeEnum.java",
+            }
         )
+    if not minimal_skeleton:
+        if not skeleton.has_socket_entry(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.TRANSPORT_IMPL_PATHS
+            }
+        elif skeleton.has_binary_frame(ir):
+            expected_files.discard(impl_root / "socket" / "SocketFrameCodec.java")
+        else:
+            expected_files.discard(impl_root / "socket" / "BinaryFrameCodec.java")
+        if not skeleton.has_xml_entry(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.XML_IMPL_PATHS
+            }
+        else:
+            # 报文封装编解码器与数据包编解码器二选一。
+            unused_codec = (
+                skeleton.XML_MESSAGE_CODEC_PATH
+                if skeleton.xml_codec_class(ir, profile_name) == "XmlDataPacketCodec"
+                else skeleton.XML_DATA_PACKET_CODEC_PATH
+            )
+            expected_files.discard(impl_root / Path(*unused_codec.split("/")))
+        expected_files -= {
+            impl_root / Path(*relative.split("/"))
+            for relative in skeleton.LEGACY_SKELETON_PATHS
+        }
+        if not skeleton.has_any_crypto(ir):
+            expected_files -= {
+                impl_root / Path(*relative.split("/"))
+                for relative in skeleton.CRYPTO_PROVIDER_PATHS
+            }
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java"
+            )
+            expected_files.discard(
+                impl_root / "utils" / "crypto" / "GeneratedCryptoBootstrap.java"
+            )
+        if not skeleton.has_persistence(ir):
+            expected_files -= {
+                db_root / Path(*relative.split("/"))
+                for relative in skeleton.DB_INFERRED_PATHS
+            }
+            expected_files.discard(
+                project_dir
+                / modules["db"]
+                / "src/main/resources"
+                / package
+                / skeleton.DB_MAPPER_RESOURCE
+            )
     for paths in expected_dynamic.values():
         expected_files.update(paths)
-    excluded_files = {MANIFEST_NAME, OUTPUT_MARKER, DEFAULT_REPORT_NAME}
+    excluded_files = {
+        MANIFEST_NAME,
+        OUTPUT_MARKER,
+        DEFAULT_REPORT_NAME,
+        TEST_REPORT_NAME,
+    }
     landing_rules = IgnoreRules.load(project_dir)
     actual_files = {
         path
         for path in project_dir.rglob("*")
         if path.is_file()
         and not _is_build_output(path, project_dir)
+        and not _is_self_test_asset(path, project_dir)
         and path.relative_to(project_dir).as_posix() not in excluded_files
         and not landing_rules.matches(path.relative_to(project_dir).as_posix())
     }
@@ -1598,27 +1870,33 @@ def check_ir_landing(
             "适配 seam 与 IR 不一致",
         ),
         (
-            impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
-            [
-                ir["cryptography"]["globalSwitchReference"],
-                *ir["cryptography"]["policies"],
-            ],
-            "CRYPTO_POLICIES_MISMATCH",
-            "加解密策略与 IR 不一致",
-        ),
-        (
             impl_root / "config" / "GeneratedRegionProfileItems.java",
             decisions["regionProfileItems"],
             "REGION_PROFILE_ITEMS_MISMATCH",
             "地区档案项与 IR 不一致",
         ),
-        (
-            db_root / "db" / "PersistencePlans.java",
-            decisions["persistencePlans"],
-            "PERSISTENCE_PLANS_MISMATCH",
-            "持久化决策与 IR 不一致",
-        ),
     ]
+    if skeleton.has_any_crypto(ir):
+        metadata_checks.append(
+            (
+                impl_root / "utils" / "crypto" / "GeneratedCryptoPolicies.java",
+                [
+                    ir["cryptography"]["globalSwitchReference"],
+                    *ir["cryptography"]["policies"],
+                ],
+                "CRYPTO_POLICIES_MISMATCH",
+                "加解密策略与 IR 不一致",
+            )
+        )
+    if not minimal_skeleton:
+        metadata_checks.append(
+            (
+                db_root / "db" / "PersistencePlans.java",
+                decisions["persistencePlans"],
+                "PERSISTENCE_PLANS_MISMATCH",
+                "持久化决策与 IR 不一致",
+            )
+        )
     for path, expected, code, message in metadata_checks:
         _compare(
             issues,
@@ -1667,6 +1945,7 @@ def validate_project(
         check_compile(project_dir),
         check_business_stubs(project_dir, ir),
         check_key_literals(project_dir),
+        check_template_placeholders(project_dir),
         check_ir_landing(project_dir, ir),
     ]
     # v2.1: golden-file 确定性检查

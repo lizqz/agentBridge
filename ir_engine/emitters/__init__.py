@@ -13,6 +13,7 @@ output byte-for-byte semantics. ``spring-boot`` demonstrates the SPI.
 from __future__ import annotations
 
 from ir_engine.emitters.base import EmitterProfile
+from ir_engine.emitters.hades import HadesProfile
 from ir_engine.emitters.plain import PlainJavaProfile
 from ir_engine.emitters.spring_boot import SpringBootProfile
 
@@ -21,6 +22,7 @@ DEFAULT_PROFILE_NAME = "plain-java"
 _PROFILES: dict[str, type[EmitterProfile]] = {
     "plain-java": PlainJavaProfile,
     "spring-boot": SpringBootProfile,
+    "hades": HadesProfile,
 }
 
 
@@ -44,6 +46,7 @@ def get_profile(name: str | EmitterProfile | None) -> EmitterProfile:
 
 __all__ = [
     "EmitterProfile",
+    "HadesProfile",
     "PlainJavaProfile",
     "SpringBootProfile",
     "DEFAULT_PROFILE_NAME",

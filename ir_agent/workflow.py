@@ -300,6 +300,7 @@ def build_workflow(
             project_path,
             Path(state["schemaPath"]),
             clean=project_path.exists() and any(project_path.iterdir()),
+            run_tests=True,
         )
         return {
             "generationManifest": manifest,

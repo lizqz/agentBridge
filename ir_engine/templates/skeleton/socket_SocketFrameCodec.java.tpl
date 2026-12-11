@@ -52,6 +52,22 @@ public class SocketFrameCodec {
         return frame;
     }
 
+    /** 该帧型没有独立流水号字段，应答流水号由协议默认规则处理。 */
+    public String messageId(byte[] frame) {
+        return "";
+    }
+
+    /** 该帧型没有编码方式字段，报文编码由 RegionProfile 决定。 */
+    public String charsetOf(byte[] frame) {
+        return "";
+    }
+
+    public byte[] encode(
+            String message, String charsetName, String transactionCode,
+            String nodeNumber, String messageId, String resultCode) {
+        return encode(message, charsetName, transactionCode, nodeNumber);
+    }
+
     public int payloadLength(byte[] frame) {
         if (frame == null || frame.length < FRAME_PREFIX_LENGTH) {
             throw new IllegalArgumentException("Socket 帧头长度不足");

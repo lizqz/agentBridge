@@ -2,26 +2,15 @@ package ${package};
 
 import ${base_package}.in.${request_class};
 import ${base_package}.out.${response_class};
-import ${base_package}.repository.${repository_class};
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 ${token_imports}
-/** 交易业务入口；只依赖 Repository，人工业务规则写在 Managed 区域。 */
+/** 交易编排入口；确定性编排在此，人工业务规则写在 Managed 区域。 */
 @Service
-public final class ${manager_class} {
-    private static final Logger LOGGER = LoggerFactory.getLogger(${manager_class}.class);
-
-    private final ${repository_class} repository;${token_fields}
-
-    public ${manager_class}(${repository_class} repository${token_ctor_params}) {
-        this.repository = repository;${token_ctor_assign}
-    }
+public final class ${manager_class} {${token_fields}${constructor_block}
 
     public ${response_class} process(${request_class} request) {
-        LOGGER.info("交易 {} 开始", ${transaction_code_java});
-${token_guard}        ${response_class} response = repository.load(request);
-        bizProcess(request, response);
+${token_guard}        ${response_class} response = new ${response_class}();
+${response_initializers}        bizProcess(request, response);
         return response;
     }
 

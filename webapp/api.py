@@ -69,7 +69,10 @@ from ir_pipeline.document_format import (
     describe_document_format,
     sniff_document_format,
 )
-from ir_pipeline.validation import validate_group
+from ir_pipeline.validation import (
+    reference_integrity_errors,
+    validate_group,
+)
 from project_distiller import DistillationError, analyze_project_archive
 from webapp.analysis_cache import CachedDistillation, DistillationCache, sha256_path
 from webapp.auth import (
@@ -86,6 +89,7 @@ from webapp.confirmation_forms import (
     apply_communication_form,
     apply_crypto_form,
     apply_transaction_form,
+    reconcile_transaction_code_changes_with_summary,
     transaction_codes,
 )
 from webapp.doc_conversion import convert_doc_to_docx
@@ -105,6 +109,11 @@ from webapp.integration_mode import (
     build_extension_workflow_services,
     confirm_integration_placements,
     register_cached_integration_archive,
+)
+from webapp.pdf_entry import (
+    PdfEntryRejected,
+    pdf_entry_enabled,
+    prepare_pdf_document,
 )
 from webapp.request_logging import install_request_logging
 
@@ -131,8 +140,9 @@ TASK_DATABASE = PROJECT_ROOT / "generated" / "agentbridge.sqlite3"
 MAX_SOURCE_PREVIEW_BYTES = 1_000_000
 DEFAULT_DEMO_REPLAY_SECONDS = 60.0
 
-ALLOWED_DOCUMENT_SUFFIXES = {".docx", ".doc", ".md", ".markdown", ".txt"}
+ALLOWED_DOCUMENT_SUFFIXES = {".docx", ".doc", ".md", ".markdown", ".txt", ".pdf"}
 ALLOWED_ARCHIVE_SUFFIXES = {".zip"}
+MAX_PDF_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
 @dataclass
@@ -329,6 +339,9 @@ def _purge_expired_sessions(ttl_seconds: float | None = None) -> list[str]:
 
 def _http_error(error: Exception, *, status_code: int = 400) -> HTTPException:
     detail: dict[str, Any] = {"message": str(error)}
+    error_code = getattr(error, "code", None)
+    if isinstance(error_code, str) and error_code:
+        detail["errorCode"] = error_code
     if isinstance(error, PlacementValidationError):
         detail["issues"] = list(error.issues)
     LOGGER.warning(
@@ -349,12 +362,46 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
             status_code=415,
             detail={"message": f"不支持的文件格式，请上传 {expected} 文件。"},
         )
+    if suffix == ".pdf" and not pdf_entry_enabled():
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "message": "PDF 入口当前未启用，请上传 .docx 文件。",
+                "errorCode": "PDF_ENTRY_DISABLED",
+            },
+        )
     target_dir = UPLOAD_ROOT / uuid4().hex
     target_dir.mkdir(parents=True, exist_ok=False)
     target = target_dir / original_name
     with target.open("wb") as output:
         shutil.copyfileobj(upload.file, output)
     resolved = target.resolve()
+    if suffix == ".pdf":
+        if resolved.stat().st_size > MAX_PDF_UPLOAD_BYTES:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": (
+                        f"PDF 体积超过 {MAX_PDF_UPLOAD_BYTES // (1024 * 1024)}MB，"
+                        "请拆分后重试。"
+                    ),
+                    "errorCode": "PDF_TOO_LARGE",
+                },
+            )
+        kind = sniff_document_format(resolved)
+        if kind != "pdf":
+            shutil.rmtree(target_dir, ignore_errors=True)
+            LOGGER.warning(
+                "上传文件格式与后缀不符 filename=%s suffix=%s actualKind=%s",
+                original_name,
+                suffix,
+                kind,
+            )
+            raise HTTPException(
+                status_code=415,
+                detail={"message": describe_document_format(kind)},
+            )
     if suffix in {".doc", ".docx"}:
         kind = sniff_document_format(resolved)
         invalid = (suffix == ".docx" and kind != "docx") or (
@@ -380,6 +427,17 @@ def _save_upload(upload: UploadFile, allowed_suffixes: set[str]) -> Path:
         resolved,
     )
     return resolved
+
+
+def _cleanup_upload_dir(path: Path) -> None:
+    """Remove the per-upload directory created by ``_save_upload`` on rejection."""
+    try:
+        parent = path.resolve().parent
+    except OSError:
+        return
+    if parent.parent != UPLOAD_ROOT.resolve():
+        return
+    shutil.rmtree(parent, ignore_errors=True)
 
 
 def _register_download(path_value: str | Path | None, filename: str | None = None) -> str | None:
@@ -1343,7 +1401,7 @@ def _communication_fields(
         _guided_field("communications", "routingStrategy", evidence_map, label="交易路由方式", meaning="收到报文后如何选择对应的交易处理器。", control="select" if entry_type == "HTTP" else "readonly", required=True, options=routing_options, recommended_value="TRANSACTION_CODE" if entry_type == "SOCKET" else "METHOD_LEVEL", value_source="ENGINEERING_DEFAULT", recommendation_basis="Socket 必须按交易码路由；HTTP 默认推荐每交易独立方法。", readonly=entry_type == "SOCKET"),
         _guided_field("communications", "endpointTemplate", evidence_map, label="HTTP 路径模板", meaning="生成适配工程对外暴露的路径，不是生产主机地址。", control="text", required=True, recommended_value=initial_values.get("endpointTemplate") or None, value_source="EXISTING_BINDING_OR_DEFAULT", recommendation_basis="优先保留已有 HTTP 路径；同时应用多笔交易时，路径模板必须包含 {transactionCode}。", visible_when={"entryType": ["HTTP"]}),
         _guided_field("communications", "contentType", evidence_map, label="HTTP Content-Type", meaning="HTTP 请求用它声明正文解析器。", control="readonly", required=True, options=_options((("application/json", "application/json", "JSON 报文的标准类型。"), ("application/xml", "application/xml", "XML 报文类型。"))), recommended_value=initial_values.get("contentType") or None, value_source="DERIVED_FROM_CONFIRMED_VALUE", recommendation_basis="由当前确认的报文格式自动推导，不需要单独选择。", visible_when={"entryType": ["HTTP"]}, readonly=True),
-        _guided_field("communications", "framing", evidence_map, label="Socket 分帧方式", meaning="连续字节流中如何识别一条完整报文。", control="select", required=True, options=_options((("LENGTH_PREFIXED", "长度前缀", "先读取固定字节的报文长度。"), ("DELIMITER_TERMINATED", "分隔符结束", "遇到约定分隔符时结束当前报文。"), ("FIXED_LENGTH", "固定长度", "每条报文使用相同字节数。"))), recommended_value=None, value_source="MISSING", recommendation_basis="文档没有分帧证据，不能从“专线”或报文长度推断。", visible_when={"entryType": ["SOCKET"]}),
+        _guided_field("communications", "framing", evidence_map, label="Socket 分帧方式", meaning="连续字节流中如何识别一条完整报文。", control="select", required=True, options=_options((("LENGTH_PREFIXED", "长度前缀", "先读取固定字节的报文长度。"), ("DELIMITER_TERMINATED", "分隔符结束", "遇到约定分隔符时结束当前报文。"), ("FIXED_LENGTH", "固定长度", "每条报文使用相同字节数。"), ("BINARY_FRAME", "定长二进制帧", "按文档定义的消息头字段顺序读取定长帧，载荷为报文正文。"))), recommended_value=initial_values.get("framing") or None, value_source="DOCUMENT_EXPLICIT" if initial_values.get("framing") == "BINARY_FRAME" else "MISSING", recommendation_basis="文档逐字段给出了消息头、消息体和消息尾的字节数。" if initial_values.get("framing") == "BINARY_FRAME" else "文档没有分帧证据，不能从“专线”或报文长度推断。", visible_when={"entryType": ["SOCKET"]}),
         _guided_field("communications", "transactionCodeField", evidence_map, label="Socket 交易码字段", meaning="Socket 路由器从该字段取得交易代码。", control="text", required=True, recommended_value="JYDM", value_source="DOCUMENT_EXPLICIT", recommendation_basis="文档字段表明确标识 JYDM 为交易代码。", visible_when={"entryType": ["SOCKET"]}),
         _guided_field("communications", "lengthHeaderBytes", evidence_map, label="长度头字节数", meaning="长度前缀本身占用的字节数。", control="number", required=True, recommended_value=None, value_source="MISSING", recommendation_basis="文档未说明，必须由协议方确认。", visible_when={"framing": ["LENGTH_PREFIXED"]}),
         _guided_field("communications", "delimiter", evidence_map, label="报文分隔符", meaning="标识一条 Socket 报文结束的字符。", control="text", required=True, recommended_value="", value_source="MISSING", recommendation_basis="文档未说明，必须由协议方确认。", visible_when={"framing": ["DELIMITER_TERMINATED"]}),
@@ -1679,6 +1737,18 @@ def _selected_communication_bindings(
         if isinstance(item, dict)
         and selected.intersection(item.get("transactionCodes", []))
     ]
+
+
+def _group_entry_count(partial_ir: dict[str, Any], group_name: str) -> int:
+    value = partial_ir.get(group_name)
+    if group_name == "cryptography" and isinstance(value, dict):
+        policies = value.get("policies")
+        return len(policies) if isinstance(policies, list) else 0
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, dict):
+        return len(value)
+    return 0
 
 
 def _agent_payload(session_id: str, record: AgentRecord) -> dict[str, Any]:
@@ -2820,16 +2890,22 @@ def create_app(
         task_mode: str = Form(DEFAULT_TASK_MODE),
         integration_context_id: str = Form(""),
     ) -> dict[str, Any]:
-        document_path = _save_upload(document, ALLOWED_DOCUMENT_SUFFIXES)
+        upload_path = _save_upload(document, ALLOWED_DOCUMENT_SUFFIXES)
+        document_path = upload_path
         LOGGER.info(
             "Agent 会话创建开始 taskMode=%s document=%s integrationContextId=%s",
             task_mode,
-            document_path.name,
+            upload_path.name,
             integration_context_id or "-",
         )
         try:
-            document_path = convert_doc_to_docx(document_path)
-            document_sha256 = _sha256_file(document_path)
+            source_sha256 = _sha256_file(upload_path)
+            if upload_path.suffix.lower() == ".pdf":
+                prepared = prepare_pdf_document(upload_path)
+                document_path = prepared.document_path
+            else:
+                document_path = convert_doc_to_docx(upload_path)
+            document_sha256 = source_sha256
             load_project_env()
             services = WorkflowServices()
             if task_mode == EXTEND_TASK_MODE:
@@ -2858,6 +2934,18 @@ def create_app(
             released_sessions = _release_sessions_for_document(
                 document_sha256, task_mode
             )
+        except PdfEntryRejected as error:
+            _cleanup_upload_dir(upload_path)
+            LOGGER.warning(
+                "PDF 入口校验未通过 document=%s errorCode=%s error=%s",
+                upload_path.name,
+                error.code,
+                error,
+            )
+            raise HTTPException(
+                status_code=error.status_code,
+                detail={"message": error.message, "errorCode": error.code},
+            ) from error
         except Exception as error:  # noqa: BLE001
             LOGGER.exception(
                 "Agent 会话创建失败 taskMode=%s document=%s errorType=%s",
@@ -3399,25 +3487,75 @@ def create_app(
                     "message": f"{_MODULE_CONFIRMATION_COPY[group_name][0]}需要通过引导式预览并显式确认。"
                 },
             )
+        before_codes = transaction_codes(record.partial_ir)
+        LOGGER.info(
+            "确认分组写入开始 sessionId=%s group=%s transactionCodes=%s entryCount=%d",
+            session_id,
+            group_name,
+            before_codes,
+            _group_entry_count(record.partial_ir, group_name),
+        )
         errors = validate_group(group_name, payload.value)
         if errors:
+            LOGGER.warning(
+                "确认分组写入被拒绝 sessionId=%s group=%s reasons=%s",
+                session_id,
+                group_name,
+                errors,
+            )
             raise HTTPException(
                 status_code=422,
                 detail={"message": "分组校验失败", "issues": errors},
             )
-        record.partial_ir[group_name] = copy.deepcopy(payload.value)
+        candidate = copy.deepcopy(record.partial_ir)
+        candidate[group_name] = copy.deepcopy(payload.value)
+        summary: dict[str, Any] = {}
+        if group_name == "transactions":
+            candidate, summary = reconcile_transaction_code_changes_with_summary(
+                record.partial_ir, candidate
+            )
+            if summary.get("renamed") or summary.get("removed"):
+                LOGGER.info(
+                    "交易码引用级联 sessionId=%s renamed=%s removed=%s affected=%s",
+                    session_id,
+                    summary["renamed"],
+                    summary["removed"],
+                    summary["affected"],
+                )
+        reference_errors = reference_integrity_errors(candidate)
+        if reference_errors:
+            LOGGER.warning(
+                "确认分组写入被拒绝 sessionId=%s group=%s reasons=%s",
+                session_id,
+                group_name,
+                reference_errors,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "交易码引用校验失败，请检查其它分组中的旧交易码",
+                    "issues": reference_errors,
+                },
+            )
+        record.partial_ir = candidate
         record.pending = finalize_pending_group(
             record.partial_ir,
             record.pending,
             group_name,
         )
         LOGGER.info(
-            "确认分组已更新 sessionId=%s group=%s remainingPending=%d",
+            "确认分组写入完成 sessionId=%s group=%s transactionCodes=%s "
+            "entryCount=%d remainingPending=%d",
             session_id,
             group_name,
+            transaction_codes(record.partial_ir),
+            _group_entry_count(record.partial_ir, group_name),
             len(record.pending),
         )
-        return _agent_payload(session_id, record)
+        payload_result = _agent_payload(session_id, record)
+        if summary.get("renamed") or summary.get("removed"):
+            payload_result["changeSummary"] = summary
+        return payload_result
 
     @app.post("/api/agent/{session_id}/continue")
     def continue_agent(

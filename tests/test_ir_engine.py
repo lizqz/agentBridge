@@ -167,11 +167,11 @@ class IrTemplateEngineTests(unittest.TestCase):
         # 无 Maven 时编译检查标记 skipped、报告为 partial；关键是没有失败项
         self.assertIn(report["status"], {"passed", "partial"})
         self.assertFalse(report["status"] == "failed")
-        self.assertEqual(4, report["summary"]["total"])
+        self.assertEqual(5, report["summary"]["total"])
         self.assertEqual(0, report["summary"]["failed"])
         self.assertEqual(0, report["summary"]["issueCount"])
         self.assertEqual(
-            4,
+            5,
             report["summary"]["passed"] + report["summary"]["skipped"],
         )
 
@@ -205,17 +205,17 @@ class IrTemplateEngineTests(unittest.TestCase):
         report = validate_project(ir_path, project)
 
         self.assertEqual(
-            ["CATEGORY_SOURCE", "CATEGORY_TARGET"],
+            ["CATEGORY_SOURCE", "CATEGORY_TARGET", "COMMON_RESULT"],
             [item["codeSetId"] for item in manifest["codeTables"]],
         )
         self.assertFalse(list(project.rglob("UnusedSourceCode.java")))
         ir_landing = next(
             item for item in report["checks"] if item["id"] == "ir_landing"
         )
-        self.assertEqual(2, ir_landing["details"]["codeSetCount"])
+        self.assertEqual(3, ir_landing["details"]["codeSetCount"])
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
-    def test_zero_referenced_dimensions_generate_no_code_enums(self) -> None:
+    def test_zero_referenced_dimensions_generate_only_public_result_enum(self) -> None:
         ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
         for table in ir["fieldTables"]:
             for direction in ("requestFields", "responseFields"):
@@ -235,18 +235,21 @@ class IrTemplateEngineTests(unittest.TestCase):
         manifest = generate_project(ir_path, project)
         report = validate_project(ir_path, project)
 
-        self.assertEqual([], manifest["codeTables"])
+        self.assertEqual(
+            ["COMMON_RESULT"],
+            [item["codeSetId"] for item in manifest["codeTables"]],
+        )
         enum_path = (
             project
             / "gjjadapter-service-impl/src/main/java/com/example/gjjadapter"
             / "constant/GeneratedCodeEnum.java"
         )
-        self.assertFalse(enum_path.exists())
+        self.assertTrue(enum_path.exists())
         ir_landing = next(
             item for item in report["checks"] if item["id"] == "ir_landing"
         )
-        self.assertEqual(0, ir_landing["details"]["codeSetCount"])
-        self.assertEqual(0, ir_landing["details"]["codeValueCount"])
+        self.assertEqual(1, ir_landing["details"]["codeSetCount"])
+        self.assertEqual(2, ir_landing["details"]["codeValueCount"])
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
 
     def test_referenced_dimension_keeps_source_and_target_code_tables(self) -> None:
@@ -256,13 +259,15 @@ class IrTemplateEngineTests(unittest.TestCase):
         report = validate_project(IR_PATH, project)
 
         self.assertEqual(
-            {"CATEGORY_SOURCE", "CATEGORY_TARGET"},
+            {"CATEGORY_SOURCE", "CATEGORY_TARGET", "COMMON_RESULT"},
             {item["codeSetId"] for item in manifest["codeTables"]},
         )
         enum_path = next(project.rglob("GeneratedCodeEnum.java"))
         source = enum_path.read_text(encoding="utf-8")
-        self.assertIn('CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"', source)
-        self.assertIn('CATEGORY_TYPE_CODE_01("CATEGORY_TYPE", "01"', source)
+        self.assertIn("public enum CategoryTypeSource {", source)
+        self.assertIn("public enum CategoryTypeTarget {", source)
+        self.assertIn('CODE_A("A"', source)
+        self.assertIn('CODE_01("01"', source)
         self.assertFalse(list(project.rglob("CategorySourceCode.java")))
         self.assertFalse(list(project.rglob("CategoryTargetCode.java")))
         self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
@@ -462,6 +467,76 @@ class IrTemplateEngineTests(unittest.TestCase):
         self.assertIn("business_stubs", failed_check_ids(report))
         self.assertIn("STUB_NOT_EMPTY", issue_codes(report, "business_stubs"))
 
+    def test_message_envelope_populates_head_base_classes_and_codec(self) -> None:
+        ir = json.loads(IR_PATH.read_text(encoding="utf-8"))
+        ir["transactions"][0]["entryType"] = "SOCKET"
+        communication = ir["communications"][0]
+        communication["entryType"] = "SOCKET"
+        communication["messageFormat"] = "XML"
+        communication["routingStrategy"] = "TRANSACTION_CODE"
+        communication.pop("http")
+        communication["socket"] = {
+            "framing": "LENGTH_PREFIXED",
+            "lengthHeaderBytes": 4,
+            "transactionCodeField": "transactionCode",
+        }
+        request_head = dict(ir["fieldTables"][0]["requestFields"][0])
+        request_head["name"] = "TxCode"
+        response_head = dict(ir["fieldTables"][0]["responseFields"][0])
+        response_head["name"] = "RtnAmt"
+        response_head["description"] = "返回金额"
+        response_head["type"] = {
+            "documentType": "金额",
+            "targetType": "DECIMAL",
+            "precision": 16,
+            "scale": 2,
+        }
+        ir["messageEnvelopes"] = [
+            {
+                "envelopeId": "COMMON_MESSAGE_ENVELOPE",
+                "messageFormat": "XML",
+                "appliesToTransactionCodes": [
+                    transaction["transactionCode"]
+                    for transaction in ir["transactions"]
+                ],
+                "wrapper": {
+                    "rootElement": "MSG",
+                    "headElement": "HEADER",
+                    "bodyElement": "BODY",
+                    "fieldElement": "FIELD",
+                    "listElement": "FIELD-LIST",
+                    "nameAttribute": "name",
+                },
+                "requestHeadFields": [request_head],
+                "responseHeadFields": [response_head],
+            }
+        ]
+        ir_path = self.temp_path / "envelope-ir.json"
+        ir_path.write_text(
+            json.dumps(ir, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        project = self.temp_path / "envelope-project"
+
+        generate_project(ir_path, project)
+
+        request_base = next(project.rglob("BaseRequest.java"))
+        response_base = next(project.rglob("BaseResponse.java"))
+        codec = next(project.rglob("XmlMessageCodec.java"))
+        self.assertIn(" TxCode;", request_base.read_text(encoding="utf-8"))
+        response_source = response_base.read_text(encoding="utf-8")
+        self.assertIn("import java.math.BigDecimal;", response_source)
+        self.assertIn(" BigDecimal RtnAmt;", response_source)
+        codec_source = codec.read_text(encoding="utf-8")
+        for expected in (
+            'ROOT_ELEMENT = "MSG"',
+            'HEAD_ELEMENT = "HEADER"',
+            'BODY_ELEMENT = "BODY"',
+            'TRANSACTION_CODE_FIELD = "TxCode"',
+        ):
+            self.assertIn(expected, codec_source)
+
+        self.assertTrue(validate_project(ir_path, project)["passed"])
+
     def test_suspected_key_literal_is_rejected(self) -> None:
         project = self.generated_project()
         config = next(project.rglob("GeneratedCryptoPolicies.java"))
@@ -512,8 +587,8 @@ class IrTemplateEngineTests(unittest.TestCase):
         source = code_enum.read_text(encoding="utf-8")
         code_enum.write_text(
             source.replace(
-                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "A"',
-                'CATEGORY_TYPE_CODE_A("CATEGORY_TYPE", "X"',
+                'CODE_A("A"',
+                'CODE_A("X"',
             ),
             encoding="utf-8",
         )

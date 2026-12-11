@@ -1,22 +1,20 @@
 package ${package};
 
+import ${base_package}.config.ApolloConfig;
 import ${base_package}.excep.BusinessException;
 import ${base_package}.excep.ErrorCode;
 import java.util.UUID;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-/** Token 发放与校验；有效期由配置注入，不写死文档时长。 */
+/** Token 发放与校验；有效期取自 ApolloConfig，不写死文档时长。 */
 @Service
 public class TokenService {
     private final InMemoryTokenStore store;
     private final long ttlSeconds;
 
-    public TokenService(
-            InMemoryTokenStore store,
-            @Value("$${adapter.token.ttl-seconds:3600}") long ttlSeconds) {
+    public TokenService(InMemoryTokenStore store, ApolloConfig config) {
         this.store = store;
-        this.ttlSeconds = ttlSeconds;
+        this.ttlSeconds = config.getTokenTtlSeconds();
     }
 
     public String issue(String subject) {

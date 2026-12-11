@@ -37,6 +37,19 @@ SECRET_PATTERNS = (
 )
 MAX_FIELD_NESTING_DEPTH = 6
 
+#: 各对称算法允许的密钥字节数；生成期按此校验，避免运行期才抛 InvalidKeyException。
+CIPHER_ALLOWED_KEY_BYTES = {
+    "AES": (16, 24, 32),
+    "TRIPLE_DES": (24,),
+    "SM4": (16,),
+}
+#: JCE 下这些分组模式必须用 NoPadding。
+NO_PADDING_MODES = frozenset({"GCM", "CFB", "OFB", "CTR"})
+#: 需要 IV 的分组模式；ECB 不使用 IV。
+IV_MODES = frozenset({"CBC", "GCM", "CFB", "OFB", "CTR"})
+#: keyReferences 允许追加 purpose=IV 的方案族。
+IV_DECLARING_SCHEMES = frozenset({"SYMMETRIC", "ENVELOPE"})
+
 
 def load_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as stream:
@@ -77,6 +90,67 @@ def exact_coverage(
 
 def reference_key(reference: dict[str, str]) -> tuple[str, str]:
     return reference["referenceType"], reference["referenceName"]
+
+
+def _check_crypto_matrix(
+    policies: Sequence[dict[str, Any]], errors: list[str]
+) -> None:
+    """校验算法矩阵：密钥长度、模式与填充/IV 的合法组合。
+
+    非法组合必须在 IR 阶段报错，否则生成期只能静默降级（例如把 CBC 当 ECB），
+    上线后才表现为解密失败或密文不可互通。
+    """
+    for policy in policies:
+        if not isinstance(policy, dict):
+            continue
+        scheme = str(policy.get("schemeId") or "").upper()
+        if scheme in ("", "NONE"):
+            continue
+        label = f"cryptography.policies[{policy.get('transactionCode')}]"
+        algorithms = policy.get("algorithms") or {}
+        if not isinstance(algorithms, dict):
+            algorithms = {}
+        cipher = str(algorithms.get("payloadCipher") or "").upper()
+        mode = str(algorithms.get("mode") or "").upper()
+        padding = str(algorithms.get("padding") or "").upper()
+        allowed_bytes = CIPHER_ALLOWED_KEY_BYTES.get(cipher)
+        if allowed_bytes:
+            allowed_text = "/".join(str(item) for item in allowed_bytes)
+            key_length = policy.get("keyLengthBytes")
+            if isinstance(key_length, int) and key_length not in allowed_bytes:
+                errors.append(
+                    f"{label} 的 keyLengthBytes={key_length} 与 {cipher} 不匹配，"
+                    f"允许 {allowed_text} 字节"
+                )
+            session_binding = policy.get("sessionKey") or {}
+            session_length = session_binding.get("lengthBytes")
+            if isinstance(session_length, int) and session_length not in allowed_bytes:
+                errors.append(
+                    f"{label} 的 sessionKey.lengthBytes={session_length} 与 {cipher} "
+                    f"不匹配，允许 {allowed_text} 字节"
+                )
+        if mode in NO_PADDING_MODES and padding in ("PKCS5", "PKCS7"):
+            errors.append(f"{label} 的 {mode} 模式必须使用 NoPadding")
+        iv_policy = str(policy.get("ivPolicy") or "").upper()
+        if mode == "ECB" and iv_policy not in ("", "NONE"):
+            errors.append(f"{label} 使用 ECB，不接受 ivPolicy={iv_policy}")
+        if mode not in IV_MODES or scheme not in IV_DECLARING_SCHEMES:
+            continue
+        iv_references = [
+            item
+            for item in policy.get("keyReferences") or []
+            if isinstance(item, dict)
+            and str(item.get("purpose") or "").upper() == "IV"
+        ]
+        if iv_policy == "STATIC_REFERENCE" and not iv_references:
+            errors.append(
+                f"{label} 的 ivPolicy=STATIC_REFERENCE 必须在 keyReferences 中声明 purpose=IV"
+            )
+        if iv_policy in ("", "NONE"):
+            errors.append(
+                f"{label} 的 {mode} 模式缺少 IV 来源：请声明 "
+                "ivPolicy=STATIC_REFERENCE（附 purpose=IV）或 RANDOM_PER_MESSAGE"
+            )
 
 
 def _field_names(fields: Sequence[dict[str, Any]]) -> Iterable[str]:
@@ -320,10 +394,21 @@ def semantic_errors(ir: dict[str, Any]) -> list[str]:
                 f"地区档案项 {item['itemName']} 引用了未知交易: {', '.join(unknown)}"
             )
 
-    referenced_config = [
-        ("cryptography.globalSwitchReference", ir["cryptography"]["globalSwitchReference"], False)
+    active_crypto_policies = [
+        policy
+        for policy in crypto_policies
+        if str(policy.get("schemeId") or "").upper() not in ("", "NONE")
     ]
-    for policy in crypto_policies:
+    referenced_config = []
+    if active_crypto_policies:
+        referenced_config.append(
+            (
+                "cryptography.globalSwitchReference",
+                ir["cryptography"]["globalSwitchReference"],
+                False,
+            )
+        )
+    for policy in active_crypto_policies:
         referenced_config.append(
             (f"cryptography.policies[{policy['transactionCode']}].enabledReference",
              policy["enabledReference"], False)
@@ -367,6 +452,7 @@ def semantic_errors(ir: dict[str, Any]) -> list[str]:
     if project["modules"] != expected_modules:
         errors.append("project.modules 必须与 modulePrefix 的三模块命名一致")
 
+    _check_crypto_matrix(crypto_policies, errors)
     check_crypto_literals(ir["cryptography"], "$.cryptography", errors)
     return errors
 

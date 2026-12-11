@@ -47,7 +47,11 @@ class ReportStatusTests(unittest.TestCase):
                 patch("ir_engine.validator.check_compile", return_value=checks[0]),
                 patch("ir_engine.validator.check_business_stubs", return_value=checks[1]),
                 patch("ir_engine.validator.check_key_literals", return_value=checks[2]),
-                patch("ir_engine.validator.check_ir_landing", return_value=checks[3]),
+                patch(
+                    "ir_engine.validator.check_template_placeholders",
+                    return_value=checks[3],
+                ),
+                patch("ir_engine.validator.check_ir_landing", return_value=checks[4]),
             ):
                 return validator.validate_project(ir, project, Path("schema.json"))
 
@@ -57,6 +61,7 @@ class ReportStatusTests(unittest.TestCase):
                 validator._check_result("compile", "编译", [], {}),
                 validator._check_result("business_stubs", "业务留桩", [], {}),
                 validator._check_result("key_literals", "密钥", [], {}),
+                validator._check_result("template_placeholders", "占位符", [], {}),
                 validator._check_result("ir_landing", "落地", [], {}),
             ]
         )
@@ -71,6 +76,7 @@ class ReportStatusTests(unittest.TestCase):
                 validator._check_result("compile", "编译", [], {}, skipped=True),
                 validator._check_result("business_stubs", "业务留桩", [], {}),
                 validator._check_result("key_literals", "密钥", [], {}),
+                validator._check_result("template_placeholders", "占位符", [], {}),
                 validator._check_result("ir_landing", "落地", [], {}),
             ]
         )
@@ -78,7 +84,7 @@ class ReportStatusTests(unittest.TestCase):
         self.assertEqual("partial", report["status"])
         self.assertFalse(report["passed"])
         self.assertEqual(1, report["summary"]["skipped"])
-        self.assertEqual(3, report["summary"]["passed"])
+        self.assertEqual(4, report["summary"]["passed"])
         self.assertEqual(0, report["summary"]["failed"])
 
     def test_failure_wins_over_skipped(self) -> None:
@@ -89,6 +95,7 @@ class ReportStatusTests(unittest.TestCase):
                     "business_stubs", "业务留桩", [{"code": "STUB_MISSING"}], {}
                 ),
                 validator._check_result("key_literals", "密钥", [], {}),
+                validator._check_result("template_placeholders", "占位符", [], {}),
                 validator._check_result("ir_landing", "落地", [], {}),
             ]
         )

@@ -141,6 +141,12 @@ type ConfirmationItem = {
   } | null
 }
 
+type ChangeSummary = {
+  renamed: Record<string, string>
+  removed: string[]
+  affected: Record<string, Record<string, number>>
+}
+
 type AgentSession = {
   sessionId: string
   stage: string
@@ -154,6 +160,31 @@ type AgentSession = {
     items?: PendingItem[]
   } | null
   canContinue: boolean
+  changeSummary?: ChangeSummary
+}
+
+function describeChangeSummary(summary?: ChangeSummary): string {
+  if (!summary) return ''
+  const renamed = Object.entries(summary.renamed || {})
+  const removed = summary.removed || []
+  if (!renamed.length && !removed.length) return ''
+  const affected = summary.affected || {}
+  const count = Object.values(affected).reduce((total, group) => {
+    if (!group || typeof group !== 'object') return total
+    return total + Object.values(group).reduce(
+      (sum, value) => sum + (typeof value === 'number' ? value : 0),
+      0,
+    )
+  }, 0)
+  const parts: string[] = []
+  if (renamed.length) {
+    parts.push(`交易码 ${renamed.map(([before, after]) => `${before} → ${after}`).join('、')} 的引用已同步`)
+  }
+  if (removed.length) {
+    parts.push(`已清理 ${removed.join('、')} 的残留引用`)
+  }
+  parts.push(`共处理 ${count} 处`)
+  return `已保存：${parts.join('；')}。`
 }
 
 type ConfirmationPreview = {
@@ -256,20 +287,29 @@ function emptyGroupValue(group: string): JsonValue {
   return group === 'cryptography' ? {} : []
 }
 
+// 旧内核浏览器（Chrome/Edge < 98 等企业内嵌浏览器）没有 structuredClone，
+// 直接调用会在校对台挂载时抛 ReferenceError 并命中错误边界。
+function cloneJson<T extends JsonValue>(value: T): T {
+  if (typeof structuredClone === 'function') return structuredClone(value)
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 function sessionGroupValue(session: AgentSession, group: string): JsonValue {
   const partialIr = session.partialIr
   const value = partialIr && typeof partialIr === 'object' && !Array.isArray(partialIr) ? partialIr[group] : undefined
-  return structuredClone(value === undefined ? emptyGroupValue(group) : value as JsonValue)
+  return cloneJson(value === undefined ? emptyGroupValue(group) : value as JsonValue)
 }
 
 const PROPERTY_LABELS: Record<string, string> = {
   transactionCode: '交易码', transactionName: '交易名称', entryType: '入口类型',
+  identifierSource: '标识来源',
   requestFields: '请求字段', responseFields: '应答字段', name: '字段名',
   description: '说明', type: '字段类型', documentType: '文档原始类型',
   targetType: '目标类型', length: '长度', precision: '精度', scale: '小数位',
   itemType: '数组元素类型', required: '是否必填', note: '备注',
   encryptedPayload: '加密载荷', subFields: '子字段', confidence: '置信度', source: '来源',
-  codeDimension: '码值维度', formatHint: '格式提示', codeSetId: '码表 ID',
+  codeDimension: '码值维度', formatHint: '格式提示', enumValues: '内联枚举',
+  requiredWhen: '条件必填', codeSetId: '码表 ID',
   dimensionName: '维度名称', dimensionDescription: '维度说明', codeSetRole: '码表角色',
   scope: '作用域', transactionCodes: '适用交易', values: '码值', code: '代码',
   meaning: '含义', globalSwitchReference: '全局开关引用', policies: '交易策略',
@@ -286,6 +326,14 @@ const PROPERTY_LABELS: Record<string, string> = {
   transactionCodeField: '交易码字段',
 }
 
+const PROPERTY_VALUE_LABELS: Record<string, Record<string, string>> = {
+  identifierSource: {
+    TRANSACTION_CODE: '银行交易码',
+    HTTP_ROUTE: 'HTTP 路径（推断）',
+    SECTION: '章节号（推断）',
+  },
+}
+
 const ARRAY_ITEM_LABELS: Record<string, string> = {
   transactions: '交易',
   fieldTables: '字段表',
@@ -297,6 +345,7 @@ const ARRAY_ITEM_LABELS: Record<string, string> = {
   keyReferences: '密钥引用',
   communications: '通讯配置',
   transactionCodes: '交易码',
+  enumValues: '枚举值',
 }
 
 const ENUM_OPTIONS: Record<string, string[]> = {
@@ -312,6 +361,7 @@ const ENUM_OPTIONS: Record<string, string[]> = {
   purpose: ['PEER_PUBLIC_KEY', 'SELF_PRIVATE_KEY', 'STATIC_SYMMETRIC_KEY'],
   messageFormat: ['JSON', 'XML'], characterEncoding: ['UTF-8', 'GBK'],
   routingStrategy: ['METHOD_LEVEL', 'TRANSACTION_CODE', 'DIRECT_MANAGER'],
+  identifierSource: ['TRANSACTION_CODE', 'HTTP_ROUTE', 'SECTION', 'SECTION_HEADING'],
   method: ['POST'], contentType: ['application/json', 'application/xml', 'text/xml', 'text/plain'],
   framing: ['LENGTH_PREFIXED', 'DELIMITER_TERMINATED', 'FIXED_LENGTH'],
 }
@@ -319,7 +369,8 @@ const ENUM_OPTIONS: Record<string, string[]> = {
 const NUMBER_KEYS = new Set(['length', 'precision', 'scale', 'lengthBytes', 'lengthHeaderBytes', 'fixedLengthBytes'])
 const OPTIONAL_KEYS = new Set([
   'note', 'codeDimension', 'formatHint', 'length', 'precision', 'scale', 'itemType',
-  'sessionKey', 'http', 'socket', 'lengthHeaderBytes', 'delimiter', 'fixedLengthBytes',
+  'identifierSource', 'sessionKey', 'http', 'socket', 'lengthHeaderBytes', 'delimiter', 'fixedLengthBytes',
+  'enumValues', 'requiredWhen',
 ])
 
 function optionalFields(value: JsonObject, propertyKey: string): Array<[string, JsonValue]> {
@@ -332,6 +383,8 @@ function optionalFields(value: JsonObject, propertyKey: string): Array<[string, 
     add('note', '')
     add('codeDimension', '')
     add('formatHint', '')
+    add('requiredWhen', '')
+    add('enumValues', [])
   } else if (propertyKey === 'type') {
     add('length', 1)
     add('precision', 1)
@@ -364,11 +417,11 @@ function newArrayItem(key: string): JsonValue {
     communications: { communicationId: '', transactionCodes: [], entryType: 'HTTP', messageFormat: 'JSON', characterEncoding: 'UTF-8', routingStrategy: 'METHOD_LEVEL', http: { method: 'POST', endpointPath: '/', contentType: 'application/json' } },
     transactionCodes: '',
   }
-  return structuredClone(templates[key] ?? '')
+  return cloneJson(templates[key] ?? '')
 }
 
 function confirmationGroup(item: PendingItem): string {
-  const taskGroup = item.taskId?.split(':')[0] || ''
+  const taskGroup = (typeof item.taskId === 'string' ? item.taskId : '').split(':')[0] || ''
   if (taskGroup === 'crossGroupValidation') return ''
   if (GROUP_LABELS[taskGroup]) return taskGroup
   const evidence = `${item.path || ''} ${item.reason || ''}`
@@ -392,7 +445,7 @@ function normalizeJsonPath(path: string, group: string): string {
 function confirmationTargetPath(item: PendingItem, partialIr: Record<string, unknown>): string {
   const group = confirmationGroup(item)
   const itemPath = normalizeJsonPath(item.path || '', group)
-  const taskKey = item.taskId?.split(':')[1]
+  const taskKey = typeof item.taskId === 'string' ? item.taskId.split(':')[1] : undefined
   const values = partialIr[group]
   const itemIndex = taskKey && Array.isArray(values)
     ? values.findIndex((value) => value && typeof value === 'object' && 'transactionCode' in value && value.transactionCode === taskKey)
@@ -405,10 +458,11 @@ function confirmationTargetPath(item: PendingItem, partialIr: Record<string, unk
         return itemPath.replace(taskPath, `${group}.${itemIndex}`)
       }
     }
+    if (taskKey && itemIndex < 0) return group
     return itemPath
   }
 
-  const reasonPath = item.reason?.match(/\$(?:\.[A-Za-z_][\w-]*)?(?:\[\d+\]|\.[A-Za-z_][\w-]*)+/)?.[0]
+  const reasonPath = (typeof item.reason === 'string' ? item.reason : '').match(/\$(?:\.[A-Za-z_][\w-]*)?(?:\[\d+\]|\.[A-Za-z_][\w-]*)+/)?.[0]
   if (reasonPath) {
     const normalizedReasonPath = normalizeJsonPath(reasonPath, group)
     if (normalizedReasonPath !== group) return normalizedReasonPath
@@ -875,8 +929,9 @@ export function AgentWorkspace({
         return
       }
       updateSession(response)
-      setPhase(response.stage === 'extraction_error' ? 'error' : 'confirmation')
-      if (response.stage !== 'extraction_error' && viewStepRef.current === 3) navigateTo(4)
+      const confirmed = response.stage === 'confirmation'
+      setPhase(confirmed ? 'confirmation' : 'error')
+      if (confirmed && viewStepRef.current === 3) navigateTo(4)
     } catch (requestError) {
       if (requestEpoch !== requestEpochRef.current) return
       setError((requestError as Error).message)
@@ -1037,20 +1092,20 @@ export function AgentWorkspace({
 
         {activeStep === 3 ? (
           <section className="step-panel" aria-labelledby="document-title">
-            <StepPanelHeading number="03" title="上传接口文档" description="支持 DOCX、DOC、Markdown 与纯文本规范。" onBack={() => openSetupStep(mode === 'extend' ? 'integration' : 'task')} />
+            <StepPanelHeading number="03" title="上传接口文档" description="支持 DOCX、DOC、PDF、Markdown 与纯文本规范。" onBack={() => openSetupStep(mode === 'extend' ? 'integration' : 'task')} />
             <div className="step-panel-body">
               <Dropzone
-                accept=".docx,.doc,.md,.markdown,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/markdown,text/plain"
+                accept=".docx,.doc,.pdf,.md,.markdown,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/pdf,text/markdown,text/plain"
                 file={document}
                 onFile={changeDocument}
                 disabled={phase === 'extracting' || phase === 'running'}
                 label="接口规范"
-                hint="DOCX / DOC / MD / TXT"
+                hint="DOCX / DOC / PDF / MD / TXT"
               />
               {error ? <ErrorBanner message={error} onClose={() => setError('')} /> : null}
               {phase === 'extracting' ? <ProcessWaterfall events={documentTrace} status="running" /> : null}
               {phase === 'error' ? <WorkflowLoading phase="extracting" error /> : null}
-              {phase === 'error' && session?.extractionError ? <ExtractionFailureDetails session={session} /> : null}
+              {phase === 'error' && session ? <ExtractionFailureDetails session={session} /> : null}
             </div>
             <StepFooter
               note={mode === 'extend' ? '工程位置已在上一步自动保存。' : document ? `已选择 ${document.name}` : '上传后开始提取 IR。'}
@@ -1225,6 +1280,8 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
   const [draft, setDraft] = useState(() => JSON.stringify(sessionGroupValue(session, initial), null, 2))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [groupWriteNotice, setGroupWriteNotice] = useState('')
+  useEffect(() => { setGroupWriteNotice('') }, [active])
   const [expanded, setExpanded] = useState(false)
   const [attentionMessage, setAttentionMessage] = useState('')
   const [focusRequest, setFocusRequest] = useState<{ id: number; group: string; path: string; message: string } | null>(null)
@@ -1508,7 +1565,7 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
     let parsed: unknown
     try { parsed = JSON.parse(draft) } catch { setError('当前编辑内容不是合法 JSON，请检查括号、逗号和引号。'); return }
     setError('')
-    setGroupWriteReview({ group: active, value: structuredClone(parsed as JsonValue) })
+    setGroupWriteReview({ group: active, value: cloneJson(parsed as JsonValue) })
   }
 
   const commitGroupWrite = async () => {
@@ -1521,6 +1578,7 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
       })
       clearAttention()
       syncCommittedGroup(response, active)
+      setGroupWriteNotice(describeChangeSummary(response.changeSummary))
     } catch (requestError) {
       setError((requestError as Error).message)
     } finally { setSaving(false) }
@@ -1560,6 +1618,7 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
             <button type="button" onClick={clearAttention} aria-label="关闭校对提示" title="关闭提示"><X size={15} /></button>
           </div>
         ) : null}
+        {groupWriteNotice ? <StatusLine type="success">{groupWriteNotice}</StatusLine> : null}
         <div className="confirmation-content">
           <div className={`confirmation-layout ${pendingConfirmations.length === 0 ? 'is-confirmed' : ''}`}>
           <aside className="pending-panel" aria-label="待确认项导航">
@@ -1571,11 +1630,12 @@ export function ConfirmationWorkbench({ session, setSession, onContinue, workflo
               <div className="pending-list" aria-label="待确认项清单">
                 {pendingConfirmations.map((item, index) => {
                   const automatic = item.taskId === 'crossGroupValidation'
+                  const taskId = typeof item.taskId === 'string' ? item.taskId : ''
                   return (
-                    <button key={`${item.taskId}-${index}`} className={automatic ? 'automatic-check' : ''} onClick={() => { if (!automatic) focusPending(item) }} disabled={automatic}>
+                    <button key={`${taskId}-${index}`} className={automatic ? 'automatic-check' : ''} onClick={() => { if (!automatic) focusPending(item) }} disabled={automatic}>
                       <span>{String(index + 1).padStart(2, '0')}</span>
-                      <strong>{automatic ? '跨组自动检查' : GROUP_LABELS[item.taskId?.split(':')[0] || ''] || item.taskId}</strong>
-                      <small>{automatic ? '完成前述确认后自动执行' : item.reason || item.path}</small>
+                      <strong>{automatic ? '跨组自动检查' : GROUP_LABELS[taskId.split(':')[0]] || taskId || '未命名任务'}</strong>
+                      <small>{automatic ? '完成前述确认后自动执行' : (typeof item.reason === 'string' && item.reason) || item.path}</small>
                       {automatic ? <Info size={16} /> : <ArrowRight size={16} />}
                     </button>
                   )
@@ -2302,7 +2362,7 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
         </div>
       ))}
       {available.length ? <div className="optional-fields" aria-label="可添加字段">
-        {available.map(([key, initial]) => <button type="button" key={`${path}.${key}`} onClick={() => onChange({ ...value, [key]: structuredClone(initial) })} disabled={readOnly}><Plus size={14} />添加{PROPERTY_LABELS[key] || key}</button>)}
+        {available.map(([key, initial]) => <button type="button" key={`${path}.${key}`} onClick={() => onChange({ ...value, [key]: cloneJson(initial) })} disabled={readOnly}><Plus size={14} />添加{PROPERTY_LABELS[key] || key}</button>)}
       </div> : null}
     </div>
   }
@@ -2313,7 +2373,7 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
 
   const options = ENUM_OPTIONS[propertyKey]
   if (options) {
-    return <select value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} disabled={readOnly}>{options.map((option) => <option value={option} key={option}>{option}</option>)}</select>
+    return <select value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} disabled={readOnly}>{options.map((option) => <option value={option} key={option}>{PROPERTY_VALUE_LABELS[propertyKey]?.[option] || option}</option>)}</select>
   }
 
   if (NUMBER_KEYS.has(propertyKey) || typeof value === 'number') {
@@ -2323,13 +2383,33 @@ function JsonForm({ value, propertyKey, path, onChange, readOnly = false }: { va
   return <input type="text" value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} disabled={readOnly} />
 }
 
+function fieldGenerationHints(value: JsonObject): string[] {
+  const hints: string[] = []
+  const typeValue = value.type !== null && typeof value.type === 'object' && !Array.isArray(value.type)
+    ? value.type as JsonObject
+    : {}
+  const length = typeof typeValue.length === 'number' ? typeValue.length : Number(typeValue.length)
+  const evidence = `${value.note ?? ''} ${value.description ?? ''} ${value.formatHint ?? ''} ${typeValue.documentType ?? ''}`
+  if (['定长', '固定长度', '固定长'].some((marker) => evidence.includes(marker)) && length > 0) {
+    const direction = evidence.includes('左补') ? '左补' : '右补'
+    hints.push(`定长 ${length} 位（${direction}，生成补位逻辑）`)
+  }
+  if (Array.isArray(value.enumValues) && value.enumValues.length) {
+    hints.push(`内联枚举 ${value.enumValues.length} 项，生成 @Pattern 取值约束`)
+  }
+  if (typeof value.requiredWhen === 'string' && value.requiredWhen.trim()) {
+    hints.push(`条件必填：${value.requiredWhen.trim()}`)
+  }
+  return hints
+}
+
 function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: JsonObject; path: string; onChange: (value: JsonValue) => void; readOnly?: boolean }) {
   const rawType = value.type
   const typeIsRecord = rawType !== null && typeof rawType === 'object' && !Array.isArray(rawType)
   const typeValue: JsonObject = typeIsRecord
     ? rawType as JsonObject
     : {}
-  const knownTopLevelKeys = ['name', 'description', 'required', 'note', 'codeDimension', 'formatHint']
+  const knownTopLevelKeys = ['name', 'description', 'required', 'note', 'codeDimension', 'formatHint', 'requiredWhen', 'enumValues']
   const knownTypeKeys = ['documentType', 'targetType', 'length', 'precision', 'scale', 'itemType']
   const topLevelKeys = [
     ...knownTopLevelKeys,
@@ -2354,15 +2434,19 @@ function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: J
 
   return (
     <div className="field-record" data-json-path={path} tabIndex={-1}>
-      {topLevelKeys.filter((key) => key in value).map((key) => (
-        <div className="form-field compact-cell" data-field-key={key} data-json-path={`${path}.${key}`} tabIndex={-1} key={`${path}.${key}`}>
-          <div className="field-label-row">
-            <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
-            {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeTopLevel(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
+      {topLevelKeys.filter((key) => key in value).map((key) => {
+        const child = value[key]
+        const nested = child !== null && typeof child === 'object'
+        return (
+          <div className={`form-field compact-cell${nested ? ' nested' : ''}`} data-field-key={key} data-json-path={`${path}.${key}`} tabIndex={-1} key={`${path}.${key}`}>
+            <div className="field-label-row">
+              <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
+              {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeTopLevel(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
+            </div>
+            <JsonForm value={child} propertyKey={key} path={`${path}.${key}`} onChange={(next) => updateTopLevel(key, next)} readOnly={readOnly} />
           </div>
-          <JsonForm value={value[key]} propertyKey={key} path={`${path}.${key}`} onChange={(next) => updateTopLevel(key, next)} readOnly={readOnly} />
-        </div>
-      ))}
+        )
+      })}
       {'type' in value && !typeIsRecord ? (
         <div className="form-field compact-cell" data-field-key="type" data-json-path={`${path}.type`} tabIndex={-1}>
           <div className="field-label-row"><label>{PROPERTY_LABELS.type || 'type'}<small>type</small></label></div>
@@ -2378,6 +2462,11 @@ function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: J
           <JsonForm value={typeValue[key]} propertyKey={key} path={`${path}.type.${key}`} onChange={(next) => updateType(key, next)} readOnly={readOnly} />
         </div>
       ))}
+      {fieldGenerationHints(value).length ? (
+        <div className="field-generation-hints">
+          {fieldGenerationHints(value).map((hint) => <span key={hint}>{hint}</span>)}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -2410,8 +2499,8 @@ function FieldRecordAddSelect({ value, onChange, readOnly = false }: { value: Js
         const [scope, key] = event.target.value.split(':')
         const candidate = options.find(([itemScope, itemKey]) => itemScope === scope && itemKey === key)
         if (!candidate) return
-        if (scope === 'top') onChange({ ...value, [key]: structuredClone(candidate[2]) })
-        else onChange({ ...value, type: { ...typeValue, [key]: structuredClone(candidate[2]) } })
+        if (scope === 'top') onChange({ ...value, [key]: cloneJson(candidate[2]) })
+        else onChange({ ...value, type: { ...typeValue, [key]: cloneJson(candidate[2]) } })
       }}
     >
       <option value="">＋</option>
@@ -2743,12 +2832,12 @@ function WorkflowLoading({ phase, error = false, events, onBack }: { phase: Phas
 }
 
 function ExtractionFailureDetails({ session }: { session: AgentSession }) {
-  const items = session.extractionError?.items?.length
-    ? session.extractionError.items
-    : session.pendingConfirmations.filter((item) => item.taskId !== 'crossGroupValidation')
+  const pending = Array.isArray(session.pendingConfirmations) ? session.pendingConfirmations : []
+  const reported = Array.isArray(session.extractionError?.items) ? session.extractionError.items : []
+  const items = reported.length ? reported : pending.filter((item) => item?.taskId !== 'crossGroupValidation')
   return <section className="extraction-error-details" aria-label="提取失败详情">
     <div className="extraction-error-details-heading"><strong>{session.extractionError?.message || '提取没有形成可校对的交易清单。'}</strong><span>下面是本次提取实际失败的任务和最后一次校验原因。</span></div>
-    {items.length ? <ul>{items.map((item, index) => <li key={`${item.taskId || 'task'}-${index}`}><strong>{item.taskId || '未命名任务'}</strong><span>{item.reason || '未返回具体原因'}</span><small>已尝试 {item.attempts ?? 0} 次</small></li>)}</ul> : <p>后端没有返回更具体的失败原因，请查看服务端日志。</p>}
+    {items.length ? <ul>{items.map((item, index) => <li key={`${typeof item?.taskId === 'string' ? item.taskId : 'task'}-${index}`}><strong>{typeof item?.taskId === 'string' && item.taskId ? item.taskId : '未命名任务'}</strong><span>{typeof item?.reason === 'string' && item.reason ? item.reason : '未返回具体原因'}</span><small>已尝试 {typeof item?.attempts === 'number' ? item.attempts : 0} 次</small></li>)}</ul> : <p>后端没有返回更具体的失败原因，请查看服务端日志。</p>}
   </section>
 }
 

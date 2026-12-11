@@ -1655,6 +1655,19 @@ describe('ConfirmationWorkbench selection resilience', () => {
     expect(within(editor).getByText('密文文本编码')).toBeTruthy()
     expect(editor.textContent?.length).toBeGreaterThan(0)
   })
+
+  it('renders the workbench in browsers without structuredClone', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const original = globalThis.structuredClone
+    // @ts-expect-error 模拟不含 structuredClone 的旧内核浏览器
+    delete globalThis.structuredClone
+    try {
+      renderWorkbench(createSession())
+      expect(screen.getByLabelText('交易清单编辑区域').textContent?.length).toBeGreaterThan(0)
+    } finally {
+      globalThis.structuredClone = original
+    }
+  })
 })
 
 function sessionWithConsistencyFindings(findings: Record<string, unknown>[]): TestSession {

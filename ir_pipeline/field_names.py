@@ -186,6 +186,9 @@ def _map_tree(
         candidate = f"unknownField{len(mappings) + 1}"
         source = "fallback"
     java_name = _unique_name(candidate, used)
+    if original and original != java_name:
+        # 保留文档原名，XML 报文必须按文档中的元素名输出。
+        field["documentName"] = field.get("documentName") or original
     field["name"] = java_name
     mapping = {
         "transactionCode": transaction_code,

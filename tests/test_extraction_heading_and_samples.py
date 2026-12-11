@@ -4,6 +4,7 @@ import unittest
 
 from ir_pipeline.document import DocumentEvidence
 from ir_pipeline.extractor import (
+    _apply_sample_casing,
     _discovered_transaction_codes,
     _structured_field_tables,
     _structured_sample_fields,
@@ -118,6 +119,263 @@ class SampleFieldMappingTests(unittest.TestCase):
         self.assertTrue(
             any(field["name"] == "HandKey" for field in table["responseFields"])
         )
+
+
+class SampleCasingTests(unittest.TestCase):
+    def test_sample_spelling_overrides_field_table_case(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "2132",
+                    "contextHeading": "6.1.1.3 数据样例",
+                    "root": "AccountOpenApplyInfo",
+                    "elements": ["ReqCode", "AdmiArea"],
+                }
+            ],
+        )
+        field_table = {
+            "transactionCode": "2132",
+            "requestPayloadName": "accountopenapplyinfo",
+            "responseFields": [],
+            "requestFields": [
+                {"name": "reqcode", "documentName": "reqcode"},
+                {"name": "admiArea"},
+                {"name": "status"},
+            ],
+        }
+
+        _apply_sample_casing(evidence, field_table)
+
+        self.assertEqual("AccountOpenApplyInfo", field_table["requestPayloadName"])
+        self.assertEqual("ReqCode", field_table["requestFields"][0]["documentName"])
+        self.assertEqual("AdmiArea", field_table["requestFields"][1]["documentName"])
+        self.assertNotIn("documentName", field_table["requestFields"][2])
+
+
+class SampleLayoutTests(unittest.TestCase):
+    def test_table_cell_xml_sample_is_recognized(self) -> None:
+        from core.docparse import _table_xml_sample_text
+
+        raw = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<ROOT><SUMMARY><ZXBH>330801</ZXBH></SUMMARY></ROOT>"
+        )
+        self.assertEqual(_table_xml_sample_text([[raw]]), raw)
+        self.assertIsNone(_table_xml_sample_text([["<ROOT>", "<SUMMARY>"]]))
+        self.assertIsNone(_table_xml_sample_text([["普通表格内容"]]))
+
+    def test_sample_layout_overrides_field_set_order_and_root(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 应答内容",
+                    "transactionCode": "QUERY",
+                    "direction": "response",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["项目", "字段名称", "数据类型", "备注"],
+                    "rows": [
+                        {
+                            "项目": "输出",
+                            "字段名称": "商贷记录数",
+                            "数据类型": "String(2)",
+                            "备注": "",
+                        },
+                        {
+                            "项目": "以下数据项为多条记录",
+                            "字段名称": "以下数据项为多条记录",
+                            "数据类型": "以下数据项为多条记录",
+                            "备注": "以下数据项为多条记录",
+                        },
+                        {
+                            "项目": "",
+                            "字段名称": "贷款唯一识别号",
+                            "数据类型": "String(50)",
+                            "备注": "",
+                        },
+                        {
+                            "项目": "",
+                            "字段名称": "贷款状态",
+                            "数据类型": "String(1)",
+                            "备注": "",
+                        },
+                    ],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "response",
+                    "root": "ROOT",
+                    "elements": ["SUMMARY", "MSZBS", "DETAILS", "DETAIL", "BZ1"],
+                    "rawText": (
+                        "<ROOT>"
+                        "<SUMMARY><MSZBS>商贷记录数</MSZBS></SUMMARY>"
+                        "<DETAILS><DETAIL><BZ1>贷款唯一识别号</BZ1></DETAIL></DETAILS>"
+                        "</ROOT>"
+                    ),
+                }
+            ],
+        )
+
+        table = _structured_field_tables(evidence, ["QUERY"], {})[0]
+
+        self.assertEqual("ROOT", table["responsePayloadName"])
+        self.assertEqual(
+            ["SUMMARY", "DETAILS"],
+            [field["documentName"] for field in table["responseFields"]],
+        )
+        summary, details = table["responseFields"]
+        self.assertEqual(
+            ["MSZBS"], [field["documentName"] for field in summary["subFields"]]
+        )
+        detail = details["subFields"][0]
+        self.assertEqual("DETAIL", detail["documentName"])
+        self.assertEqual("ARRAY", detail["type"]["targetType"])
+        detail_names = [field["documentName"] for field in detail["subFields"]]
+        self.assertEqual(["BZ1", "贷款状态"], detail_names)
+        self.assertIn("报文示例未包含", detail["subFields"][1]["note"])
+
+    def test_sample_leaf_without_table_field_is_added(self) -> None:
+        evidence = DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 请求内容",
+                    "transactionCode": "QUERY",
+                    "direction": "request",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["字段名称", "数据类型"],
+                    "rows": [
+                        {
+                            "字段名称": "身份证",
+                            "数据类型": "String(18)",
+                        }
+                    ],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "request",
+                    "root": "ROOT",
+                    "elements": ["SUMMARY", "ZXBH", "SBZ1"],
+                    "rawText": (
+                        "<ROOT><SUMMARY><ZXBH>330801</ZXBH>"
+                        "<SBZ1>身份证号</SBZ1></SUMMARY></ROOT>"
+                    ),
+                }
+            ],
+        )
+
+        table = _structured_field_tables(evidence, ["QUERY"], {})[0]
+        summary = table["requestFields"][0]
+        self.assertEqual("SUMMARY", summary["documentName"])
+        self.assertEqual(
+            ["ZXBH", "SBZ1"], [field["documentName"] for field in summary["subFields"]]
+        )
+        self.assertEqual("身份证", summary["subFields"][1]["name"])
+        self.assertEqual("zxbh", summary["subFields"][0]["name"])
+
+    def _residual_evidence(self) -> DocumentEvidence:
+        return DocumentEvidence(
+            source_name="doc.docx",
+            source_path="doc.docx",
+            text="",
+            paragraphs=[],
+            fragments=[],
+            tables=[],
+            field_tables=[
+                {
+                    "tableIndex": 1,
+                    "title": "QUERY 应答内容",
+                    "transactionCode": "QUERY",
+                    "direction": "response",
+                    "contextHeading": "4.1. 查询",
+                    "headers": ["字段名称", "数据类型"],
+                    "rows": [{"字段名称": "贷款标识", "数据类型": "String(50)"}],
+                }
+            ],
+            code_tables=[],
+            samples=[],
+            redaction_count=0,
+            xml_samples=[
+                {
+                    "interfaceCode": "QUERY",
+                    "direction": "response",
+                    "root": "ROOT",
+                    "elements": ["BZ1"],
+                    "rawText": "<ROOT><BZ1>唯一编号</BZ1></ROOT>",
+                }
+            ],
+        )
+
+    def test_llm_matches_residual_field_with_evidence(self) -> None:
+        calls: list[list[dict[str, str]]] = []
+
+        def fake_llm(messages):
+            calls.append(messages)
+            return {
+                "matches": [
+                    {"tag": "BZ1", "field": "贷款标识", "evidence": "唯一编号"}
+                ]
+            }
+
+        table = _structured_field_tables(
+            self._residual_evidence(), ["QUERY"], {}, fake_llm
+        )[0]
+
+        self.assertEqual(1, len(calls))
+        field = table["responseFields"][0]
+        self.assertEqual("BZ1", field["documentName"])
+        self.assertEqual("贷款标识", field["name"])
+        self.assertIn("模型匹配依据：唯一编号", field["note"])
+
+    def test_llm_match_without_evidence_is_rejected(self) -> None:
+        def fake_llm(messages):
+            return {
+                "matches": [
+                    {"tag": "BZ1", "field": "贷款标识", "evidence": "原文没有这句话"}
+                ]
+            }
+
+        table = _structured_field_tables(
+            self._residual_evidence(), ["QUERY"], {}, fake_llm
+        )[0]
+
+        field = table["responseFields"][0]
+        self.assertEqual("BZ1", field["documentName"])
+        self.assertNotEqual("贷款标识", field["name"])
+        self.assertIn("待确认", field["note"])
+
 
 
 if __name__ == "__main__":

@@ -9,9 +9,10 @@ import java.net.Socket;
 public class SocketClient {
     private static final int MAX_FRAME_BYTES = ${max_frame_bytes};
     private static final int TIMEOUT_MILLIS = ${timeout_seconds} * 1000;
-    private final SocketFrameCodec frameCodec;
+    private static final int TRAILER_BYTES = ${frame_trailer_bytes};
+    private final ${frame_codec_class} frameCodec;
 
-    public SocketClient(SocketFrameCodec frameCodec) {
+    public SocketClient(${frame_codec_class} frameCodec) {
         this.frameCodec = frameCodec;
     }
 
@@ -31,7 +32,7 @@ public class SocketClient {
             output.write(frame);
             output.flush();
             DataInputStream input = new DataInputStream(socket.getInputStream());
-            byte[] prefix = new byte[SocketFrameCodec.FRAME_PREFIX_LENGTH];
+            byte[] prefix = new byte[${frame_codec_class}.FRAME_PREFIX_LENGTH];
             input.readFully(prefix);
             int payloadLength = frameCodec.payloadLength(prefix);
             if (payloadLength > MAX_FRAME_BYTES) {
@@ -39,9 +40,14 @@ public class SocketClient {
             }
             byte[] payload = new byte[payloadLength];
             input.readFully(payload);
-            byte[] response = new byte[prefix.length + payload.length];
+            byte[] trailer = new byte[TRAILER_BYTES];
+            input.readFully(trailer);
+            byte[] response = new byte[prefix.length + payload.length
+                    + trailer.length];
             System.arraycopy(prefix, 0, response, 0, prefix.length);
             System.arraycopy(payload, 0, response, prefix.length, payload.length);
+            System.arraycopy(trailer, 0, response, prefix.length + payload.length,
+                    trailer.length);
             return response;
         } catch (IOException error) {
             throw new IllegalStateException(

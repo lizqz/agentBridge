@@ -1,5 +1,5 @@
 package ${package};
 
-/** ${description} */
-public class ${class_name} {
-}
+${imports_block}/** ${description} */
+public class ${class_name}${extends_clause} {
+${members}}

@@ -112,6 +112,38 @@ def referenced_code_tables(ir: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+COMMON_RESULT_CODE_SET_ID = "COMMON_RESULT"
+COMMON_RESULT_DIMENSION = "COMMON_RESULT"
+COMMON_RESULT_TABLE: dict[str, Any] = {
+    "codeSetId": COMMON_RESULT_CODE_SET_ID,
+    "dimensionName": COMMON_RESULT_DIMENSION,
+    "dimensionDescription": "公共成功失败码",
+    "codeSetRole": "TARGET",
+    "scope": "GLOBAL",
+    "transactionCodes": [],
+    "values": [
+        {"code": "000000", "meaning": "成功"},
+        {"code": "999999", "meaning": "失败"},
+    ],
+}
+
+
+def code_tables_for_generation(ir: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return tables rendered into ``GeneratedCodeEnum``.
+
+    The public success/failure table is always present so generated services
+    have a documented fallback value even when the document declares no
+    result code set. It is appended last and never duplicated.
+    """
+    tables = referenced_code_tables(ir)
+    if any(
+        str(table.get("codeSetId") or "") == COMMON_RESULT_CODE_SET_ID
+        for table in tables
+    ):
+        return list(tables)
+    return [*tables, COMMON_RESULT_TABLE]
+
+
 def is_java_identifier(value: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", value)) and (
         value not in JAVA_KEYWORDS
@@ -134,7 +166,7 @@ def require_java_field_names(ir: dict[str, Any]) -> None:
 
 def java_string(value: str) -> str:
     """Return a Java-safe quoted string using JSON-compatible escapes."""
-    return json.dumps(value, ensure_ascii=True)
+    return json.dumps(value, ensure_ascii=False)
 
 
 def java_comment(value: str) -> str:
