@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from importlib import metadata, util
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +22,14 @@ from core.docparse import (
     parse_table_matrix,
     section_heading_interface_code,
 )
-from core.reading_flow import ReadingFlow, build_reading_flow
+from core.reading_flow import PIPELINE_SIGNATURE, ReadingFlow, build_reading_flow
 from ir_pipeline.document_format import (
     DocumentFormatError,
     describe_document_format,
     sniff_document_format,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]+KEY-----.*?-----END [A-Z ]+KEY-----",
@@ -249,6 +254,8 @@ class DocumentEvidence:
     table_sidecar: list[dict[str, Any]] = field(default_factory=list)
     #: 有序块序列（heading/paragraph/table/figure/pagebreak）的轻量描述。
     reading_blocks: list[dict[str, Any]] = field(default_factory=list)
+    #: 解析链路计数（不含正文），用于按层定位字段表在何处丢失。
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def general_payload(self) -> dict[str, Any]:
         """Return bounded transaction-list evidence for the legacy caller."""
@@ -1359,6 +1366,64 @@ def _field_table_evidence(
     return result
 
 
+@lru_cache(maxsize=1)
+def _runtime_diagnostics() -> dict[str, Any]:
+    """Report library availability once per process (counts only, no content)."""
+    try:
+        docx_version = metadata.version("python-docx")
+    except metadata.PackageNotFoundError:
+        docx_version = "unknown"
+    return {
+        "pythonDocx": docx_version,
+        "ocrEngineAvailable": util.find_spec("rapidocr") is not None,
+        "onnxRuntimeAvailable": util.find_spec("onnxruntime") is not None,
+    }
+
+
+def _log_parse_diagnostics(
+    source: Path, diagnostics: dict[str, Any]
+) -> None:
+    LOGGER.info(
+        "文档解析诊断 source=%s pipeline=%s paragraphs=%s headings=%s blocks=%s "
+        "figureBlocks=%s tableBlocks=%s structure=%s text=%s visual=%s fused=%s "
+        "fieldTables=%s withCode=%s noCode=%s sectionDerived=%s noDirection=%s "
+        "emptyRows=%s irrelevant=%s "
+        "xmlSampleTables=%s transactionCodes=%s ocrEnabled=%s pythonDocx=%s "
+        "ocrEngineAvailable=%s",
+        source.name,
+        diagnostics.get("pipeline"),
+        diagnostics.get("paragraphs"),
+        diagnostics.get("headings"),
+        diagnostics.get("blocks"),
+        diagnostics.get("figureBlocks"),
+        diagnostics.get("tableBlocks"),
+        diagnostics.get("structureFieldTables"),
+        diagnostics.get("textChannelFieldTables"),
+        diagnostics.get("visualChannelFieldTables"),
+        diagnostics.get("fusedFieldTables"),
+        diagnostics.get("fieldTables"),
+        diagnostics.get("fusedWithCode"),
+        diagnostics.get("fusedWithoutCode"),
+        diagnostics.get("fieldTablesSectionDerived"),
+        diagnostics.get("fusedWithoutDirection"),
+        diagnostics.get("fieldTablesWithoutRows"),
+        diagnostics.get("irrelevantTables"),
+        diagnostics.get("xmlSampleTables"),
+        diagnostics.get("transactionCodes"),
+        diagnostics.get("ocrEnabled"),
+        diagnostics.get("pythonDocx"),
+        diagnostics.get("ocrEngineAvailable"),
+    )
+    headers = diagnostics.get("unrecognizedHeaders") or []
+    if headers:
+        LOGGER.info(
+            "文档未识别表头样本 source=%s rowCounts=%s headers=%s",
+            source.name,
+            diagnostics.get("unrecognizedRowCounts"),
+            headers,
+        )
+
+
 def load_document_evidence(
     path: Path,
     *,
@@ -1372,6 +1437,7 @@ def load_document_evidence(
     markdown = ""
     table_sidecar: list[dict[str, Any]] = []
     reading_blocks: list[dict[str, Any]] = []
+    diagnostics: dict[str, Any] = {}
 
     if resolved.suffix.lower() == ".docx":
         kind = sniff_document_format(resolved)
@@ -1469,6 +1535,45 @@ def load_document_evidence(
             (0.6, "text", text_field_tables),
             (0.5, "visual", visual_field_tables),
         )
+        diagnostics = dict(parsed.diagnostics)
+        diagnostics.update(
+            {
+                "pipeline": PIPELINE_SIGNATURE,
+                "blocks": len(flow.blocks),
+                "figureBlocks": sum(
+                    1 for block in flow.blocks if block.kind == "figure"
+                ),
+                "ocrEnabled": ocr_callable is not None,
+                "structureFieldTables": len(structure_field_tables),
+                "textChannelFieldTables": len(text_field_tables),
+                "visualChannelFieldTables": len(visual_field_tables),
+                "fusedFieldTables": len(field_tables),
+                "fusedWithCode": sum(
+                    1
+                    for table in field_tables
+                    if str(table.get("transactionCode") or "").strip()
+                ),
+                "fusedWithoutCode": sum(
+                    1
+                    for table in field_tables
+                    if not str(table.get("transactionCode") or "").strip()
+                ),
+                "fusedWithoutDirection": sum(
+                    1 for table in field_tables if not table.get("direction")
+                ),
+                "fusedRows": sum(
+                    len(table.get("rows") or []) for table in field_tables
+                ),
+                "transactionCodes": len(
+                    {
+                        str(table.get("transactionCode") or "").strip()
+                        for table in field_tables
+                        if str(table.get("transactionCode") or "").strip()
+                    }
+                ),
+                **_runtime_diagnostics(),
+            }
+        )
         code_tables = [
             {
                 "tableIndex": table.index,
@@ -1526,6 +1631,11 @@ def load_document_evidence(
         samples = []
         transaction_definitions = []
         xml_samples = []
+        diagnostics = {
+            "pipeline": "text",
+            "paragraphs": len(paragraphs),
+            **_runtime_diagnostics(),
+        }
     else:
         raise ValueError("任务 4 目前支持 .docx、.md 和 .txt 接口文档")
 
@@ -1548,6 +1658,7 @@ def load_document_evidence(
             return {key: redact_value(item) for key, item in value.items()}
         return value
 
+    _log_parse_diagnostics(resolved, diagnostics)
     return DocumentEvidence(
         source_name=resolved.name,
         source_path=str(resolved),
@@ -1564,4 +1675,5 @@ def load_document_evidence(
         markdown=redact_value(markdown),
         table_sidecar=redact_value(table_sidecar),
         reading_blocks=redact_value(reading_blocks),
+        diagnostics=diagnostics,
     )

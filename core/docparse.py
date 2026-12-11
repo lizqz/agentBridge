@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from docx import Document
 from docx.document import Document as DocumentType
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
@@ -327,6 +328,8 @@ class DocumentParseResult:
     code_snippets: List[CodeSnippet] = field(default_factory=list)
     unrecognized_tables: List[ParsedTable] = field(default_factory=list)
     xml_samples: List[XmlSample] = field(default_factory=list)
+    #: 解析计数（只含数量与表头样本，不含正文），用于定位字段在哪一层丢失。
+    diagnostics: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def field_tables(self) -> List[ParsedTable]:
@@ -514,12 +517,17 @@ def _is_toc_paragraph(style_name: str, text: str) -> bool:
     )
 
 
-def _is_section_heading(paragraph: Paragraph, text: str) -> bool:
+def _is_section_heading(
+    paragraph: Paragraph, text: str, number_label: str = ""
+) -> bool:
     style_name = _clean_text(getattr(paragraph.style, "name", ""))
     if _is_toc_paragraph(style_name, text):
         return False
     normalized_style = style_name.casefold()
     if normalized_style.startswith("heading") or "标题" in style_name:
+        return True
+    # 样式名丢失但保留了标题大纲级别（outlineLvl）时仍按标题处理。
+    if _paragraph_outline_level(paragraph) > 0:
         return True
     heading_text = _BULLET_PREFIX_RE.sub("", text)
     if re.match(r"^\s*\d+(?:\.\d+)+", heading_text):
@@ -538,6 +546,21 @@ def _is_section_heading(paragraph: Paragraph, text: str) -> bool:
         ):
             return True
         return False
+    # 正文不含章节号、但段落带“x.y”级自动编号且是短标题时，仍识别为标题；
+    # 用于样式名被转换链路改写成 Normal 的文档。
+    if number_label:
+        candidate = _clean_text(text)
+        if (
+            re.fullmatch(r"\d+(?:[.．]\d+)+", _clean_text(number_label))
+            and candidate
+            and len(candidate) <= 40
+            and not re.search(r"\d{6,8}", candidate)
+            and not candidate.endswith(("。", "；", ";", "！", "？"))
+            and not any(
+                marker in candidate for marker in ("回复", "说明：", "注：", "备注：")
+            )
+        ):
+            return True
     stripped = re.sub(r"^\s*[一二三四五六七八九十]+\s*[、．.]\s*", "", text)
     section_terms = (
         *_FIELD_SECTION_KEYWORDS,
@@ -851,7 +874,102 @@ def _heading_level(paragraph: Paragraph) -> int:
     match = _HEADING_LEVEL_RE.search(style_name)
     if match:
         return int(match.group(1))
+    return _paragraph_outline_level(paragraph)
+
+
+def _paragraph_outline_level(
+    paragraph: Paragraph, styles: Optional[Dict[str, object]] = None
+) -> int:
+    """Return the 1-based outline level of a paragraph (0 for body text).
+
+    样式名可能在另存/转换链路里丢失，但 ``outlineLvl`` 仍保留在段落或样式里；
+    这里同时读段落与样式（含 basedOn 继承）的大纲级别，用于标题识别与顺序编号。
+    """
+    style_name = _clean_text(getattr(paragraph.style, "name", ""))
+    match = _HEADING_LEVEL_RE.search(style_name)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"标题\s*(\d+)", style_name)
+    if match:
+        return int(match.group(1))
+
+    def outline_of(ppr: object) -> int:
+        if ppr is None:
+            return 0
+        node = ppr.find(qn("w:outlineLvl"))
+        if node is None:
+            return 0
+        try:
+            value = int(node.get(qn("w:val")) or 9)
+        except ValueError:
+            value = 9
+        return value + 1 if value < 9 else 0
+
+    level = outline_of(paragraph._p.pPr)
+    if level:
+        return level
+    element = getattr(getattr(paragraph, "style", None), "element", None)
+    seen: set = set()
+    while element is not None and id(element) not in seen:
+        seen.add(id(element))
+        level = outline_of(element.find(qn("w:pPr")))
+        if level:
+            return level
+        based = element.find(qn("w:basedOn"))
+        if based is None or not styles:
+            break
+        element = styles.get(based.get(qn("w:val")) or "")
     return 0
+
+
+def _style_elements(document: DocumentType) -> Dict[str, object]:
+    """Index paragraph styles by ``styleId`` for basedOn chain lookups."""
+    try:
+        root = document.styles.element
+    except Exception:
+        return {}
+    result: Dict[str, object] = {}
+    for style in root.findall(qn("w:style")):
+        style_id = style.get(qn("w:styleId"))
+        if style_id:
+            result[style_id] = style
+    return result
+
+
+def _style_numbering(
+    paragraph: Paragraph, styles: Dict[str, object]
+) -> Optional[Tuple[str, Optional[str]]]:
+    """Resolve automatic numbering declared on the paragraph's style chain.
+
+    Word/WPS 的“多级列表链接到标题样式”只在 styles.xml 里写 ``w:numPr``，
+    段落自身没有 ``w:numPr``，只读段落属性会漏掉全部章节号。
+    """
+    element = getattr(getattr(paragraph, "style", None), "element", None)
+    seen: set = set()
+    while element is not None and id(element) not in seen:
+        seen.add(id(element))
+        ppr = element.find(qn("w:pPr"))
+        if ppr is not None:
+            numpr = ppr.find(qn("w:numPr"))
+            if numpr is not None:
+                num_id_node = numpr.find(qn("w:numId"))
+                ilvl_node = numpr.find(qn("w:ilvl"))
+                num_id = (
+                    num_id_node.get(qn("w:val"))
+                    if num_id_node is not None
+                    else None
+                )
+                if num_id is not None:
+                    return num_id, (
+                        ilvl_node.get(qn("w:val"))
+                        if ilvl_node is not None
+                        else None
+                    )
+        based = element.find(qn("w:basedOn"))
+        if based is None:
+            break
+        element = styles.get(based.get(qn("w:val")) or "")
+    return None
 
 
 #: 章节标题里出现这些词时说明它描述的是报文/规范/流程，而不是具体接口。
@@ -923,35 +1041,285 @@ def section_heading_interface_code(text: str) -> Optional[str]:
 _INTERFACE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
-def _document_texts(document: DocumentType) -> List[str]:
-    texts: List[str] = []
-    for element in iter_document_elements(document):
-        if isinstance(element, Paragraph):
-            texts.append(_clean_text(element.text))
-        elif isinstance(element, Table):
-            for row in element.rows:
-                for cell in row.cells:
-                    texts.extend(
-                        _clean_text(paragraph.text)
-                        for paragraph in cell.paragraphs
-                    )
-    return texts
+#: 接口小节标题里出现这些词，才认为该标题描述的是可调用接口。
+_INTERFACE_SECTION_VERBS = (
+    "查询",
+    "申请",
+    "登记",
+    "上传",
+    "下载",
+    "通知",
+    "获取",
+    "变更",
+    "撤销",
+    "注销",
+    "对账",
+    "同步",
+    "推送",
+    "签约",
+    "解约",
+    "反馈",
+    "核查",
+    "报送",
+    "发送",
+    "接收",
+    "回调",
+    "扣款",
+    "退款",
+    "支付",
+    "导入",
+    "导出",
+    "认证",
+    "授权",
+)
+#: 这些标题即便带章节号，也属于码值/结构/说明章节，不能派生交易标识。
+_NON_INTERFACE_SECTION_MARKERS = (
+    "接口地址",
+    "接口清单",
+    "地址",
+    "路径",
+    "链接",
+    "返回码",
+    "码值",
+    "码表",
+    "字典",
+    "枚举",
+    "清单",
+    "流程",
+    "说明",
+    "规范",
+    "约束",
+    "要求",
+    "结构",
+    "格式",
+    "示例",
+    "概述",
+    "附录",
+)
 
 
-def _document_has_interface_urls(document: DocumentType) -> bool:
-    """Report whether the document declares an HTTP endpoint with a path token.
+def _section_code_from_interface_heading(
+    text: str, number_label: str = ""
+) -> Optional[str]:
+    """Derive a per-interface ``SECTION_*`` code from one heading.
 
-    “接口http://IP:PORT/xxx/query” 这种写法没有“地址：”标签，但路径末段
-    仍然是可用的交易标识；只要有这类地址，章节标题就不再派生标识。
+    与整篇级别的判断不同，这里只看当前小节：标题文本里没有编号时，用
+    Word 自动编号（numbering.xml）渲染出的编号补位，保证同一份文档里
+    只有缺失 URL 的接口退回章节标识，已声明 URL 的接口不受影响。
     """
-    for text in _document_texts(document):
+    title = _clean_text(text)
+    if not title:
+        return None
+    if any(marker in title for marker in _NON_INTERFACE_SECTION_MARKERS):
+        return None
+    if not any(verb in title for verb in _INTERFACE_SECTION_VERBS):
+        return None
+    code = section_heading_interface_code(title)
+    if code:
+        return code
+    label = _clean_text(number_label)
+    match = re.match(r"^(\d+)[.．](\d+)", label)
+    if not match:
+        return None
+    return f"SECTION_{match.group(1)}_{match.group(2)}"
+
+
+def _numbering_labels(document: DocumentType) -> Dict[object, str]:
+    """Render Word automatic numbering labels for body paragraphs.
+
+    ``paragraph.text`` 不含自动编号，导致“4.1”这类章节号在标题里消失。
+    这里按 numbering.xml 的层级定义模拟计数器，返回段落元素到编号文本
+    （如 ``3.6``）的映射：优先读段落 ``w:numPr``，其次读样式链上的
+    ``w:numPr``（多级列表链接标题样式），最后按标题出现顺序补编号。
+    """
+    styles = _style_elements(document)
+    abstract_levels: Dict[str, Dict[int, Tuple[int, str]]] = {}
+    num_to_abstract: Dict[str, str] = {}
+    try:
+        numbering = document.part.numbering_part.element
+    except Exception:  # 没有 numbering.xml 时仍可按标题顺序补编号
+        numbering = None
+    if numbering is not None:
+        for abstract in numbering.findall(qn("w:abstractNum")):
+            abstract_id = abstract.get(qn("w:abstractNumId"))
+            if abstract_id is None:
+                continue
+            levels: Dict[int, Tuple[int, str]] = {}
+            for level in abstract.findall(qn("w:lvl")):
+                ilvl_text = level.get(qn("w:ilvl")) or "0"
+                start_node = level.find(qn("w:start"))
+                fmt_node = level.find(qn("w:numFmt"))
+                text_node = level.find(qn("w:lvlText"))
+                start = 1
+                if start_node is not None:
+                    try:
+                        start = int(start_node.get(qn("w:val")) or 1)
+                    except ValueError:
+                        start = 1
+                fmt = fmt_node.get(qn("w:val")) if fmt_node is not None else "decimal"
+                lvl_text = text_node.get(qn("w:val")) if text_node is not None else ""
+                if fmt in {"bullet", "none"} or not lvl_text:
+                    continue
+                try:
+                    levels[int(ilvl_text)] = (start, lvl_text)
+                except ValueError:
+                    continue
+            abstract_levels[str(abstract_id)] = levels
+        for num in numbering.findall(qn("w:num")):
+            abstract_node = num.find(qn("w:abstractNumId"))
+            if abstract_node is None:
+                continue
+            num_to_abstract[num.get(qn("w:numId")) or ""] = (
+                abstract_node.get(qn("w:val")) or ""
+            )
+    counters: Dict[str, Dict[int, int]] = {}
+    labels: Dict[object, str] = {}
+    for paragraph in document.paragraphs:
+        ppr = paragraph._p.pPr
+        numpr = ppr.find(qn("w:numPr")) if ppr is not None else None
+        num_id: Optional[str] = None
+        ilvl_raw: Optional[str] = None
+        if numpr is not None:
+            num_id_node = numpr.find(qn("w:numId"))
+            ilvl_node = numpr.find(qn("w:ilvl"))
+            num_id = (
+                num_id_node.get(qn("w:val")) if num_id_node is not None else None
+            )
+            ilvl_raw = (
+                ilvl_node.get(qn("w:val")) if ilvl_node is not None else None
+            )
+        if num_id is None:
+            resolved = _style_numbering(paragraph, styles)
+            if resolved:
+                num_id, ilvl_raw = resolved
+        if not num_id or num_id == "0":
+            continue
+        try:
+            ilvl = int(ilvl_raw or 0)
+        except ValueError:
+            ilvl = 0
+        abstract_id = num_to_abstract.get(num_id)
+        levels = abstract_levels.get(abstract_id or "")
+        if not levels or ilvl not in levels:
+            continue
+        start, lvl_text = levels[ilvl]
+        state = counters.setdefault(num_id, {})
+        for deeper in [key for key in state if key > ilvl]:
+            del state[deeper]
+        state[ilvl] = state.get(ilvl, start - 1) + 1
+
+        def render(match: "re.Match[str]") -> str:
+            level = int(match.group(1)) - 1
+            level_start = levels.get(level, (1, ""))[0]
+            return str(state.get(level, level_start))
+
+        labels[paragraph._p] = re.sub(r"%(\d)", render, lvl_text).strip(" .．、")
+    _apply_ordinal_heading_labels(document, styles, labels)
+    return labels
+
+
+def _leading_section_number(text: str) -> List[int]:
+    """Read a ``4.2.`` style section number from the start of a heading."""
+    match = re.match(r"^\s*(\d+(?:[.．]\d+)*)", _clean_text(text))
+    if not match:
+        return []
+    return [int(item) for item in re.findall(r"\d+", match.group(1))]
+
+
+def _apply_ordinal_heading_labels(
+    document: DocumentType,
+    styles: Dict[str, object],
+    labels: Dict[object, str],
+) -> None:
+    """Number headings by their position in the outline.
+
+    部分保存/转换链路会把章节号彻底丢掉（只剩标题文字），个别文档只在
+    标题样式上挂了自动编号却缺少父级计数。这里统一按标题层级出现顺序
+    重算标题编号（第 4 个一级标题下的第 2 个二级标题 → ``4.2``），并用
+    正文里已有的 ``4.2``/``4`` 级编号同步计数器，保证不同链路导出的同一
+    份文档得到同一套接口标识；非标题段落的自动编号保持原样。
+    """
+    counters: Dict[int, int] = {}
+    for paragraph in document.paragraphs:
+        level = _paragraph_outline_level(paragraph, styles)
+        if level <= 0:
+            continue
+        label = labels.pop(paragraph._p, None)
+        numbers = _leading_section_number(paragraph.text)
+        if numbers:
+            for index, value in enumerate(numbers[:level], start=1):
+                counters[index] = value
+            for deeper in [key for key in counters if key > level]:
+                del counters[deeper]
+        else:
+            counters[level] = counters.get(level, 0) + 1
+            for deeper in [key for key in counters if key > level]:
+                del counters[deeper]
+        if all(index in counters for index in range(1, level + 1)):
+            labels[paragraph._p] = ".".join(
+                str(counters[index]) for index in range(1, level + 1)
+            )
+        elif label:
+            labels[paragraph._p] = label
+
+
+#: 裸 URL 段落前允许出现的声明前缀；JSON 样例里的 "fileUrl" 不算接口地址。
+_ENDPOINT_URL_PREFIXES = frozenset(
+    {
+        "",
+        "接口",
+        "接口地址",
+        "地址",
+        "请求地址",
+        "服务地址",
+        "端点地址",
+        "url",
+        "endpoint",
+    }
+)
+
+
+def _is_endpoint_url_text(text: str) -> bool:
+    """Report whether a paragraph declares an endpoint rather than quoting a sample URL."""
+    if _ENDPOINT_URL_RE.search(text):
+        return True
+    match = _INTERFACE_URL_RE.search(text)
+    if not match:
+        return False
+    prefix = text[: match.start()].strip(" :：")
+    if prefix.casefold() not in _ENDPOINT_URL_PREFIXES:
+        return False
+    return bool(_URL_PATH_TOKEN_RE.search(text[match.start() :]))
+
+
+def _headings_with_interface_urls(
+    flow: ReadingFlow, numbering_labels: Optional[Dict[object, str]] = None
+) -> set:
+    """Collect headings whose own section contains an interface URL.
+
+    接口标识优先级是 显式交易码 > URL 路径 > 章节标题，而标题在正文中先于
+    URL 出现。若标题先绑定章节标识，随后出现的 URL 就无法生效；这里先按
+    小节范围扫一遍，让“本节内有地址”的标题不占章节标识，仍交回 URL。
+    """
+    labels = numbering_labels or {}
+    stack: List[Tuple[int, object]] = []
+    marked: set = set()
+    for reading_block in flow.blocks:
+        block = reading_block.element
+        if not isinstance(block, Paragraph):
+            continue
+        text = _clean_text(block.text)
         if not text:
             continue
-        if _ENDPOINT_URL_RE.search(text):
-            return True
-        if _INTERFACE_URL_RE.search(text) and _URL_PATH_TOKEN_RE.search(text):
-            return True
-    return False
+        if _is_section_heading(block, text, labels.get(block._p, "")):
+            level = _heading_level(block) or 1
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, block._p))
+            continue
+        if _is_endpoint_url_text(text):
+            marked.update(element for _, element in stack)
+    return marked
 
 
 def _document_has_explicit_codes(document: DocumentType) -> bool:
@@ -1672,8 +2040,10 @@ def parse_docx(
     sample_depth = 0
     fallback_service_code = _fallback_service_code(document)
     has_explicit_codes = _document_has_explicit_codes(document)
-    # URL 路径优先于章节标题：文档只要给过接口地址，就沿用地址派生的标识。
-    has_endpoint_codes = _document_has_interface_urls(document)
+    # 章节标题的自动编号在 paragraph.text 里不可见，先按 numbering.xml 渲染。
+    numbering_labels = _numbering_labels(document)
+    # 本节内有接口地址的标题不占章节标识，让 URL 继续优先。
+    headings_with_urls = _headings_with_interface_urls(flow, numbering_labels)
     code_snippets: List[CodeSnippet] = []
     code_buffer: Optional[List[str]] = None
     code_start_index: Optional[int] = None
@@ -1685,6 +2055,8 @@ def parse_docx(
     xml_lines: Optional[List[str]] = None
     sample_label_direction: Optional[str] = None
     reading_table_count = 0
+    heading_count = 0
+    xml_sample_table_count = 0
 
     def flush_xml_lines() -> None:
         nonlocal xml_lines
@@ -1757,32 +2129,49 @@ def parse_docx(
                     sample_lines = None
                 continue
 
-            is_heading = _is_section_heading(block, text)
+            is_heading = _is_section_heading(
+                block,
+                text,
+                numbering_labels.get(getattr(block, "_p", block), ""),
+            )
+            if is_heading:
+                heading_count += 1
             transaction_code = _transaction_code_from_text(block, text, is_heading)
             if not transaction_code and not has_explicit_codes:
                 transaction_code = _endpoint_code_from_text(text)
             # 裸 URL 行（“http://IP:PORT/.../getToken”）同样能把本章节绑定到
             # 一个接口；代码取最后一段路径并统一大写，与交易码保持同形。
-            route_code = "" if has_explicit_codes else (_url_route_code(text) or "")
+            # 只认接口地址段落，避免样例报文里的 fileUrl 抢走当前接口。
+            route_code = (
+                _url_route_code(text)
+                if not has_explicit_codes and _is_endpoint_url_text(text)
+                else ""
+            ) or ""
             route_interface_name = (
                 _interface_name_from_heading(current_h1_heading) if route_code else ""
             )
             if route_code and route_interface_name:
                 transaction_code = route_code.upper()
+            section_code = ""
             if (
                 not transaction_code
-                and not has_explicit_codes
-                and not has_endpoint_codes
                 and is_heading
+                and getattr(block, "_p", block) not in headings_with_urls
             ):
-                # 文档没有交易码也没有接口地址时，用接口小节标题派生标识，
-                # 保证字段表与报文样例仍能绑定到同一笔交易。
-                transaction_code = section_heading_interface_code(text)
+                # 按小节兜底：只有当前接口没有 URL 时才退回章节标识，
+                # 不再因为“整篇文中有 URL”就放弃其它接口。
+                section_code = _section_code_from_interface_heading(
+                    text, numbering_labels.get(getattr(block, "_p", block), "")
+                ) or ""
+                transaction_code = section_code
             if transaction_code and transaction_code != current_interface:
                 current_interface = transaction_code
                 if route_code and transaction_code == route_code.upper():
                     current_interface_name = route_interface_name
                     current_interface_source = "HTTP_ROUTE"
+                elif section_code:
+                    current_interface_name = text
+                    current_interface_source = "SECTION_HEADING"
                 else:
                     current_interface_name = ""
                     current_interface_source = "TRANSACTION_CODE"
@@ -1898,6 +2287,7 @@ def parse_docx(
                 if parsed_sample:
                     xml_samples.append(parsed_sample)
                     skipped.append(table_index)
+                    xml_sample_table_count += 1
                     table_index += 1
                     continue
             definition = _transaction_definition(raw_values)
@@ -2003,14 +2393,14 @@ def parse_docx(
                 "request": "请求内容",
                 "response": "应答内容",
             }.get(resolved_direction, "")
-            if (
-                kind == FIELD_TABLE
-                and current_interface
-                and not current_interface.startswith("SECTION_")
-            ):
-                # 交易名优先取接口章节标题（“推送核查申请”），路由码只作标识。
-                anchor = current_interface_name or current_interface
-                title = f"{anchor} {direction_label}".strip()
+            if kind == FIELD_TABLE and current_interface:
+                # 交易名优先取接口章节标题（“推送核查申请”），路由码/章节码只作标识。
+                anchor = current_interface_name
+                if not anchor and not current_interface.startswith("SECTION_"):
+                    anchor = current_interface
+                title = f"{anchor} {direction_label}".strip() or (
+                    current_section or f"表格 {table_index}"
+                )
             else:
                 title = current_section or f"表格 {table_index}"
             table_section: Optional[str] = None
@@ -2064,6 +2454,43 @@ def parse_docx(
             replace(table, sample_field_names=list(sample_fields.get(key, [])))
         )
 
+    field_tables = [table for table in tables if table.kind == FIELD_TABLE]
+    diagnostics: Dict[str, Any] = {
+        "paragraphs": paragraph_index + 1,
+        "headings": heading_count,
+        "tableBlocks": reading_table_count,
+        "fieldTables": len(field_tables),
+        "codeTables": sum(1 for table in tables if table.kind == CODE_TABLE),
+        "transactionDefinitionTables": sum(
+            1 for table in tables if table.kind == TRANSACTION_DEFINITION
+        ),
+        "irrelevantTables": len(unrecognized),
+        "xmlSampleTables": xml_sample_table_count,
+        "fieldTableRows": sum(len(table.rows) for table in field_tables),
+        "fieldTablesWithoutCode": sum(
+            1 for table in field_tables if not table.interface_code
+        ),
+        "fieldTablesWithoutDirection": sum(
+            1 for table in field_tables if not table.direction
+        ),
+        "fieldTablesWithoutRows": sum(1 for table in field_tables if not table.rows),
+        "fieldTablesSectionDerived": sum(
+            1
+            for table in field_tables
+            if table.identifier_source == "SECTION_HEADING"
+        ),
+        "fieldTablesHttpRoute": sum(
+            1 for table in field_tables if table.identifier_source == "HTTP_ROUTE"
+        ),
+        "unrecognizedRowCounts": [
+            len(table.rows) for table in unrecognized[:10]
+        ],
+        "unrecognizedHeaders": [
+            [_clean_text(cell)[:24] for cell in table.headers[:8]]
+            for table in unrecognized[:5]
+        ],
+    }
+
     return DocumentParseResult(
         source_name=source_name,
         table_count=reading_table_count,
@@ -2073,4 +2500,5 @@ def parse_docx(
         code_snippets=code_snippets,
         unrecognized_tables=unrecognized,
         xml_samples=xml_samples,
+        diagnostics=diagnostics,
     )

@@ -2434,15 +2434,19 @@ function FieldRecordForm({ value, path, onChange, readOnly = false }: { value: J
 
   return (
     <div className="field-record" data-json-path={path} tabIndex={-1}>
-      {topLevelKeys.filter((key) => key in value).map((key) => (
-        <div className="form-field compact-cell" data-field-key={key} data-json-path={`${path}.${key}`} tabIndex={-1} key={`${path}.${key}`}>
-          <div className="field-label-row">
-            <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
-            {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeTopLevel(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
+      {topLevelKeys.filter((key) => key in value).map((key) => {
+        const child = value[key]
+        const nested = child !== null && typeof child === 'object'
+        return (
+          <div className={`form-field compact-cell${nested ? ' nested' : ''}`} data-field-key={key} data-json-path={`${path}.${key}`} tabIndex={-1} key={`${path}.${key}`}>
+            <div className="field-label-row">
+              <label title={`${PROPERTY_LABELS[key] || key}（${key}）`}>{PROPERTY_LABELS[key] || key}<small>{key}</small></label>
+              {OPTIONAL_KEYS.has(key) ? <button className="remove-field" type="button" onClick={() => removeTopLevel(key)} title={`删除${PROPERTY_LABELS[key] || key}`} aria-label={`删除${PROPERTY_LABELS[key] || key}`} disabled={readOnly}><X size={12} /></button> : null}
+            </div>
+            <JsonForm value={child} propertyKey={key} path={`${path}.${key}`} onChange={(next) => updateTopLevel(key, next)} readOnly={readOnly} />
           </div>
-          <JsonForm value={value[key]} propertyKey={key} path={`${path}.${key}`} onChange={(next) => updateTopLevel(key, next)} readOnly={readOnly} />
-        </div>
-      ))}
+        )
+      })}
       {'type' in value && !typeIsRecord ? (
         <div className="form-field compact-cell" data-field-key="type" data-json-path={`${path}.type`} tabIndex={-1}>
           <div className="field-label-row"><label>{PROPERTY_LABELS.type || 'type'}<small>type</small></label></div>

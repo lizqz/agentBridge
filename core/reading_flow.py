@@ -29,6 +29,9 @@ A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 V_NS = "urn:schemas-microsoft-com:vml"
 
+#: 归一化实现标识；写入解析诊断日志，用于确认内网部署的是哪一版读取链路。
+PIPELINE_SIGNATURE = "recursive-v2"
+
 _W_P = f"{{{W_NS}}}p"
 _W_TBL = f"{{{W_NS}}}tbl"
 _W_TR = f"{{{W_NS}}}tr"
@@ -652,6 +655,7 @@ def build_reading_flow(
 
 
 __all__ = [
+    "PIPELINE_SIGNATURE",
     "ReadingBlock",
     "ReadingFlow",
     "TableBlockData",

@@ -347,6 +347,37 @@ def _append_pending_reason(
     pending.append(PendingConfirmation(path, task_id, reason, 1))
 
 
+def _unidentified_field_tables(
+    evidence: DocumentEvidence,
+) -> list[PendingConfirmation]:
+    """Report field tables that have neither a transaction code nor an endpoint.
+
+    这些表以前会被静默跳过：既进不了交易清单，也不会出现在待确认项里。
+    这里显式列出章节标题与表序号，让使用者能补交易码/接口地址后重跑。
+    """
+    tables = [
+        table
+        for table in evidence.field_tables
+        if not str(table.get("transactionCode") or "").strip()
+    ]
+    if not tables:
+        return []
+    labels: list[str] = []
+    for table in tables:
+        label = str(table.get("title") or "").strip() or (
+            f"表格 {table.get('tableIndex')}"
+        )
+        if label not in labels:
+            labels.append(label)
+    reason = (
+        f"文档中有 {len(tables)} 张字段表既没有交易码，也没有接口地址，"
+        "所在章节标题也无法提供稳定编号，因此无法确定其接口归属；"
+        "字段内容已保留在文档证据中，请补充交易码、接口地址或章节编号后重跑。"
+        "涉及章节：" + "、".join(labels[:5]) + ("等" if len(labels) > 5 else "")
+    )
+    return [PendingConfirmation("$.fieldTables", "fieldTables", reason, 0)]
+
+
 def _has_interface_evidence(evidence: DocumentEvidence) -> bool:
     """Return whether the document contains anchors worth sending to the LLM.
 
@@ -4293,6 +4324,8 @@ def _backfill_http_endpoints(
     ``DERIVED_SEMANTIC``，避免端点缺失把整组通讯证据判成不完整。
     """
     paths = _document_http_endpoints(evidence)
+    # 语义路径可能与文档地址或其它接口撞车，撞车时用章节标识后缀区分。
+    used_paths = {path.casefold() for path in paths}
     for item in communications:
         if not isinstance(item, dict):
             continue
@@ -4310,20 +4343,27 @@ def _backfill_http_endpoints(
             if endpoint
         ]
         updated = dict(http)
-        if len(codes) == 1 and len(matches) == 1:
+        if len(codes) != 1:
+            continue
+        code = codes[0]
+        if len(matches) == 1:
             updated["endpointPath"] = matches[0]
-        elif len(codes) == 1 and len(paths) == 1:
-            # 文档只声明了一个端点时，唯一交易直接采用它，避免退化成猜测路径。
-            updated["endpointPath"] = paths[0]
-        elif len(codes) == 1 and not paths:
-            code = codes[0]
+        elif code.upper().startswith("SECTION_") or not paths:
+            # 按接口兜底：混合文档里只有缺失 URL 的接口退回章节标识（SECTION_*），
+            # 这里单独给它补语义路径，不能因为其它接口声明了地址就放弃推导。
             endpoint = semantic_endpoint_path(_transaction_name(evidence, code), code)
+            if endpoint.casefold() in used_paths:
+                endpoint = f"{endpoint.rstrip('/')}-{code.lower().replace('_', '-')}"
+            used_paths.add(endpoint.casefold())
             updated["endpointPath"] = endpoint
             if derived is not None:
                 derived.append({"transactionCode": code, "endpointPath": endpoint})
             LOGGER.info(
                 "端点路径按接口语义推导（DERIVED_SEMANTIC）：%s → %s", code, endpoint
             )
+        elif len(paths) == 1:
+            # 文档只声明了一个端点时，唯一交易直接采用它，避免退化成猜测路径。
+            updated["endpointPath"] = paths[0]
         else:
             continue
         updated.setdefault("method", "POST")
@@ -5370,13 +5410,21 @@ def extract_document_to_ir(
                 )
             )
         if inferred_transaction_codes:
+            source_labels = {
+                "HTTP_ROUTE": "接口地址",
+                "SECTION": "章节标题",
+                "SECTION_HEADING": "章节标题",
+            }
+            details = "；".join(
+                f"{code}（{source_labels.get(_identifier_source(evidence, code), '推断')}）"
+                for code in sorted(inferred_transaction_codes)
+            )
             pending.append(
                 PendingConfirmation(
                     "$.transactions",
                     "transactions",
-                    "文档未声明业务交易码，已从接口地址/章节号推断接口标识（"
-                    + "、".join(sorted(inferred_transaction_codes))
-                    + "），请确认或替换为银行真实标识",
+                    "文档未声明业务交易码，已按接口地址/章节标题推断接口标识："
+                    f"{details}；请确认或替换为银行真实标识",
                     0,
                 )
             )
@@ -5396,6 +5444,8 @@ def extract_document_to_ir(
         )
     else:
         transactions = _drop_crypto_explanation_transactions(transactions, evidence)
+
+    pending.extend(_unidentified_field_tables(evidence))
 
     shared_definitions = _shared_payload_definitions(
         evidence, dimensions_by_section
@@ -5721,12 +5771,16 @@ def extract_document_to_ir(
             f"{item['transactionCode']} → {item['endpointPath']}"
             for item in derived_endpoints
         )
+        reason = (
+            "部分接口未在文档中给出地址，已按接口语义生成端点路径（DERIVED_SEMANTIC）："
+            if _document_http_endpoints(evidence)
+            else "文档未给出接口地址，已按接口语义生成端点路径（DERIVED_SEMANTIC）："
+        )
         _append_pending_reason(
             pending,
             "$.communications",
             "communications",
-            "文档未给出接口地址，已按接口语义生成端点路径（DERIVED_SEMANTIC）："
-            f"{note}；请确认或替换为银行真实地址",
+            f"{reason}{note}；请确认或替换为银行真实地址",
         )
 
     partial_ir = {

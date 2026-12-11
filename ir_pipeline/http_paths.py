@@ -68,6 +68,8 @@ _ACTION_TOKENS: tuple[tuple[str, str], ...] = (
     ("签到", "sign-in"),
     ("签退", "sign-out"),
     ("对账", "reconcile"),
+    ("反馈", "feedback"),
+    ("核查", "verify"),
     ("审核", "audit"),
     ("认证", "auth"),
     ("鉴权", "auth"),
